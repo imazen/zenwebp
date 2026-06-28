@@ -1,26 +1,46 @@
-# zenwebp [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenwebp/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenwebp/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenwebp?style=flat-square)](https://crates.io/crates/zenwebp) [![docs.rs](https://img.shields.io/docsrs/zenwebp?style=flat-square)](https://docs.rs/zenwebp) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/badge/License-AGPL%2FCommercial-blue?style=flat-square)](https://github.com/imazen/zenwebp#license) [![codecov](https://img.shields.io/codecov/c/github/imazen/zenwebp?style=flat-square)](https://codecov.io/gh/imazen/zenwebp)
+# zenwebp [![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenwebp/ci.yml?style=flat-square&label=CI)](https://github.com/imazen/zenwebp/actions/workflows/ci.yml) [![crates.io](https://img.shields.io/crates/v/zenwebp?style=flat-square)](https://crates.io/crates/zenwebp) [![lib.rs](https://img.shields.io/crates/v/zenwebp?style=flat-square&label=lib.rs&color=blue)](https://lib.rs/crates/zenwebp) [![docs.rs](https://img.shields.io/docsrs/zenwebp?style=flat-square)](https://docs.rs/zenwebp) [![MSRV](https://img.shields.io/badge/MSRV-1.93-blue?style=flat-square)](https://doc.rust-lang.org/cargo/reference/manifest.html#the-rust-version-field) [![license](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue?style=flat-square)](#license)
 
-Pure Rust WebP encoding and decoding. No C dependencies, no unsafe code.
+zenwebp is a pure-Rust WebP codec — lossy (VP8) and lossless (VP8L) encode and
+decode, plus alpha, animation, and ICC/EXIF/XMP metadata. No C dependencies,
+`#![forbid(unsafe_code)]`, and `no_std`-compatible (just `alloc`). It is
+SIMD-accelerated on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128) via
+runtime CPU detection, and tracks libwebp on both features and performance.
 
-## Getting Started
-
-Add to your `Cargo.toml`:
+## Quick start
 
 ```toml
 [dependencies]
-zenwebp = "0.4"
+zenwebp = "0.4.5"
 ```
 
-**New to zenwebp?** Check out the [API guide](examples/api_guide.rs) that demonstrates 100% of the public API with runnable examples.
+```rust
+use zenwebp::{EncodeRequest, LossyConfig, PixelLayout};
 
-### Decode a WebP image
+// Decode any WebP to packed RGBA8 (width * height * 4 bytes) in one call:
+let (rgba, width, height) = zenwebp::oneshot::decode_rgba(webp_bytes)?;
+
+// Encode 8-bit pixels to lossy WebP at quality 85 (RGB shown; RGBA/BGRA/L8/… also accepted):
+let rgb: &[u8] = /* width * height * 3 bytes */;
+let webp = EncodeRequest::lossy(&LossyConfig::new().with_quality(85.0), rgb, PixelLayout::Rgb8, width, height)
+    .encode()?;
+```
+
+**New to zenwebp?** The [API guide](https://github.com/imazen/zenwebp/blob/main/examples/api_guide.rs)
+demonstrates 100% of the public API with runnable examples.
+
+## Decoding
 
 ```rust
-// One-shot decode
+// One-shot decode — always 4-channel RGBA8 (alpha = 255 for opaque images):
 let (pixels, width, height) = zenwebp::oneshot::decode_rgba(webp_bytes)?;
 ```
 
-Or use [`WebPDecoder`] for two-phase decoding (inspect headers before allocating):
+The `oneshot` module also has `decode_rgb`, `decode_bgra`, `decode_argb`,
+`decode_yuv420`, `decode_rgb565`, `decode_rgba4444`, premultiplied variants, and
+`*_into` versions that decode into a caller-provided buffer.
+
+For control over headers, dithering, upsampling, and limits, use `WebPDecoder`
+for two-phase decoding (inspect headers before allocating):
 
 ```rust
 use zenwebp::WebPDecoder;
@@ -40,32 +60,20 @@ packed **RGBA8** (4 bytes/pixel, `R,G,B,A`) when `info.has_alpha`, otherwise pac
 **RGB8** (3 bytes/pixel, `R,G,B`). It does not take a format parameter — the channel
 count follows the bitstream. The buffer must be **exactly** `output_buffer_size()`
 bytes (`width * height * {3 or 4}`); any other length returns
-`DecodeError::ImageTooLarge`. Branch on `info.has_alpha` (or
-[`WebPDecoder::has_alpha`]) before interpreting the bytes. If you always want
-4-channel output regardless of the source, use `oneshot::decode_rgba` /
-`DecodeRequest::decode_rgba` instead (alpha is set to 255 for opaque images).
+`DecodeError::ImageTooLarge`. Branch on `info.has_alpha` before interpreting the
+bytes. If you always want 4-channel output regardless of the source, use
+`oneshot::decode_rgba` / `DecodeRequest::decode_rgba` instead (alpha is set to 255
+for opaque images).
 
-The two-phase `WebPDecoder` carries the same server-safety knobs as the one-shot
-path — set them on the decoder before `read_image`:
+## Encoding
 
-```rust
-use zenwebp::{WebPDecoder, Limits};
-
-let webp_bytes: &[u8] = /* untrusted WebP data */;
-let mut decoder = WebPDecoder::build(webp_bytes)?;
-
-// Reject anything bigger than your budget *before* allocating the output buffer.
-decoder.set_limits(Limits {
-    max_total_pixels: Some(40_000_000),       // 40 MP
-    max_memory: Some(256 * 1024 * 1024),      // 256 MB
-    ..Limits::default()                        // keeps the other server-safe caps
-});
-
-let mut output = vec![0u8; decoder.output_buffer_size().unwrap()];
-decoder.read_image(&mut output)?; // errs if a limit is exceeded
-```
-
-### Encode to WebP (Lossy)
+Build a reusable `LossyConfig` or `LosslessConfig` and drive it with
+`EncodeRequest`. Lossy encode accepts any interleaved or planar `PixelLayout`:
+`Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`, `Argb8`, `L8`, `La8`, and `Yuv420` — pass the
+variant that matches your buffer (e.g. `PixelLayout::Rgba8` for 4-channel RGBA, no
+pre-conversion needed). Alpha-bearing layouts encode an alpha plane; the rest are
+opaque. (See the [feature comparison](https://github.com/imazen/zenwebp#feature-comparison-with-libwebp)
+for the full input-format matrix.)
 
 ```rust
 use zenwebp::{LossyConfig, EncodeRequest, PixelLayout};
@@ -73,23 +81,15 @@ use zenwebp::{LossyConfig, EncodeRequest, PixelLayout};
 let rgb_pixels: &[u8] = /* your RGB data */;
 let (width, height) = (800, 600);
 
-// Create reusable config
 let config = LossyConfig::new()
     .with_quality(85.0)
-    .with_method(4);  // 0=fast, 6=best
+    .with_method(4);  // 0 = fast, 6 = best
 
-// Encode
 let webp = EncodeRequest::lossy(&config, rgb_pixels, PixelLayout::Rgb8, width, height)
     .encode()?;
 ```
 
-Lossy encode accepts any interleaved or planar [`PixelLayout`]:
-`Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`, `Argb8`, `L8`, `La8`, and `Yuv420` — pass the
-variant that matches your buffer (e.g. `PixelLayout::Rgba8` for 4-channel RGBA, no
-pre-conversion needed). Alpha-bearing layouts encode an alpha plane; the rest are
-opaque. (See [Encoder Input Formats](#encoder-input-formats) for the full matrix.)
-
-### Encode to WebP (Lossless)
+Lossless takes the same shape:
 
 ```rust
 use zenwebp::{LosslessConfig, EncodeRequest, PixelLayout};
@@ -105,7 +105,24 @@ let webp = EncodeRequest::lossless(&config, rgba_pixels, PixelLayout::Rgba8, wid
     .encode()?;
 ```
 
-### Untrusted input: error handling & limits
+ICC/EXIF/XMP metadata can be embedded during encode with
+`EncodeRequest::with_icc_profile` / `with_metadata`, or added to, read from, and
+removed from already-encoded bytes via the `zenwebp::metadata` module (no pixel
+re-encode). Animation is built with `mux::AnimationEncoder`.
+
+## Transcode (decode → re-encode)
+
+```rust
+use zenwebp::{LossyConfig, EncodeRequest, PixelLayout};
+
+let (rgba, w, h) = zenwebp::oneshot::decode_rgba(input_webp)?;
+let cfg = LossyConfig::new().with_quality(75.0);
+// Arg order: lossy(config, pixels, LAYOUT, width, height) — the pixel layout
+// comes BEFORE the dimensions. `decode_rgba` always yields `PixelLayout::Rgba8`.
+let out = EncodeRequest::lossy(&cfg, &rgba, PixelLayout::Rgba8, w, h).encode()?;
+```
+
+## Untrusted input: error handling & limits
 
 Decode/encode return `Result<_, whereat::At<E>>` (`At<DecodeError>` /
 `At<EncodeError>`). The `At<…>` wrapper records a build-time source location for
@@ -134,9 +151,9 @@ match zenwebp::oneshot::decode_rgba(webp_bytes) {
 ```
 
 The one-shot helpers decode with `DecodeConfig::default()`, which already
-enforces a server-safe [`Limits`] (≤120 MP, 16384×16384, 1 GB memory). To tighten
-or relax the caps, build a [`DecodeConfig`] with your own [`Limits`] and drive the
-decode explicitly with [`DecodeRequest`]:
+enforces a server-safe `Limits` (≤120 MP, 16384×16384, 1 GB memory). To tighten
+or relax the caps, build a `DecodeConfig` with your own `Limits` and drive the
+decode explicitly with `DecodeRequest`:
 
 ```rust
 use zenwebp::{DecodeConfig, DecodeRequest, Limits};
@@ -159,17 +176,38 @@ let (rgba, w, h) = DecodeRequest::new(&config, webp_bytes).decode_rgba()?;
 `DecodeConfig::default().max_dimensions(8192, 8192).max_memory(256 << 20)` — and
 `Limits::none()` removes every cap (only for fully trusted input).
 
-### Untrusted input: cancellation (no thread killing)
+The two-phase `WebPDecoder` carries the same knobs — set them before `read_image`:
 
-Both decode and encode accept a cooperative [`enough::Stop`] token, so a
+```rust
+use zenwebp::{WebPDecoder, Limits};
+
+let webp_bytes: &[u8] = /* untrusted WebP data */;
+let mut decoder = WebPDecoder::build(webp_bytes)?;
+
+// Reject anything bigger than your budget *before* allocating the output buffer.
+decoder.set_limits(Limits {
+    max_total_pixels: Some(40_000_000),       // 40 MP
+    max_memory: Some(256 * 1024 * 1024),      // 256 MB
+    ..Limits::default()                        // keeps the other server-safe caps
+});
+
+let mut output = vec![0u8; decoder.output_buffer_size().unwrap()];
+decoder.read_image(&mut output)?; // errs if a limit is exceeded
+```
+
+## Untrusted input: cancellation (no thread killing)
+
+Both decode and encode accept a cooperative `enough::Stop` token, so a
 long-running operation on a hostile input can be aborted from another thread
-without `kill`-ing it (which would leak the work-in-progress allocations). Wrap
-your own cancel flag — an `AtomicBool`, a deadline, a request-aborted handle —
-in a tiny `impl Stop`:
+without `kill`-ing it (which would leak the work-in-progress allocations). The
+token types are re-exported at the crate root (`zenwebp::Stop` / `StopReason` /
+`Unstoppable`), so you don't need to add `enough` to your own `Cargo.toml`. Wrap
+your own cancel flag — an `AtomicBool`, a deadline, a request-aborted handle — in
+a tiny `impl Stop`:
 
 ```rust
 use core::sync::atomic::{AtomicBool, Ordering};
-use enough::{Stop, StopReason};                  // add `enough = "0.4.3"` to Cargo.toml
+use zenwebp::{Stop, StopReason};
 use zenwebp::{DecodeConfig, DecodeRequest, EncodeRequest, LossyConfig, PixelLayout};
 
 struct CancelFlag<'a>(&'a AtomicBool);
@@ -201,63 +239,47 @@ let encoded = EncodeRequest::lossy(&cfg, &rgb_pixels, PixelLayout::Rgb8, w, h)
 A cancelled operation returns `DecodeError::Cancelled(StopReason)` /
 `EncodeError::Cancelled(StopReason)`. The token is checked periodically inside the
 hot loops, so cancellation latency is bounded by a chunk of work, not the whole
-image. Default (`enough::Unstoppable`, used when you don't call `.stop(...)`) is
-zero-cost.
-
-**Cancellation.** `DecodeRequest::stop()` takes a `&dyn enough::Stop`. For a real,
-thread-safe cancel/deadline token use [`almost_enough::Stopper`](https://crates.io/crates/almost-enough)
-(`cargo add almost-enough`); a cancelled decode returns `DecodeError::Cancelled`:
-
-```rust
-use almost_enough::Stopper;
-use std::sync::Arc;
-use zenwebp::{DecodeConfig, DecodeRequest};
-
-let stop = Arc::new(Stopper::new());
-let watcher = Arc::clone(&stop);
-std::thread::spawn(move || watcher.cancel()); // e.g. on deadline / client disconnect
-
-let config = DecodeConfig::default();
-let (rgba, w, h) = DecodeRequest::new(&config, webp_bytes).stop(&*stop).decode_rgba()?;
-```
-
-### Transcode (decode → re-encode)
-
-```rust
-use zenwebp::{LossyConfig, EncodeRequest, PixelLayout};
-
-let (rgba, w, h) = zenwebp::oneshot::decode_rgba(input_webp)?;
-let cfg = LossyConfig::new().with_quality(75.0);
-// Arg order: lossy(config, pixels, LAYOUT, width, height) — the pixel layout
-// comes BEFORE the dimensions. `decode_rgba` always yields `PixelLayout::Rgba8`.
-let out = EncodeRequest::lossy(&cfg, &rgba, PixelLayout::Rgba8, w, h).encode()?;
-```
+image. The default (`Unstoppable`, used when you don't call `.stop(...)`) is
+zero-cost. For a ready-made, thread-safe cancel/deadline token see
+[`almost_enough::Stopper`](https://crates.io/crates/almost-enough).
 
 ## Features
 
-- **Pure Rust** - no C dependencies, builds anywhere Rust does
-- **`#![forbid(unsafe_code)]`** - memory safety guaranteed
-- **no_std compatible** - works with just `alloc`, no standard library needed
-- **SIMD accelerated** - SSE2/SSE4.1/AVX2 on x86, NEON on ARM64, SIMD128 on WASM
-- **Full format support** - lossy, lossless, alpha, animation (encode + decode), ICC/EXIF/XMP metadata, EXIF orientation parsing, mux/demux, chroma dithering
-- **Metadata module** - `zenwebp::metadata` for extracting/embedding ICC, EXIF, and XMP in encoded WebP bytes without decoding pixels
-- **zencodec integration** - optional `zencodec` feature for unified codec trait implementations
+- **Pure Rust** — no C dependencies, builds anywhere Rust does
+- **`#![forbid(unsafe_code)]`** — memory safety guaranteed; SIMD via safe abstractions
+- **`no_std` compatible** — works with just `alloc`, no standard library needed
+- **SIMD accelerated** — SSE2/SSE4.1/AVX2 on x86, NEON on ARM64, SIMD128 on WASM
+- **Full format support** — lossy, lossless, alpha, animation (encode + decode),
+  ICC/EXIF/XMP metadata, EXIF orientation parsing, mux/demux, chroma dithering
+- **Metadata module** — `zenwebp::metadata` extracts/embeds/removes ICC, EXIF, and
+  XMP in encoded WebP bytes without decoding pixels
+- **Server-safe** — memory/pixel limits and cooperative cancellation for untrusted input
+- **zencodec integration** — optional `zencodec` feature for unified codec traits,
+  streaming decode, color/metadata policy, and resource estimation
 
 ### Safe SIMD
 
 We achieve both safety and performance through safe abstractions over CPU intrinsics:
-- [`archmage`](https://crates.io/crates/archmage) and [`magetypes`](https://crates.io/crates/magetypes) - token-gated safe intrinsics with runtime CPU detection
-- [`safe_unaligned_simd`](https://crates.io/crates/safe_unaligned_simd) - safe unaligned load/store
+
+- [`archmage`](https://crates.io/crates/archmage) and [`magetypes`](https://crates.io/crates/magetypes)
+  — token-gated safe intrinsics with runtime CPU detection
+- [`safe_unaligned_simd`](https://crates.io/crates/safe_unaligned_simd) — safe unaligned load/store
 
 These abstractions may not be perfect, but we trust them over hand-rolled unsafe code.
 
 ### Decoder
 
-Supports all WebP features: lossy and lossless compression, alpha channel, animation, and extended format with ICC/EXIF/XMP chunks. Output formats: RGB, RGBA, BGR, BGRA, ARGB, YUV 4:2:0, RGB565, RGBA4444, premultiplied RGBA/BGRA/ARGB. Chroma dithering matches libwebp pixel-for-pixel.
+Supports all WebP features: lossy and lossless compression, alpha channel,
+animation, and the extended format with ICC/EXIF/XMP chunks. Output formats: RGB,
+RGBA, BGR, BGRA, ARGB, YUV 4:2:0, RGB565, RGBA4444, and premultiplied
+RGBA/BGRA/ARGB. Chroma dithering matches libwebp pixel-for-pixel.
 
 ### Encoder
 
-Supports lossy and lossless encoding with configurable quality (0-100) and speed/quality tradeoff (method 0-6).
+Supports lossy and lossless encoding with configurable quality (0–100) and a
+speed/quality tradeoff (method 0–6). Lossy adds content-aware presets, target file
+size / target PSNR search, SNS, trellis quantization, and near-lossless; lossless
+adds the full predictor / cross-color / palette / meta-Huffman transform pipeline.
 
 ```rust
 use zenwebp::{LossyConfig, LosslessConfig, EncodeRequest, PixelLayout};
@@ -275,7 +297,8 @@ let config = LossyConfig::new().with_quality(75.0).with_method(6);
 let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode()?;
 ```
 
-## Feature Comparison with libwebp
+<!-- crates.io:skip-start -->
+## Feature comparison with libwebp
 
 ### Decoder
 
@@ -350,7 +373,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | Near-lossless (pixel + residual) | :white_check_mark: | :white_check_mark: |
 | AnalyzeEntropy (5 modes) | :white_check_mark: | :white_check_mark: |
 
-### Encoder Input Formats
+### Encoder input formats
 
 | Format | zenwebp | libwebp |
 |--------|:-------:|:-------:|
@@ -362,7 +385,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | LA8 (grayscale + alpha) | :white_check_mark: | :x: requires conversion |
 | Streaming input (push_rows) | :white_check_mark: | :x: |
 
-### Container / Metadata
+### Container / metadata
 
 | Feature | zenwebp | libwebp |
 |---------|:-------:|:-------:|
@@ -374,7 +397,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | Mux API (assemble chunks) | :white_check_mark: | :white_check_mark: via libwebpmux |
 | Demux API (frame iteration) | :white_check_mark: | :white_check_mark: via libwebpdemux |
 
-### Platform / Build
+### Platform / build
 
 | Feature | zenwebp | libwebp |
 |---------|:-------:|:-------:|
@@ -391,104 +414,106 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 
 ## Performance
 
-### Lossy decoder benchmarks
+Benchmarks compare against libwebp (C reference) with runtime SIMD dispatch (no
+`-C target-cpu=native` — that is what ships to users). Full methodology, harnesses,
+competitor pinning, and result files are under
+[`benchmarks/`](https://github.com/imazen/zenwebp/tree/main/benchmarks) and
+[`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md).
 
-**Bit-exact with libwebp** — 0 pixel diffs on 12,825 scraped WebP files and 218 conformance files.
+### Lossy decoder
 
-Tested across 14 images (CLIC2025 photos, screenshots, CID22) without `-C target-cpu=native`:
+**Bit-exact with libwebp** — 0 pixel diffs on 12,825 scraped WebP files and 218
+conformance files. The v2 streaming decoder (`src/decoder/vp8v2/`) is the default
+path, byte-identical to v1 on all conformance + roundtrip tests.
 
-| Content | vs libwebp (C) |
-|---------|---------------|
-| Photos (CLIC2025, 2K) | **1.09-1.12x** |
-| Screenshots (1K-4K) | **1.06-1.14x** |
-| Small photos (512-576px) | **1.10-1.15x** |
+Tested across 14 images (CLIC2025 photos, screenshots, CID22):
 
-Streaming architecture via zencodec's `StreamingDecode` trait (feature `zencodec`). The full decoded image never needs to exist in memory:
+| Content | zenwebp vs libwebp (C) |
+|---------|------------------------|
+| Photos (CLIC2025, 2K) | 1.09–1.12x |
+| Screenshots (1K–4K) | 1.06–1.14x |
+| Small photos (512–576px) | 1.10–1.15x |
+
+Streaming via zencodec's `StreamingDecode` trait (feature `zencodec`) yields 16-row
+RGB strips — the full decoded image never needs to exist in memory:
 
 | Decode mode | Peak memory (2940×1912) |
-|------------|------------------------|
-| `StreamingDecode::next_batch()` | **1.5 MB** |
+|-------------|-------------------------|
+| `StreamingDecode::next_batch()` | 1.5 MB |
 | `decode_rgb()` (full frame) | 35 MB |
 | libwebp `WebPDecodeRGB` | 34 MB |
 
-The streaming decoder yields 16-row RGB strips via zencodec's `StreamingDecode` trait, enabling strip-based pipelines (decode → resize → encode) with constant memory regardless of image size.
+### Lossless decoder
 
-### Lossless decoder benchmarks
+| Content | zenwebp vs libwebp (C) |
+|---------|------------------------|
+| Photos (512px) | at parity or faster |
+| Screenshots (2K) | 1.23–1.31x |
 
-| Content | vs libwebp (C) |
-|---------|---------------|
-| Photos (512px) | **at parity or faster** |
-| Screenshots (2K) | **1.23-1.31x** |
+### Lossy encoder
 
-### Lossy encoder benchmarks
-
-| Method | Speed vs libwebp | Compression |
-|--------|-----------------|-------------|
-| m4 (default) | **1.35x** | 1.01x |
-| m5 | **1.34x** | **1.0002x** |
-| m6 (best) | **1.32x** | 1.002x |
+| Method | Speed vs libwebp | Size vs libwebp |
+|--------|------------------|-----------------|
+| m4 (default) | 1.35x | 1.01x |
+| m5 | 1.34x | 1.0002x |
+| m6 (best) | 1.32x | 1.002x |
 
 File sizes within 0.02% of libwebp at method 5.
 
-### Lossless encoder benchmarks
+### Lossless encoder
 
-| Method | Speed vs libwebp | Compression |
-|--------|-----------------|-------------|
-| m2-m4 | **1.03x** (near parity) | 1.00-1.01x |
-| m6 | **2.6x faster** | 1.01x |
+| Method | Speed vs libwebp | Size vs libwebp |
+|--------|------------------|-----------------|
+| m2–m4 | 1.03x (near parity) | 1.00–1.01x |
+| m6 | 2.6x faster | 1.01x |
 
-24/24 pixel-exact lossless roundtrips verified.
+24/24 pixel-exact lossless roundtrips verified. At the same quality setting,
+zenwebp produces files within 1–5% of libwebp's size with comparable visual quality.
+<!-- crates.io:skip-end -->
 
-### Quality
-
-At the same quality setting, zenwebp produces files within 1-5% of libwebp's size with comparable visual quality.
-
-## no_std Support
+## no_std support
 
 ```toml
 [dependencies]
-zenwebp = { version = "0.4", default-features = false }
+zenwebp = { version = "0.4.5", default-features = false }
 ```
 
-Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the encoder writes to `Vec<u8>`. Only `encode_to_writer()` requires the `std` feature.
+Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the
+encoder writes to `Vec<u8>`. Only `EncodeRequest::encode_to` (writing to a
+`std::io::Write`) requires the `std` feature.
 
 ## Credits
 
-zenwebp started as a fork of [`image-webp`](https://github.com/image-rs/image-webp), the
-pure-Rust WebP crate from the [image-rs](https://github.com/image-rs) project. The original
-decoder and lossless encoder formed the foundation on which zenwebp was built. We're grateful
-to the image-rs maintainers for their well-structured, battle-tested codebase.
+zenwebp started as a fork of [`image-webp`](https://github.com/image-rs/image-webp),
+the pure-Rust WebP crate from the [image-rs](https://github.com/image-rs) project.
+The original decoder and lossless encoder formed the foundation on which zenwebp was
+built, and the lossless decoder still shares the most DNA with image-webp. We're
+grateful to the image-rs maintainers for their well-structured, battle-tested
+codebase — if you don't need lossy encoding, animation, or SIMD, their crate is a
+smaller, simpler dependency.
 
-From that foundation, zenwebp was substantially rewritten to achieve libwebp feature and
-performance parity: a ground-up lossy encoder, a redesigned streaming decoder, SIMD
-acceleration via [archmage](https://crates.io/crates/archmage), and extensive optimization
-work across all pipelines. The lossless decoder retains the most shared DNA with image-webp.
+From that foundation, zenwebp added a ground-up lossy encoder with full RD
+optimization, a redesigned streaming decoder, SIMD acceleration via
+[archmage](https://crates.io/crates/archmage) /
+[magetypes](https://crates.io/crates/magetypes) (and
+[safe_unaligned_simd](https://crates.io/crates/safe_unaligned_simd)), animation
+encoding, and extensive optimization across all pipelines to reach libwebp feature
+and performance parity.
 
-## Image tech I maintain
+- **[libwebp](https://chromium.googlesource.com/webm/libwebp)** (Google) —
+  reference implementation. Our lossy encoder follows libwebp's algorithms for RD
+  optimization, trellis quantization, and mode selection. The WebP format itself
+  is Google's creation.
+- **Claude** (Anthropic) — AI-assisted development.
 
-| | |
-|:--|:--|
-| State of the art codecs* | [zenjpeg] · [zenpng] · **zenwebp** · [zengif] · [zenavif] ([rav1d-safe] · [zenrav1e] · [zenavif-parse] · [zenavif-serialize]) · [zenjxl] ([jxl-encoder] · [zenjxl-decoder]) · [zentiff] · [zenbitmaps] · [heic] · [zenraw] · [zenpdf] · [ultrahdr] · [mozjpeg-rs] · [webpx] |
-| Compression | [zenflate] · [zenzop] |
-| Processing | [zenresize] · [zenfilters] · [zenquant] · [zenblend] |
-| Metrics | [zensim] · [fast-ssim2] · [butteraugli] · [resamplescope-rs] · [codec-eval] · [codec-corpus] |
-| Pixel types & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] |
-| Pipeline | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] |
-| ImageResizer | [ImageResizer] (C#) — 24M+ NuGet downloads across all packages |
-| [Imageflow][] | Image optimization engine (Rust) — [.NET][imageflow-dotnet] · [node][imageflow-node] · [go][imageflow-go] — 9M+ NuGet downloads across all packages |
-| [Imageflow Server][] | [The fast, safe image server](https://www.imazen.io/) (Rust+C#) — 552K+ NuGet downloads, deployed by Fortune 500s and major brands |
-
-<sub>* as of 2026</sub>
-
-### General Rust awesomeness
-
-[archmage] · [magetypes] · [enough] · [whereat] · [zenbench] · [cargo-copter]
-
-[And other projects](https://www.imazen.io/open-source) · [GitHub @imazen](https://github.com/imazen) · [GitHub @lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith) · [NuGet](https://www.nuget.org/profiles/imazen) (over 30 million downloads / 87 packages)
+Contributions are welcome — please open an issue or pull request. Code review is
+recommended for production use.
 
 ## License
 
-Dual-licensed: [AGPL-3.0](LICENSE-AGPL3) or [commercial](LICENSE-COMMERCIAL).
+Dual-licensed:
+[AGPL-3.0](https://github.com/imazen/zenwebp/blob/main/LICENSE-AGPL3) or
+[commercial](https://github.com/imazen/zenwebp/blob/main/LICENSE-COMMERCIAL).
 
 I've maintained and developed open-source image server software — and the 40+
 library ecosystem it depends on — full-time since 2011. Fifteen years of
@@ -509,63 +534,64 @@ Support sustainable and secure software; swap patch tuesday for patch leap-year.
   [Pricing & 60-day free trial →](https://www.imazen.io/pricing)
 - **AGPL v3** — Free and open. Share your source if you distribute.
 
-See [LICENSE-COMMERCIAL](LICENSE-COMMERCIAL) for details.
+See [LICENSE-COMMERCIAL](https://github.com/imazen/zenwebp/blob/main/LICENSE-COMMERCIAL)
+for details.
 
-Upstream code from [image-rs/image-webp](https://github.com/image-rs/image-webp) is licensed under MIT OR Apache-2.0.
-Our additions and improvements are dual-licensed (AGPL-3.0 or commercial) as above.
+Upstream code from [image-rs/image-webp](https://github.com/image-rs/image-webp) is
+licensed under MIT OR Apache-2.0. Our additions and improvements are dual-licensed
+(AGPL-3.0 or commercial) as above. Versions 0.1.x–0.3.x of zenwebp were MIT OR
+Apache-2.0.
 
-## Contributing
+## Image tech I maintain
 
-Contributions welcome! Please feel free to open issues or pull requests.
+| | |
+|:--|:--|
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · **zenwebp** · [zengif] · [zenavif] · [zenjxl] · [zenbitmaps] · [heic] · [zentiff] · [zenpdf] · [zensvg] · [zenjp2] · [zenraw] · [ultrahdr] |
+| Codec internals | [zenjxl-decoder] · [jxl-encoder] · [zenrav1e] · [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] |
+| Compression | [zenflate] · [zenzop] · [zenzstd] |
+| Processing | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] |
+| Pixels & color | [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] |
+| Pipeline & framework | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zentract] |
+| Metrics | [zensim] · [fast-ssim2] · [butteraugli] · [zenmetrics] · [resamplescope-rs] |
+| Pickers & ML | [zenanalyze] · [zenpredict] · [zenpicker] |
+| Products | [Imageflow] image engine ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) |
 
-## Credits
+<sub>¹ pure-Rust, `#![forbid(unsafe_code)]` codecs, as of 2026</sub>
 
-This project builds on excellent work by others:
+### General Rust awesomeness
 
-- **[image-rs/image-webp](https://github.com/image-rs/image-webp)** - The foundation of this crate.
-  The image-rs team built a complete, correct, truly-safe WebP decoder and lossless encoder.
-  We forked their work and added SIMD acceleration, lossy encoding with full RD optimization,
-  animation encoding, and more. If you don't need those features, consider using their crate
-  directly for a smaller, simpler dependency.
+[zenbench] · [archmage] · [magetypes] · [enough] · [whereat] · [cargo-copter]
 
-- **[libwebp](https://chromium.googlesource.com/webm/libwebp)** (Google) - Reference implementation.
-  Our lossy encoder closely follows libwebp's algorithms for RD optimization, trellis quantization,
-  and mode selection. The WebP format itself is Google's creation.
-
-- **[archmage](https://crates.io/crates/archmage)** & **[magetypes](https://crates.io/crates/magetypes)** - Safe SIMD abstractions
-- **[safe_unaligned_simd](https://crates.io/crates/safe_unaligned_simd)** - Safe unaligned SIMD operations
-- **Claude** (Anthropic) - AI-assisted development
-
-Code review recommended for production use.
+[Open source](https://www.imazen.io/open-source) · [@imazen](https://github.com/imazen) · [@lilith](https://github.com/lilith) · [lib.rs/~lilith](https://lib.rs/~lilith)
 
 [zenjpeg]: https://github.com/imazen/zenjpeg
 [zenpng]: https://github.com/imazen/zenpng
 [zengif]: https://github.com/imazen/zengif
 [zenavif]: https://github.com/imazen/zenavif
 [zenjxl]: https://github.com/imazen/zenjxl
-[zentiff]: https://github.com/imazen/zentiff
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
-[heic]: https://github.com/imazen/heic-decoder-rs
-[zenraw]: https://github.com/imazen/zenraw
+[heic]: https://github.com/imazen/heic
+[zentiff]: https://github.com/imazen/zentiff
 [zenpdf]: https://github.com/imazen/zenpdf
+[zensvg]: https://github.com/imazen/zenextras
+[zenjp2]: https://github.com/imazen/zenextras
+[zenraw]: https://github.com/imazen/zenraw
 [ultrahdr]: https://github.com/imazen/ultrahdr
-[jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenjxl-decoder]: https://github.com/imazen/zenjxl-decoder
-[rav1d-safe]: https://github.com/imazen/rav1d-safe
+[jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenrav1e]: https://github.com/imazen/zenrav1e
-[mozjpeg-rs]: https://github.com/imazen/mozjpeg-rs
+[rav1d-safe]: https://github.com/imazen/rav1d-safe
 [zenavif-parse]: https://github.com/imazen/zenavif-parse
 [zenavif-serialize]: https://github.com/imazen/zenavif-serialize
-[webpx]: https://github.com/imazen/webpx
 [zenflate]: https://github.com/imazen/zenflate
 [zenzop]: https://github.com/imazen/zenzop
+[zenzstd]: https://github.com/imazen/zenzstd
 [zenresize]: https://github.com/imazen/zenresize
-[zenfilters]: https://github.com/imazen/zenfilters
 [zenquant]: https://github.com/imazen/zenquant
 [zenblend]: https://github.com/imazen/zenblend
-[zensim]: https://github.com/imazen/zensim
-[fast-ssim2]: https://github.com/imazen/fast-ssim2
-[butteraugli]: https://github.com/imazen/butteraugli
+[zenfilters]: https://github.com/imazen/zenfilters
+[zensally]: https://github.com/imazen/zensally
+[zentone]: https://github.com/imazen/zentone
 [zenpixels]: https://github.com/imazen/zenpixels
 [zenpixels-convert]: https://github.com/imazen/zenpixels
 [linear-srgb]: https://github.com/imazen/linear-srgb
@@ -575,18 +601,25 @@ Code review recommended for production use.
 [zencodecs]: https://github.com/imazen/zencodecs
 [zenlayout]: https://github.com/imazen/zenlayout
 [zennode]: https://github.com/imazen/zennode
-[Imageflow]: https://github.com/imazen/imageflow
-[Imageflow Server]: https://github.com/imazen/imageflow-server
-[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
-[imageflow-node]: https://github.com/imazen/imageflow-node
-[imageflow-go]: https://github.com/imazen/imageflow-go
-[ImageResizer]: https://github.com/imazen/resizer
+[zenwasm]: https://github.com/imazen/zenwasm
+[zentract]: https://github.com/imazen/zentract
+[zensim]: https://github.com/imazen/zensim
+[fast-ssim2]: https://github.com/imazen/fast-ssim2
+[butteraugli]: https://github.com/imazen/butteraugli
+[zenmetrics]: https://github.com/imazen/zenmetrics
+[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
+[zenanalyze]: https://github.com/imazen/zenanalyze
+[zenpredict]: https://github.com/imazen/zenanalyze
+[zenpicker]: https://github.com/imazen/zenanalyze
+[zenbench]: https://github.com/imazen/zenbench
 [archmage]: https://github.com/imazen/archmage
 [magetypes]: https://github.com/imazen/archmage
 [enough]: https://github.com/imazen/enough
 [whereat]: https://github.com/lilith/whereat
-[zenbench]: https://github.com/imazen/zenbench
 [cargo-copter]: https://github.com/imazen/cargo-copter
-[resamplescope-rs]: https://github.com/imazen/resamplescope-rs
-[codec-eval]: https://github.com/imazen/codec-eval
-[codec-corpus]: https://github.com/imazen/codec-corpus
+[Imageflow]: https://github.com/imazen/imageflow
+[Imageflow Server]: https://github.com/imazen/imageflow-dotnet-server
+[ImageResizer]: https://github.com/imazen/resizer
+[imageflow-dotnet]: https://github.com/imazen/imageflow-dotnet
+[imageflow-node]: https://github.com/imazen/imageflow-node
+[imageflow-go]: https://github.com/imazen/imageflow-go
