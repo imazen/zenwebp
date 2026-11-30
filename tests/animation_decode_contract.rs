@@ -89,7 +89,7 @@ fn decoded_color_context_can_be_reencoded_without_relabeling_samples() {
         assert_eq!(
             zenpixels::icc::IccIdentification::from_icc(view_icc(frame.pixels()).unwrap())
                 .unwrap()
-                .primaries,
+                .primaries(),
             zenpixels::Primaries::DisplayP3
         );
         encoder
@@ -234,7 +234,7 @@ fn still_decoder_views_keep_icc_context_and_bgra_pixels() {
                     zenpixels::ColorSpace::Icc { profile, .. } => {
                         zenpixels::icc::IccIdentification::from_icc(profile)
                             .unwrap()
-                            .primaries
+                            .primaries()
                     }
                     zenpixels::ColorSpace::Rgb { primaries, .. } => *primaries,
                     color => panic!("unexpected WebP color spec {color:?}"),

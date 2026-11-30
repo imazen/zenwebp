@@ -2685,7 +2685,7 @@ fn retained_decode_spec(spec: PixelFormat, info: &ImageInfo) -> PixelFormat {
     {
         let (primaries, transfer) = zenpixels::icc::IccIdentification::from_icc(profile).map_or(
             (zenpixels::Primaries::Unknown, Transfer::Unknown),
-            |identified| (identified.primaries, identified.transfer),
+            |identified| (identified.primaries(), identified.transfer()),
         );
         return PixelFormat::new(
             spec.layout,
