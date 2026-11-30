@@ -93,7 +93,7 @@ impl DecodeRowSink for CollectSink {
         self.width = width;
         self.height = height;
         self.descriptor = Some(descriptor.clone());
-        let bpp = descriptor.layout.bytes_per_pixel();
+        let bpp = descriptor.layout().bytes_per_pixel();
         self.buf.clear();
         self.buf
             .resize((width as usize) * (height as usize) * bpp, 0);
@@ -107,7 +107,7 @@ impl DecodeRowSink for CollectSink {
         descriptor: PixelFormat,
     ) -> Result<PixelViewMut<'_>, SinkError> {
         assert!(self.began);
-        let bpp = descriptor.layout.bytes_per_pixel();
+        let bpp = descriptor.layout().bytes_per_pixel();
         let row_bytes = (strip.width as usize) * bpp;
         let start = (strip.y as usize) * row_bytes;
         let end = start + (strip.height as usize) * row_bytes;

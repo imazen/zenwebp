@@ -62,7 +62,7 @@ fn encode_with_pref(
     desc: PixelFormat,
     pref: Option<AllocPreference>,
 ) -> Vec<u8> {
-    let stride_bytes = (w as usize) * desc.layout.bytes_per_pixel();
+    let stride_bytes = (w as usize) * desc.layout().bytes_per_pixel();
     let slice = PixelView::new(pixels, w, h, stride_bytes, &desc).expect("slice");
     let job = cfg.clone().job();
     let job = match pref {
@@ -79,7 +79,7 @@ fn encode_with_pref(
 
 fn assert_three_modes_identical(cfg: &WebpEncoderConfig, name: &str, desc: PixelFormat) {
     let (w, h) = (67u32, 41u32); // odd dims: partial MBs + odd chroma
-    let bpp = desc.layout.bytes_per_pixel();
+    let bpp = desc.layout().bytes_per_pixel();
     let bgra = desc == PixelFormat::BGRA8_SRGB;
     let px = make_image(w, h, bpp, bgra);
     let default = encode_with_pref(cfg, &px, w, h, desc.clone(), None);

@@ -576,7 +576,7 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        let bpp = image.pixel_format().layout.bytes_per_pixel() as u8;
+        let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // zenwebp encode is single-threaded; model it as SERIAL.
         let e = crate::heuristics::estimate_encode(image.width(), image.height(), bpp, &self.inner);
         // heuristics models the encoder's working set (VmHWM marginal); the zencodec
@@ -954,14 +954,14 @@ impl WebpEncoder {
 }
 
 fn supports_still_input(spec: &PixelFormat) -> bool {
-    match spec.layout.sample {
+    match spec.layout().sample() {
         SampleType::U8 => {
-            color_range(&spec.color) == SignalRange::Full
-                && spec.color.alpha() != AlphaMode::Premultiplied
-                && (spec.layout == SampleLayout::GRAYA8
+            color_range(spec.color()) == SignalRange::Full
+                && spec.color().alpha() != AlphaMode::Premultiplied
+                && (spec.layout() == SampleLayout::GRAYA8
                     || ENCODE_DESCRIPTORS
                         .iter()
-                        .any(|supported| supported.layout == spec.layout))
+                        .any(|supported| supported.layout() == spec.layout()))
         }
         SampleType::F32 => ENCODE_DESCRIPTORS.contains(spec),
         _ => false,
@@ -999,35 +999,35 @@ fn pixels_to_webp_input<'a>(
     if !supports_still_input(desc) {
         return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
     }
-    if desc.layout == SampleLayout::RGB8 {
+    if desc.layout() == SampleLayout::RGB8 {
         let (bytes, stride_pixels) =
             byte_stride::whole_pixel_rows(pixels).map_err(encode_buffer_error)?;
         Ok((bytes, PixelLayout::Rgb8, w, h, stride_pixels))
-    } else if desc.layout == SampleLayout::RGBA8 {
+    } else if desc.layout() == SampleLayout::RGBA8 {
         let (bytes, stride_pixels) =
             byte_stride::whole_pixel_rows(pixels).map_err(encode_buffer_error)?;
         Ok((bytes, PixelLayout::Rgba8, w, h, stride_pixels))
-    } else if desc.layout == SampleLayout::BGRA8 {
+    } else if desc.layout() == SampleLayout::BGRA8 {
         let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
         let mut rgba = alloc::vec![0u8; raw.len()];
         crate::packed_pixels::bgra_to_rgba(&raw, &mut rgba)
             .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
         Ok((Cow::Owned(rgba), PixelLayout::Rgba8, w, h, w as usize))
-    } else if desc.layout == SampleLayout::RGBX8 {
+    } else if desc.layout() == SampleLayout::RGBX8 {
         // Byte 3 is padding — strip to 3-channel RGB.
         let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
         let mut rgb = alloc::vec![0u8; (w as usize) * (h as usize) * 3];
         crate::packed_pixels::rgba_to_rgb(&raw, &mut rgb)
             .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
         Ok((Cow::Owned(rgb), PixelLayout::Rgb8, w, h, w as usize))
-    } else if desc.layout == SampleLayout::BGRX8 {
+    } else if desc.layout() == SampleLayout::BGRX8 {
         // BGRA layout with padding byte — strip to 3-channel RGB via swap.
         let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
         let mut rgb = alloc::vec![0u8; (w as usize) * (h as usize) * 3];
         crate::packed_pixels::bgra_to_rgb(&raw, &mut rgb)
             .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
         Ok((Cow::Owned(rgb), PixelLayout::Rgb8, w, h, w as usize))
-    } else if desc.layout == SampleLayout::GRAY8 {
+    } else if desc.layout() == SampleLayout::GRAY8 {
         let (bytes, stride_pixels) =
             byte_stride::whole_pixel_rows(pixels).map_err(encode_buffer_error)?;
         // Pass through as L8 — encoder accepts grayscale natively in both
@@ -1035,7 +1035,7 @@ fn pixels_to_webp_input<'a>(
         // happens inside encode_lossless_full) paths. Avoids the 3× alloc
         // that gray→RGB expansion required.
         Ok((bytes, PixelLayout::L8, w, h, stride_pixels))
-    } else if desc.layout == SampleLayout::GRAYA8 {
+    } else if desc.layout() == SampleLayout::GRAYA8 {
         let (bytes, stride_pixels) =
             byte_stride::whole_pixel_rows(pixels).map_err(encode_buffer_error)?;
         Ok((bytes, PixelLayout::La8, w, h, stride_pixels))
@@ -1424,10 +1424,10 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
             )));
         }
         let desc = pixels.format();
-        if desc.layout.sample != SampleType::U8
-            || color_range(&desc.color) != zenpixels::SignalRange::Full
+        if desc.layout().sample() != SampleType::U8
+            || color_range(desc.color()) != zenpixels::SignalRange::Full
             || matches!(
-                desc.color.alpha(),
+                desc.color().alpha(),
                 AlphaMode::Premultiplied | AlphaMode::Undefined
             )
         {
@@ -1435,7 +1435,7 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
         }
         if self.frame_color.as_ref().is_some_and(|previous| {
             previous.clone().with_alpha(AlphaMode::None)
-                != desc.color.clone().with_alpha(AlphaMode::None)
+                != desc.color().clone().with_alpha(AlphaMode::None)
         }) {
             return Err(zencodec::CodecError::of(at!(
                 EncodeError::InvalidBufferSize(
@@ -1443,7 +1443,7 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
                 )
             )));
         }
-        let layout = match desc.layout.order {
+        let layout = match desc.layout().order() {
             ChannelOrder::Rgb => PixelLayout::Rgb8,
             ChannelOrder::Rgba => PixelLayout::Rgba8,
             ChannelOrder::Bgra => PixelLayout::Bgra8,
@@ -1524,7 +1524,7 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
         self.cumulative_ms = next_ms;
         self.last_frame_duration_ms = duration_ms;
         self.frames = frames;
-        self.frame_color = Some(desc.color.clone());
+        self.frame_color = Some(desc.color().clone());
         if let Some(pulse) = &self.pulse {
             how_far::Report::advance(pulse, 1);
         }
@@ -1695,7 +1695,7 @@ impl zencodec::decode::DecoderConfig for WebpDecoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
-        let bpp = image.pixel_format().layout.bytes_per_pixel() as u8;
+        let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // `estimate_decode` returns the VP8 working set (fixed decoder state +
         // ~12 B/px for the row cache, reconstruction buffer and loop-filter
         // accumulator) separately from the output buffer; peak holds both at
@@ -2182,13 +2182,14 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         }
         let info = to_image_info(&native, None);
         desc = zencodec::helpers::pixel_format_for_decoded_pixels(
-            desc.layout,
+            desc.layout(),
             &info.source_color,
             None,
         )
         .map_err(decode_color_error)
         .map_err(zencodec::CodecError::of)?;
-        desc = retained_decode_spec(desc, &self.apply_policy_to_info(info));
+        desc = retained_decode_spec(desc, &self.apply_policy_to_info(info))
+            .map_err(zencodec::CodecError::of)?;
         // Report the post-orientation output geometry + the transform the
         // decoder will apply. `Preserve` applies nothing (output = stored dims);
         // a bake hint outputs the resolved orientation's dims and records it.
@@ -2360,10 +2361,14 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         .map_err(decode_color_error)
         .map_err(zencodec::CodecError::of)?;
         let base_info = self.apply_policy_to_info(base_info);
-        let mut frame_spec = retained_decode_spec(source_desc, &base_info);
-        if frame_spec.layout == SampleLayout::RGBA8 && preferred.contains(&PixelFormat::BGRA8_SRGB)
+        let mut frame_spec =
+            retained_decode_spec(source_desc, &base_info).map_err(zencodec::CodecError::of)?;
+        if frame_spec.layout() == SampleLayout::RGBA8
+            && preferred.contains(&PixelFormat::BGRA8_SRGB)
         {
-            frame_spec.layout = SampleLayout::BGRA8;
+            frame_spec = PixelFormat::new(SampleLayout::BGRA8, frame_spec.color().clone())
+                .map_err(decode_color_error)
+                .map_err(zencodec::CodecError::of)?;
         }
         let orientation = resolve_orientation(self.orientation, base_info.orientation);
         let shared_info = Arc::new(report_probe_for_hint(base_info, self.orientation));
@@ -2576,13 +2581,13 @@ impl WebpDecoder<'_> {
                 .with_channel_count(if has_alpha { 4 } else { 3 })
         };
         let descriptor = zencodec::helpers::pixel_format_for_decoded_pixels(
-            buf.format().layout,
+            buf.format().layout(),
             &info.source_color,
             None,
         )
         .map_err(decode_color_error)?;
         let info = self.apply_policy_to_info(info);
-        let descriptor = retained_decode_spec(descriptor, &info);
+        let descriptor = retained_decode_spec(descriptor, &info)?;
         let buf = buf
             .relabel_format(descriptor)
             .map_err(decode_buffer_error)?
@@ -2630,7 +2635,7 @@ impl WebpDecoder<'_> {
             }
         };
 
-        let has_alpha = buf.format().layout.order.has_alpha_slot();
+        let has_alpha = buf.format().layout().order().has_alpha_slot();
         let native_info = crate::ImageInfo::from_webp(data).ok();
         let info = if let Some(ref ni) = native_info {
             to_image_info(ni, None)
@@ -2641,13 +2646,13 @@ impl WebpDecoder<'_> {
                 .with_channel_count(if has_alpha { 4 } else { 3 })
         };
         let descriptor = zencodec::helpers::pixel_format_for_decoded_pixels(
-            buf.format().layout,
+            buf.format().layout(),
             &info.source_color,
             None,
         )
         .map_err(decode_color_error)?;
         let info = self.apply_policy_to_info(info);
-        let descriptor = retained_decode_spec(descriptor, &info);
+        let descriptor = retained_decode_spec(descriptor, &info)?;
         let buf = buf
             .relabel_format(descriptor)
             .map_err(decode_buffer_error)?
@@ -2679,8 +2684,11 @@ fn decode_buffer_error(error: At<zenpixels::BufferError>) -> At<DecodeError> {
     }
 }
 
-fn retained_decode_spec(spec: PixelFormat, info: &ImageInfo) -> PixelFormat {
-    if let ColorSpace::Icc { profile, alpha, .. } = &spec.color
+fn retained_decode_spec(
+    spec: PixelFormat,
+    info: &ImageInfo,
+) -> Result<PixelFormat, At<DecodeError>> {
+    if let ColorSpace::Icc { profile, alpha, .. } = spec.color()
         && info.source_color.icc_profile.is_none()
     {
         let (primaries, transfer) = zenpixels::icc::IccIdentification::from_icc(profile).map_or(
@@ -2688,14 +2696,15 @@ fn retained_decode_spec(spec: PixelFormat, info: &ImageInfo) -> PixelFormat {
             |identified| (identified.primaries(), identified.transfer()),
         );
         return PixelFormat::new(
-            spec.layout,
+            spec.layout(),
             ColorSpace::SRGB
                 .with_primaries(primaries)
                 .with_transfer(transfer)
                 .with_alpha(*alpha),
-        );
+        )
+        .map_err(decode_color_error);
     }
-    spec
+    Ok(spec)
 }
 
 /// Apply preferred format negotiation to decoded output.
@@ -2703,9 +2712,11 @@ fn negotiate_format(
     mut pixels: PixelBuf,
     preferred: &[PixelFormat],
 ) -> Result<PixelBuf, At<DecodeError>> {
-    if preferred.contains(&PixelFormat::BGRA8_SRGB) && pixels.format().layout == SampleLayout::RGBA8
+    if preferred.contains(&PixelFormat::BGRA8_SRGB)
+        && pixels.format().layout() == SampleLayout::RGBA8
     {
-        let desc = PixelFormat::new(SampleLayout::BGRA8, pixels.format().color.clone());
+        let desc = PixelFormat::new(SampleLayout::BGRA8, pixels.format().color().clone())
+            .map_err(decode_color_error)?;
         let height = pixels.height();
         {
             let mut rows = pixels.as_view_mut();
@@ -3040,7 +3051,7 @@ impl Vp8StreamingDecoder {
         }
 
         descriptor = zencodec::helpers::pixel_format_for_decoded_pixels(
-            descriptor.layout,
+            descriptor.layout(),
             &info.source_color,
             None,
         )
@@ -3120,7 +3131,7 @@ impl zencodec::decode::StreamingDecode for Vp8StreamingDecoder {
         }
 
         // Apply RGBA→BGRA swizzle if negotiated
-        if self.descriptor.layout.order == ChannelOrder::Bgra {
+        if self.descriptor.layout().order() == ChannelOrder::Bgra {
             let strip_data = &mut self.strip_buf[..strip_bytes];
             let _ = crate::packed_pixels::rgba_to_bgra_inplace(strip_data);
         }
@@ -3344,7 +3355,7 @@ impl NativeAnimationFrameDecoder {
         // Re-allocate if frame_buf was taken by render_next_frame_owned.
         let expected_size = self.info.width as usize
             * self.info.height as usize
-            * self.frame_spec.layout.bytes_per_pixel();
+            * self.frame_spec.layout().bytes_per_pixel();
         if self.frame_buf.len() < expected_size {
             crate::decoder::alloc_util::try_resize_zeroed(
                 self.alloc_pref,
@@ -3365,12 +3376,13 @@ impl NativeAnimationFrameDecoder {
                 frame_buf.copy_from_slice(data);
             } else {
                 let mut spec = self.frame_spec.clone();
-                if spec.layout == SampleLayout::BGRA8 {
-                    spec.layout = SampleLayout::RGBA8;
+                if spec.layout() == SampleLayout::BGRA8 {
+                    spec = PixelFormat::new(SampleLayout::RGBA8, spec.color().clone())
+                        .map_err(decode_color_error)?;
                 }
                 let src = PixelView::from_bytes(data, self.stored_width, self.stored_height, &spec)
                     .map_err(decode_buffer_error)?;
-                let stride = self.info.width as usize * spec.layout.bytes_per_pixel();
+                let stride = self.info.width as usize * spec.layout().bytes_per_pixel();
                 let mut dst = zenpixels::PixelViewMut::new(
                     frame_buf,
                     self.info.width,
@@ -3389,7 +3401,7 @@ impl NativeAnimationFrameDecoder {
             Some(duration_ms) => {
                 self.current_duration_ms = duration_ms;
                 // Apply RGBA→BGRA swizzle in-place if preferred.
-                if self.frame_spec.layout == SampleLayout::BGRA8 {
+                if self.frame_spec.layout() == SampleLayout::BGRA8 {
                     crate::packed_pixels::rgba_to_bgra_inplace(&mut self.frame_buf)
                         .expect("validated 4bpp animation canvas");
                 }
@@ -3736,7 +3748,7 @@ fn resolve_webp_icc<'a>(
         }
         _ => AlphaMode::None,
     };
-    let active = active_icc(&spec.color);
+    let active = active_icc(spec.color());
     if let (Some(active), Some(authored)) = (active, authored_icc)
         && active != authored
     {
@@ -3745,7 +3757,7 @@ fn resolve_webp_icc<'a>(
         )));
     }
     let mut source = zencodec::SourceColor::default().with_channel_count(3);
-    let mut current = match &spec.color {
+    let mut current = match spec.color() {
         ColorSpace::Gray {
             transfer,
             range,
@@ -3760,7 +3772,7 @@ fn resolve_webp_icc<'a>(
         },
         color => color.clone().with_alpha(alpha),
     };
-    if spec.layout.sample == SampleType::F32 {
+    if spec.layout().sample() == SampleType::F32 {
         current = current.with_transfer(Transfer::Srgb);
         if let Some(c) = cicp.as_mut()
             && c.transfer_characteristics == 8
@@ -4701,7 +4713,7 @@ mod tests {
         let oneshot_buf = oneshot.into_buffer();
         let oneshot_rows = oneshot_buf.height();
         let oneshot_width = oneshot_buf.width();
-        let bpp = oneshot_buf.format().layout.bytes_per_pixel();
+        let bpp = oneshot_buf.format().layout().bytes_per_pixel();
 
         // Streaming decode — request the same format as oneshot
         let mut stream = dec

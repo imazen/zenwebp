@@ -274,17 +274,20 @@ fn baked_orientation_retains_icc_origin_and_source_encoding() {
 
     assert_eq!((out.width(), out.height()), DISPLAY);
     assert_eq!(out.info().orientation, Orientation::Identity);
-    assert_eq!(out.buffer().origin().icc.as_deref(), Some(profile));
+    assert_eq!(
+        out.buffer().origin().icc().map(AsRef::as_ref),
+        Some(profile)
+    );
     assert!(out.source_encoding_details().is_some());
     let view = out.pixels();
     let zenpixels::ColorSpace::Icc {
         profile: active, ..
-    } = &view.format().color
+    } = &view.format().color()
     else {
         panic!("missing active RGB ICC");
     };
     assert_eq!(active.as_ref(), profile);
-    assert_eq!(view.format().layout, zenpixels::SampleLayout::RGBA8);
+    assert_eq!(view.format().layout(), zenpixels::SampleLayout::RGBA8);
     let (sw, sh) = STORED;
     for y in 0..sh {
         for x in 0..sw {
@@ -349,11 +352,14 @@ fn assert_frame_pixels(
     profile: &[u8],
 ) {
     assert_eq!((view.width(), view.height()), dims);
-    assert_eq!(view.format().layout, zenpixels::SampleLayout::RGBA8);
-    assert_eq!(view.origin().unwrap().icc.as_deref(), Some(profile));
+    assert_eq!(view.format().layout(), zenpixels::SampleLayout::RGBA8);
+    assert_eq!(
+        view.origin().unwrap().icc().map(AsRef::as_ref),
+        Some(profile)
+    );
     let zenpixels::ColorSpace::Icc {
         profile: active, ..
-    } = &view.format().color
+    } = &view.format().color()
     else {
         panic!("missing active ICC");
     };

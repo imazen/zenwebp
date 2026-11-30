@@ -11,7 +11,7 @@ use zenpixels::{PixelBuf, PixelFormat};
 use zenwebp::zencodec::{WebpDecoderConfig, WebpEncoderConfig};
 
 fn view_icc<'a>(view: &'a zenpixels::PixelView<'_>) -> Option<&'a [u8]> {
-    match &view.format().color {
+    match view.format().color() {
         zenpixels::ColorSpace::Icc { profile, .. } => Some(profile),
         _ => None,
     }
