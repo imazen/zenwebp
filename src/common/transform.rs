@@ -1480,8 +1480,7 @@ pub(crate) fn idct_add_residue_i16_sse2_inner(
 
 /// 2-bit-code `i16` IDCT+add for x86 V3 (1 = DC-only, 2 = AC3, 3 = full).
 /// Clears only the touched coefficient slots.
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 pub(crate) fn idct_add_residue_i16_code_sse2_inner(
     _token: X64V3Token,
     coeffs: &mut [i16; 16],
@@ -1507,8 +1506,7 @@ pub(crate) fn idct_add_residue_i16_code_sse2_inner(
 }
 
 /// Transpose two 4×4 `i16` matrices packed side-by-side in four `__m128i` rows.
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn transpose_two_4x4_i16(
     _token: X64V3Token,
     r0: __m128i,
@@ -1534,8 +1532,7 @@ fn transpose_two_4x4_i16(
 
 /// Transform and add TWO horizontally adjacent 4×4 `i16` blocks simultaneously
 /// (mirrors libwebp's `Transform_SSE2(do_two=1)`). Clears both blocks.
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 pub(crate) fn idct_add_residue_i16_two_sse2_inner(
     _token: X64V3Token,
     c0: &mut [i16; 16],
@@ -2510,7 +2507,7 @@ mod neon_transform {
     }
 
     /// 2-bit-code `i16` IDCT+add for NEON (1 = DC-only, 2 = AC3, 3 = full).
-    #[rite]
+    #[attune(neon, inline(hint))]
     pub(crate) fn idct_add_residue_i16_code_neon_inner(
         _token: NeonToken,
         coeffs: &mut [i16; 16],

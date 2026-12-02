@@ -2,7 +2,7 @@
 //!
 //! Replaces the two-stage pipeline (upsample chroma → convert YUV444 → RGB)
 //! with a single pass that keeps everything in registers. Uses archmage SIMD
-//! with `incant!` dispatch across V3 (AVX2+FMA), NEON, and WASM128 tiers.
+//! with `attuned!` dispatch across V3 (AVX2+FMA), NEON, and WASM128 tiers.
 //!
 //! ## Exact math
 //!
@@ -418,9 +418,9 @@ fn fill_2uv_dispatch(
     if bpp == 3 {
         crate::decoder::yuv_fused::fused_row_2uv(rgb_row, y_row, u_near, u_far, v_near, v_far);
     } else {
-        incant!(
+        attuned!(
             fill_2uv_row(rgb_row, y_row, u_near, u_far, v_near, v_far, bpp),
-            [v3, neon, wasm128, scalar]
+            [_v3, _neon, _wasm128, _scalar]
         );
     }
 }
@@ -502,7 +502,7 @@ pub(crate) fn convert_cache_rows_to_strip(
         } else if img_y_row % 2 == 1 {
             let near_start = cache_uv_row * cache_uv_stride;
             let far_start = (cache_uv_row + 1) * cache_uv_stride;
-            incant!(
+            attuned!(
                 fill_2uv_row(
                     rgb_row,
                     y_row,
@@ -512,7 +512,7 @@ pub(crate) fn convert_cache_rows_to_strip(
                     &cache_v[far_start..far_start + chroma_width],
                     bpp,
                 ),
-                [v3, neon, wasm128, scalar]
+                [_v3, _neon, _wasm128, _scalar]
             );
         } else {
             let near_start = cache_uv_row * cache_uv_stride;
@@ -520,7 +520,7 @@ pub(crate) fn convert_cache_rows_to_strip(
             let cache_far_uv = img_far_uv - first_cache_img_uv;
 
             if cache_far_uv < 0 {
-                incant!(
+                attuned!(
                     fill_2uv_row(
                         rgb_row,
                         y_row,
@@ -530,12 +530,12 @@ pub(crate) fn convert_cache_rows_to_strip(
                         &prev_last_v_row[..chroma_width],
                         bpp,
                     ),
-                    [v3, neon, wasm128, scalar]
+                    [_v3, _neon, _wasm128, _scalar]
                 );
             } else {
                 debug_assert!(cache_far_uv >= 0);
                 let far_start = cache_far_uv as usize * cache_uv_stride;
-                incant!(
+                attuned!(
                     fill_2uv_row(
                         rgb_row,
                         y_row,
@@ -545,7 +545,7 @@ pub(crate) fn convert_cache_rows_to_strip(
                         &cache_v[far_start..far_start + chroma_width],
                         bpp,
                     ),
-                    [v3, neon, wasm128, scalar]
+                    [_v3, _neon, _wasm128, _scalar]
                 );
             }
         }
@@ -609,7 +609,7 @@ fn fill_1uv_row(rgb: &mut [u8], y_row: &[u8], u_row: &[u8], v_row: &[u8], bpp: u
 // ============================================================================
 
 /// Scalar: process one Y row using two chroma rows (near + far).
-fn fill_2uv_row_scalar(
+fn fill_2uv_row_scalar_t(
     _token: archmage::ScalarToken,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -683,7 +683,7 @@ pub(crate) fn fill_2uv_row_generic(
 // ============================================================================
 
 #[cfg(target_arch = "x86_64")]
-fn fill_2uv_row_v3(
+fn fill_2uv_row_v3_t(
     token: archmage::X64V3Token,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -800,7 +800,7 @@ mod x86_impl {
 
     /// AVX2 256-bit paired fancy upsample: 32 chroma quads → BOTH top-row `(top_d1, top_d2)`
     /// AND bottom-row `(bot_d1, bot_d2)` in one pass (reuses `m1`, `m2` via exact symmetry).
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn fancy_upsample_32_pair_avx2(
         a: __m256i,
         b: __m256i,
@@ -843,7 +843,7 @@ mod x86_impl {
     }
 
     /// AVX2 256-bit single-row fancy upsample: 32 chroma quads → `(diag1, diag2)`.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn fancy_upsample_32_single_avx2(
         a: __m256i,
         b: __m256i,
@@ -882,7 +882,7 @@ mod x86_impl {
     }
 
     /// 128-bit paired fancy upsample: 16 chroma quads → top `(t1, t2)` and bottom `(b1, b2)`.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn fancy_upsample_16_pair_sse2(
         a: __m128i,
         b: __m128i,
@@ -926,7 +926,7 @@ mod x86_impl {
     }
 
     /// Convert 16 YUV444 pixels (u8 in high byte of each u16 lane) → (R, G, B) i16x16.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn yuv_to_rgb_16_avx2(y: __m256i, u: __m256i, v: __m256i) -> (__m256i, __m256i, __m256i) {
         let k19077 = _mm256_set1_epi16(19077);
         let k26149 = _mm256_set1_epi16(26149);
@@ -960,7 +960,7 @@ mod x86_impl {
     }
 
     /// Pack 3 channels (16 pixels per 128-bit lane) → 48 bytes per lane via `vpshufb`.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn store_3ch_32_split_avx2(
         c0: __m256i,
         c1: __m256i,
@@ -1056,7 +1056,7 @@ mod x86_impl {
     }
 
     /// Pack 4 channels (16 pixels per 128-bit lane) → 64 bytes per lane via 256-bit stores.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn store_4ch_32_split_avx2(
         c0: __m256i,
         c1: __m256i,
@@ -1087,7 +1087,7 @@ mod x86_impl {
     }
 
     /// Convert 32 YUV444 pixels (16 in lane 0, 16 in lane 1) and store directly in `FMT`.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn convert_and_store_32_split_avx2<const FMT: u8>(
         y: __m256i,
         u: __m256i,
@@ -1163,7 +1163,7 @@ mod x86_impl {
     }
 
     /// Emit 64 pixels for one row given already-upsampled 256-bit `(u_d1, u_d2, v_d1, v_d2)`.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn emit_64_row_avx2<const FMT: u8>(
         y: &[u8; 64],
         u_d1: __m256i,
@@ -1194,7 +1194,7 @@ mod x86_impl {
     }
 
     /// Emit 32 pixels for one row given already-upsampled 128-bit `(u_d1, u_d2, v_d1, v_d2)`.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn emit_32_row_avx2<const FMT: u8>(
         y: &[u8; 32],
         u_d1: __m128i,
@@ -1220,7 +1220,7 @@ mod x86_impl {
 
     /// Paired-row AVX2 fancy upsample + YUV→`FMT` conversion:
     /// `dst_top` uses `(near = top, far = bot)`, `dst_bot` uses `(near = bot, far = top)`.
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     #[allow(clippy::too_many_arguments)]
     fn fill_2uv_pair_avx2<const FMT: u8>(
         dst_top: &mut [u8],
@@ -1386,7 +1386,7 @@ mod x86_impl {
     }
 
     /// Single-row AVX2 fancy upsample + YUV→`FMT` conversion (for unpaired MB boundary rows).
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     fn fill_2uv_single_avx2<const FMT: u8>(
         dst: &mut [u8],
         y_row: &[u8],
@@ -1502,7 +1502,7 @@ mod x86_impl {
         }
     }
 
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     #[allow(clippy::too_many_arguments)]
     fn convert_cache_rows_fmt<const FMT: u8>(
         cache_y: &[u8],
@@ -1634,7 +1634,7 @@ mod x86_impl {
         }
     }
 
-    #[rite(v3, import_intrinsics)]
+    #[attune(v3, import_intrinsics, inline(hint))]
     #[allow(clippy::too_many_arguments)]
     fn yuv420_to_slice_fmt<const FMT: u8>(
         ybuf: &[u8],
@@ -1697,8 +1697,8 @@ mod x86_impl {
         }
     }
 
-    /// Single `#[arcane]` entry per MB row for streaming cache → strided slice.
-    #[arcane]
+    /// Single `#[attune(wrap)]` entry per MB row for streaming cache → strided slice.
+    #[attune(wrap)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn convert_cache_rows_v3(
         _token: X64V3Token,
@@ -1747,8 +1747,8 @@ mod x86_impl {
         }
     }
 
-    /// Single `#[arcane]` entry for full-frame YUV420 → strided slice.
-    #[arcane]
+    /// Single `#[attune(wrap)]` entry for full-frame YUV420 → strided slice.
+    #[attune(wrap)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn yuv420_to_slice_v3(
         _token: X64V3Token,
@@ -1779,8 +1779,8 @@ mod x86_impl {
         }
     }
 
-    /// Single `#[arcane]` entry point for one interior row (used by unit tests & strip helper).
-    #[arcane]
+    /// Single `#[attune(wrap)]` entry point for one interior row (used by unit tests & strip helper).
+    #[attune(wrap)]
     pub(super) fn fill_2uv_row_arcane(
         _token: X64V3Token,
         rgb: &mut [u8],
@@ -1804,7 +1804,7 @@ mod x86_impl {
 // ============================================================================
 
 #[cfg(target_arch = "aarch64")]
-fn fill_2uv_row_neon(
+fn fill_2uv_row_neon_t(
     token: archmage::NeonToken,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -1840,7 +1840,7 @@ mod neon_impl {
     /// Matches libwebp UPSAMPLE_16PIXELS macro (NEON variant).
     /// Input: 8-element halves (near[cx..cx+8], near[cx+1..cx+9], far[..], far[..+1])
     /// Output: 16-element interleaved result.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn upsample_16pixels_neon(
         _token: NeonToken,
         a: uint8x8_t,
@@ -1887,7 +1887,7 @@ mod neon_impl {
 
     /// Convert 16 YUV444 pixels to interleaved RGB and store 48 bytes.
     /// Uses vst3q_u8 for hardware-accelerated RGB interleaving.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn convert_and_store_rgb16_neon(
         _token: NeonToken,
         y_vals: uint8x16_t,
@@ -1903,7 +1903,7 @@ mod neon_impl {
 
     /// Convert 16 YUV444 pixels to interleaved RGBA and store 64 bytes.
     /// Uses vst4q_u8 for hardware-accelerated RGBA interleaving.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn convert_and_store_rgba16_neon(
         _token: NeonToken,
         y_vals: uint8x16_t,
@@ -1920,7 +1920,7 @@ mod neon_impl {
 
     /// Core YUV→RGB conversion for 16 pixels. Returns (R, G, B) as uint8x16_t.
     /// Math matches libwebp upsampling_neon.c exactly.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn yuv_to_rgb_16_neon(
         _token: NeonToken,
         y_vals: uint8x16_t,
@@ -1997,9 +1997,9 @@ mod neon_impl {
         (r, g, b)
     }
 
-    /// Single `#[arcane]` entry point for one interior row.
+    /// Single `#[attune(wrap)]` entry point for one interior row.
     /// Handles both RGB (bpp=3) and RGBA (bpp=4).
-    #[arcane]
+    #[attune(wrap)]
     pub(super) fn fill_2uv_row_arcane(
         _token: NeonToken,
         rgb: &mut [u8],
@@ -2190,7 +2190,7 @@ mod neon_impl {
 // ============================================================================
 
 #[cfg(target_arch = "wasm32")]
-fn fill_2uv_row_wasm128(
+fn fill_2uv_row_wasm128_t(
     _token: archmage::Wasm128Token,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -2224,7 +2224,7 @@ mod tests {
     use crate::{DecodeConfig, DecodeRequest, EncodeRequest, EncoderConfig, PixelLayout};
     #[allow(unused_imports)]
     use alloc::{vec, vec::Vec};
-    use archmage::incant;
+    use archmage::attuned;
 
     fn encode_lossy(rgb: &[u8], w: usize, h: usize, quality: f32) -> alloc::vec::Vec<u8> {
         let config = EncoderConfig::new_lossy()
@@ -2538,9 +2538,9 @@ mod tests {
 
             let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
                 let mut output = vec![0u8; width * bpp];
-                incant!(
+                attuned!(
                     super::fill_2uv_row(&mut output, &y_row, &u_near, &u_far, &v_near, &v_far, bpp,),
-                    [v3, neon, wasm128, scalar]
+                    [_v3, _neon, _wasm128, _scalar]
                 );
 
                 assert_eq!(
@@ -2581,7 +2581,7 @@ mod tests {
 
                 let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
                     let mut output = vec![0u8; width * bpp];
-                    incant!(
+                    attuned!(
                         super::fill_2uv_row(
                             &mut output,
                             &y_row,
@@ -2591,7 +2591,7 @@ mod tests {
                             &v_far,
                             bpp,
                         ),
-                        [v3, neon, wasm128, scalar]
+                        [_v3, _neon, _wasm128, _scalar]
                     );
 
                     assert_eq!(

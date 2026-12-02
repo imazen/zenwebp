@@ -267,7 +267,7 @@ pub(crate) fn apply_predictor_transform_strip(
     }
     let strip_pixels = num_rows * w;
     let src_opt = in_rows.map(|s| &s[..strip_pixels]);
-    incant!(
+    attuned!(
         apply_predictor_strip_impl(
             src_opt,
             strip_buf,
@@ -277,14 +277,14 @@ pub(crate) fn apply_predictor_transform_strip(
             size_bits,
             predictor_data
         ),
-        [v3, v1, neon, wasm128, scalar]
+        [_v3, _v1, _neon, _wasm128, _scalar]
     );
     // Save the last reconstructed row into slot 0 for the next strip.
     strip_buf.copy_within(num_rows * w..(num_rows + 1) * w, 0);
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_predictor_strip_impl_v3(
+fn apply_predictor_strip_impl_v3_t(
     token: X64V3Token,
     in_rows: Option<&[u32]>,
     strip_buf: &mut [u32],
@@ -307,7 +307,7 @@ fn apply_predictor_strip_impl_v3(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_predictor_strip_impl_v1(
+fn apply_predictor_strip_impl_v1_t(
     token: X64V1Token,
     in_rows: Option<&[u32]>,
     strip_buf: &mut [u32],
@@ -333,7 +333,7 @@ fn apply_predictor_strip_impl_v1(
 }
 
 #[cfg(target_arch = "aarch64")]
-fn apply_predictor_strip_impl_neon(
+fn apply_predictor_strip_impl_neon_t(
     token: NeonToken,
     in_rows: Option<&[u32]>,
     strip_buf: &mut [u32],
@@ -362,7 +362,7 @@ fn apply_predictor_strip_impl_neon(
     #[cfg(target_endian = "big")]
     {
         let _ = token;
-        apply_predictor_strip_impl_scalar(
+        apply_predictor_strip_impl_scalar_t(
             ScalarToken,
             in_rows,
             strip_buf,
@@ -376,7 +376,7 @@ fn apply_predictor_strip_impl_neon(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn apply_predictor_strip_impl_wasm128(
+fn apply_predictor_strip_impl_wasm128_t(
     token: Wasm128Token,
     in_rows: Option<&[u32]>,
     strip_buf: &mut [u32],
@@ -518,7 +518,7 @@ fn dispatch_predictor_run_scalar(
     }
 }
 
-pub(crate) fn apply_predictor_strip_impl_scalar(
+pub(crate) fn apply_predictor_strip_impl_scalar_t(
     _token: ScalarToken,
     in_rows: Option<&[u32]>,
     strip_buf: &mut [u32],
@@ -631,7 +631,7 @@ pub(crate) fn apply_color_transform_strip(
     }
     let len = num_rows * w;
     if let Some(src) = in_rows {
-        incant!(
+        attuned!(
             apply_color_strip_src_impl(
                 &src[..len],
                 &mut out_rows[..len],
@@ -641,10 +641,10 @@ pub(crate) fn apply_color_transform_strip(
                 size_bits,
                 transform_data
             ),
-            [v3, v1, neon, wasm128, scalar]
+            [_v3, _v1, _neon, _wasm128, _scalar]
         );
     } else {
-        incant!(
+        attuned!(
             apply_color_strip_inplace_impl(
                 &mut out_rows[..len],
                 width,
@@ -653,13 +653,13 @@ pub(crate) fn apply_color_transform_strip(
                 size_bits,
                 transform_data
             ),
-            [v3, v1, neon, wasm128, scalar]
+            [_v3, _v1, _neon, _wasm128, _scalar]
         );
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_color_strip_src_impl_v3(
+fn apply_color_strip_src_impl_v3_t(
     token: X64V3Token,
     src: &[u32],
     dst: &mut [u32],
@@ -682,7 +682,7 @@ fn apply_color_strip_src_impl_v3(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_color_strip_inplace_impl_v3(
+fn apply_color_strip_inplace_impl_v3_t(
     token: X64V3Token,
     data: &mut [u32],
     width: u16,
@@ -703,7 +703,7 @@ fn apply_color_strip_inplace_impl_v3(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_color_strip_src_impl_v1(
+fn apply_color_strip_src_impl_v1_t(
     token: X64V1Token,
     src: &[u32],
     dst: &mut [u32],
@@ -726,7 +726,7 @@ fn apply_color_strip_src_impl_v1(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_color_strip_inplace_impl_v1(
+fn apply_color_strip_inplace_impl_v1_t(
     token: X64V1Token,
     data: &mut [u32],
     width: u16,
@@ -747,7 +747,7 @@ fn apply_color_strip_inplace_impl_v1(
 }
 
 #[cfg(target_arch = "aarch64")]
-fn apply_color_strip_src_impl_neon(
+fn apply_color_strip_src_impl_neon_t(
     _token: NeonToken,
     src: &[u32],
     dst: &mut [u32],
@@ -770,7 +770,7 @@ fn apply_color_strip_src_impl_neon(
         );
     }
     #[cfg(target_endian = "big")]
-    apply_color_strip_src_impl_scalar(
+    apply_color_strip_src_impl_scalar_t(
         ScalarToken,
         src,
         dst,
@@ -783,7 +783,7 @@ fn apply_color_strip_src_impl_neon(
 }
 
 #[cfg(target_arch = "aarch64")]
-fn apply_color_strip_inplace_impl_neon(
+fn apply_color_strip_inplace_impl_neon_t(
     _token: NeonToken,
     data: &mut [u32],
     width: u16,
@@ -802,7 +802,7 @@ fn apply_color_strip_inplace_impl_neon(
         transform_data,
     );
     #[cfg(target_endian = "big")]
-    apply_color_strip_inplace_impl_scalar(
+    apply_color_strip_inplace_impl_scalar_t(
         ScalarToken,
         data,
         width,
@@ -814,7 +814,7 @@ fn apply_color_strip_inplace_impl_neon(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn apply_color_strip_src_impl_wasm128(
+fn apply_color_strip_src_impl_wasm128_t(
     _token: Wasm128Token,
     src: &[u32],
     dst: &mut [u32],
@@ -836,7 +836,7 @@ fn apply_color_strip_src_impl_wasm128(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn apply_color_strip_inplace_impl_wasm128(
+fn apply_color_strip_inplace_impl_wasm128_t(
     _token: Wasm128Token,
     data: &mut [u32],
     width: u16,
@@ -855,7 +855,7 @@ fn apply_color_strip_inplace_impl_wasm128(
     );
 }
 
-fn apply_color_strip_src_impl_scalar(
+fn apply_color_strip_src_impl_scalar_t(
     _token: ScalarToken,
     src: &[u32],
     dst: &mut [u32],
@@ -890,7 +890,7 @@ fn apply_color_strip_src_impl_scalar(
     }
 }
 
-fn apply_color_strip_inplace_impl_scalar(
+fn apply_color_strip_inplace_impl_scalar_t(
     _token: ScalarToken,
     data: &mut [u32],
     width: u16,
@@ -927,41 +927,41 @@ fn apply_color_strip_inplace_impl_scalar(
 pub(crate) fn apply_subtract_green_strip(in_rows: Option<&[u32]>, out_rows: &mut [u32]) {
     if let Some(src) = in_rows {
         let n = out_rows.len();
-        incant!(
+        attuned!(
             apply_subtract_green_src_impl(&src[..n], out_rows),
-            [v3, v1, neon, wasm128, scalar]
+            [_v3, _v1, _neon, _wasm128, _scalar]
         );
     } else {
-        incant!(
+        attuned!(
             apply_subtract_green_inplace_impl(out_rows),
-            [v3, v1, neon, wasm128, scalar]
+            [_v3, _v1, _neon, _wasm128, _scalar]
         );
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_subtract_green_src_impl_v3(token: X64V3Token, src: &[u32], dst: &mut [u32]) {
+fn apply_subtract_green_src_impl_v3_t(token: X64V3Token, src: &[u32], dst: &mut [u32]) {
     super::lossless_transform_simd::add_green_src_v3_entry(token, src, dst);
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_subtract_green_inplace_impl_v3(token: X64V3Token, data: &mut [u32]) {
+fn apply_subtract_green_inplace_impl_v3_t(token: X64V3Token, data: &mut [u32]) {
     super::lossless_transform_simd::add_green_inplace_v3_entry(token, data);
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_subtract_green_src_impl_v1(token: X64V1Token, src: &[u32], dst: &mut [u32]) {
+fn apply_subtract_green_src_impl_v1_t(token: X64V1Token, src: &[u32], dst: &mut [u32]) {
     dst.copy_from_slice(src);
     super::lossless_transform_simd::add_green_inplace_sse2_entry(token, dst);
 }
 
 #[cfg(target_arch = "x86_64")]
-fn apply_subtract_green_inplace_impl_v1(token: X64V1Token, data: &mut [u32]) {
+fn apply_subtract_green_inplace_impl_v1_t(token: X64V1Token, data: &mut [u32]) {
     super::lossless_transform_simd::add_green_inplace_sse2_entry(token, data);
 }
 
 #[cfg(target_arch = "aarch64")]
-fn apply_subtract_green_src_impl_neon(token: NeonToken, src: &[u32], dst: &mut [u32]) {
+fn apply_subtract_green_src_impl_neon_t(token: NeonToken, src: &[u32], dst: &mut [u32]) {
     #[cfg(target_endian = "little")]
     {
         dst.copy_from_slice(src);
@@ -970,39 +970,39 @@ fn apply_subtract_green_src_impl_neon(token: NeonToken, src: &[u32], dst: &mut [
     #[cfg(target_endian = "big")]
     {
         let _ = token;
-        apply_subtract_green_src_impl_scalar(ScalarToken, src, dst);
+        apply_subtract_green_src_impl_scalar_t(ScalarToken, src, dst);
     }
 }
 
 #[cfg(target_arch = "aarch64")]
-fn apply_subtract_green_inplace_impl_neon(token: NeonToken, data: &mut [u32]) {
+fn apply_subtract_green_inplace_impl_neon_t(token: NeonToken, data: &mut [u32]) {
     #[cfg(target_endian = "little")]
     super::lossless_transform_simd::add_green_inplace_portable(token, data);
     #[cfg(target_endian = "big")]
     {
         let _ = token;
-        apply_subtract_green_inplace_impl_scalar(ScalarToken, data);
+        apply_subtract_green_inplace_impl_scalar_t(ScalarToken, data);
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn apply_subtract_green_src_impl_wasm128(token: Wasm128Token, src: &[u32], dst: &mut [u32]) {
+fn apply_subtract_green_src_impl_wasm128_t(token: Wasm128Token, src: &[u32], dst: &mut [u32]) {
     dst.copy_from_slice(src);
     super::lossless_transform_simd::add_green_inplace_portable(token, dst);
 }
 
 #[cfg(target_arch = "wasm32")]
-fn apply_subtract_green_inplace_impl_wasm128(token: Wasm128Token, data: &mut [u32]) {
+fn apply_subtract_green_inplace_impl_wasm128_t(token: Wasm128Token, data: &mut [u32]) {
     super::lossless_transform_simd::add_green_inplace_portable(token, data);
 }
 
-fn apply_subtract_green_src_impl_scalar(_token: ScalarToken, src: &[u32], dst: &mut [u32]) {
+fn apply_subtract_green_src_impl_scalar_t(_token: ScalarToken, src: &[u32], dst: &mut [u32]) {
     for (&s, d) in src.iter().zip(dst.iter_mut()) {
         *d = add_green_pixel(s);
     }
 }
 
-fn apply_subtract_green_inplace_impl_scalar(_token: ScalarToken, data: &mut [u32]) {
+fn apply_subtract_green_inplace_impl_scalar_t(_token: ScalarToken, data: &mut [u32]) {
     for px in data.iter_mut() {
         *px = add_green_pixel(*px);
     }
@@ -1170,7 +1170,7 @@ mod tests {
             let n = (h - y).min(NUM_STRIP_ROWS);
             let src = &input[y * w..(y + n) * w];
             if scalar_only {
-                apply_predictor_strip_impl_scalar(
+                apply_predictor_strip_impl_scalar_t(
                     ScalarToken,
                     Some(src),
                     &mut strip_buf,
@@ -1258,7 +1258,7 @@ mod tests {
                 .collect();
 
             let mut expected = vec![0u32; input.len()];
-            apply_color_strip_src_impl_scalar(
+            apply_color_strip_src_impl_scalar_t(
                 ScalarToken,
                 &input,
                 &mut expected,
@@ -1304,7 +1304,7 @@ mod tests {
                 .map(|i| (i as u32).wrapping_mul(0x1656_67b1) ^ 0xa5a5_5a5a)
                 .collect();
             let mut expected = input.clone();
-            apply_subtract_green_inplace_impl_scalar(ScalarToken, &mut expected);
+            apply_subtract_green_inplace_impl_scalar_t(ScalarToken, &mut expected);
 
             let mut out_src = vec![0u32; len];
             apply_subtract_green_strip(Some(&input), &mut out_src);

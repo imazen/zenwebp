@@ -1,7 +1,7 @@
 //! Fused prediction + IDCT pipeline for the v2 VP8 decoder.
 //!
 //! Combines border update, prediction, IDCT, border extraction, and cache
-//! write into single `#[arcane]` / `#[rite]` regions per architecture. This puts
+//! write into single `#[attune]` regions per architecture. This puts
 //! all prediction loops + IDCT in one `target_feature` region, enabling
 //! autovectorization and eliminating per-block dispatch overhead.
 //!
@@ -53,7 +53,7 @@ pub(super) fn process_luma_mb(
 
     let nz_y = mb_entry.nz_y;
 
-    incant!(
+    attuned!(
         process_luma_mb_dispatch(
             ws,
             coeff_blocks,
@@ -63,7 +63,7 @@ pub(super) fn process_luma_mb(
             mbx,
             mby
         ),
-        [v3, neon, wasm128, scalar]
+        [_v3, _neon, _wasm128, _scalar]
     );
 
     extract_luma_borders_and_copy_to_cache(
@@ -104,7 +104,7 @@ pub(super) fn process_chroma_mb(
 
     let nz_uv = mb_entry.nz_uv;
 
-    incant!(
+    attuned!(
         process_chroma_dispatch(
             uws,
             vws,
@@ -114,7 +114,7 @@ pub(super) fn process_chroma_mb(
             mbx,
             mby
         ),
-        [v3, neon, wasm128, scalar]
+        [_v3, _neon, _wasm128, _scalar]
     );
 
     extract_chroma_borders_and_copy_to_cache(
@@ -138,13 +138,12 @@ pub(super) fn process_chroma_mb(
 }
 
 // =============================================================================
-// x86_64 V3 `#[rite]` entry points (inlined directly into `process_mb_row_v3`)
+// x86_64 V3 `#[attune]` entry points (inlined directly into `process_mb_row_v3`)
 // =============================================================================
 
 /// Process one macroblock's luma border update + prediction + IDCT + cache copy
-/// directly inside an `#[arcane]` X64V3Token row loop (zero per-MB dispatch).
-#[cfg(target_arch = "x86_64")]
-#[archmage::rite]
+/// directly inside an `#[attune(wrap)]` X64V3Token row loop (zero per-MB dispatch).
+#[archmage::attune(v3, inline(hint))]
 pub(super) fn process_luma_mb_v3_inner(
     token: archmage::X64V3Token,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
@@ -181,9 +180,8 @@ pub(super) fn process_luma_mb_v3_inner(
 }
 
 /// Process one macroblock's chroma border update + prediction + IDCT + cache copy
-/// directly inside an `#[arcane]` X64V3Token row loop (zero per-MB dispatch).
-#[cfg(target_arch = "x86_64")]
-#[archmage::rite]
+/// directly inside an `#[attune(wrap)]` X64V3Token row loop (zero per-MB dispatch).
+#[archmage::attune(v3, inline(hint))]
 pub(super) fn process_chroma_mb_v3_inner(
     token: archmage::X64V3Token,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -226,12 +224,12 @@ pub(super) fn process_chroma_mb_v3_inner(
 }
 
 // =============================================================================
-// incant! dispatch wrappers
+// attuned! dispatch wrappers
 // =============================================================================
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn process_luma_mb_dispatch_v3(
+fn process_luma_mb_dispatch_v3_t(
     token: X64V3Token,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
     coeff_blocks: &mut [i16; MB_COEFF_SIZE],
@@ -246,7 +244,7 @@ fn process_luma_mb_dispatch_v3(
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn process_luma_mb_dispatch_neon(
+fn process_luma_mb_dispatch_neon_t(
     token: NeonToken,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
     coeff_blocks: &mut [i16; MB_COEFF_SIZE],
@@ -261,7 +259,7 @@ fn process_luma_mb_dispatch_neon(
 
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-fn process_luma_mb_dispatch_wasm128(
+fn process_luma_mb_dispatch_wasm128_t(
     token: Wasm128Token,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
     coeff_blocks: &mut [i16; MB_COEFF_SIZE],
@@ -276,7 +274,7 @@ fn process_luma_mb_dispatch_wasm128(
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn process_chroma_dispatch_v3(
+fn process_chroma_dispatch_v3_t(
     token: X64V3Token,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
     vws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -291,7 +289,7 @@ fn process_chroma_dispatch_v3(
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-fn process_chroma_dispatch_neon(
+fn process_chroma_dispatch_neon_t(
     token: NeonToken,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
     vws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -315,7 +313,7 @@ fn process_chroma_dispatch_neon(
 
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-fn process_chroma_dispatch_wasm128(
+fn process_chroma_dispatch_wasm128_t(
     token: Wasm128Token,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
     vws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -339,7 +337,7 @@ fn process_chroma_dispatch_wasm128(
 
 #[cold]
 #[inline(never)]
-fn process_chroma_dispatch_scalar(
+fn process_chroma_dispatch_scalar_t(
     _token: ScalarToken,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
     vws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -358,8 +356,7 @@ fn process_chroma_dispatch_scalar(
 // =============================================================================
 
 /// Luma prediction + IDCT within a single AVX2+FMA target_feature region.
-#[cfg(target_arch = "x86_64")]
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 fn process_luma_mb_v3(
     _token: archmage::X64V3Token,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
@@ -375,8 +372,7 @@ fn process_luma_mb_v3(
 }
 
 /// Chroma prediction + IDCT within a single AVX2+FMA target_feature region.
-#[cfg(target_arch = "x86_64")]
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 fn process_chroma_predict_and_idct_v3(
     _token: archmage::X64V3Token,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -394,8 +390,7 @@ fn process_chroma_predict_and_idct_v3(
 /// Transform a horizontally adjacent pair of 4×4 blocks (`i0` and `i0 + 1`) at `(x0, y0)`
 /// and `(x0 + 4, y0)`, using 2-block parallel SSE2 when either block is full (`code == 3`)
 /// and both are non-zero.
-#[cfg(target_arch = "x86_64")]
-#[archmage::rite]
+#[archmage::attune(v3, inline(hint))]
 fn idct_pair_x86(
     token: archmage::X64V3Token,
     ws: &mut [u8],
@@ -442,9 +437,8 @@ fn idct_pair_x86(
     }
 }
 
-/// Luma IDCT for x86 (rite — inlines into arcane callers).
-#[cfg(target_arch = "x86_64")]
-#[archmage::rite]
+/// Luma IDCT for x86 (`#[attune(v3)]` — inlines into attuned callers).
+#[archmage::attune(v3, inline(hint))]
 fn luma_idct_x86(
     _token: archmage::X64V3Token,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
@@ -496,9 +490,8 @@ fn luma_idct_x86(
     }
 }
 
-/// Chroma IDCT for x86 (rite).
-#[cfg(target_arch = "x86_64")]
-#[archmage::rite]
+/// Chroma IDCT for x86 (`#[attune(v3)]`).
+#[archmage::attune(v3, inline(hint))]
 fn chroma_idct_x86(
     _token: archmage::X64V3Token,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -532,8 +525,7 @@ fn chroma_idct_x86(
 // aarch64: NEON pipeline
 // =============================================================================
 
-#[cfg(target_arch = "aarch64")]
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 fn process_luma_mb_neon(
     _token: archmage::NeonToken,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
@@ -548,8 +540,7 @@ fn process_luma_mb_neon(
     luma_idct_neon(_token, ws, coeff_blocks, luma_mode, bpred, nz_y);
 }
 
-#[cfg(target_arch = "aarch64")]
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 fn process_chroma_predict_and_idct_neon(
     _token: archmage::NeonToken,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -564,8 +555,7 @@ fn process_chroma_predict_and_idct_neon(
     chroma_idct_neon(_token, uws, vws, coeff_blocks, nz_uv);
 }
 
-#[cfg(target_arch = "aarch64")]
-#[archmage::rite]
+#[archmage::attune(neon, inline(hint))]
 fn luma_idct_neon(
     _token: archmage::NeonToken,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
@@ -612,8 +602,7 @@ fn luma_idct_neon(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[archmage::rite]
+#[archmage::attune(neon, inline(hint))]
 fn chroma_idct_neon(
     _token: archmage::NeonToken,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -656,8 +645,7 @@ fn chroma_idct_neon(
 // wasm32: WASM SIMD128 pipeline
 // =============================================================================
 
-#[cfg(target_arch = "wasm32")]
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 fn process_luma_mb_wasm128(
     _token: archmage::Wasm128Token,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
@@ -672,8 +660,7 @@ fn process_luma_mb_wasm128(
     luma_idct_scalar(ws, coeff_blocks, luma_mode, bpred, nz_y);
 }
 
-#[cfg(target_arch = "wasm32")]
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 fn process_chroma_predict_and_idct_wasm128(
     _token: archmage::Wasm128Token,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
@@ -870,7 +857,7 @@ fn chroma_idct_scalar(
 /// Scalar dispatch wrapper for luma predict + IDCT.
 #[cold]
 #[inline(never)]
-fn process_luma_mb_dispatch_scalar(
+fn process_luma_mb_dispatch_scalar_t(
     _token: ScalarToken,
     ws: &mut [u8; LUMA_BLOCK_SIZE],
     coeff_blocks: &mut [i16; MB_COEFF_SIZE],

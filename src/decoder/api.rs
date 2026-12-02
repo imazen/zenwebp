@@ -632,7 +632,7 @@ impl<'a> DecodeRequest<'a> {
             self.stop,
             self.pulse,
             output,
-            self.stride_pixels,
+            StrideSpec::Pixels(self.stride_pixels),
             OutputFormat::Rgba,
             emit_rgba_rows,
         )?;
@@ -671,7 +671,7 @@ impl<'a> DecodeRequest<'a> {
             self.stop,
             self.pulse,
             output,
-            self.stride_pixels,
+            StrideSpec::Pixels(self.stride_pixels),
             OutputFormat::Rgb,
             emit_rgb_rows,
         )?;
@@ -692,6 +692,166 @@ impl<'a> DecodeRequest<'a> {
             } else {
                 garb::bytes::rgba_to_rgb_strided(&pixels, output, wu, hu, wu * 4, dst_stride)
                     .map_err(|e| at!(garb_err(e)))?;
+            }
+        }
+        Ok((w, h))
+    }
+
+    /// Decode directly into a packed buffer in any supported [`OutputFormat`].
+    ///
+    /// Static VP8 and VP8L images decode in a single pass and single allocation
+    /// (zero intermediate RGBA buffer or channel-swizzle pass). Animated images
+    /// decode to their native format and convert to `format`.
+    #[allow(dead_code)]
+    pub(crate) fn decode_format(self, format: OutputFormat) -> DecodeResult<(Vec<u8>, u32, u32)> {
+        let options = self.config.to_options();
+        match decode_static_or_native(
+            self.data,
+            &options,
+            &self.config.limits,
+            self.stop,
+            self.pulse,
+            format,
+            emit_rows_for_format(format),
+        )? {
+            (StaticDecode::Done(pixels), w, h) => Ok((pixels, w, h)),
+            (StaticDecode::Native { pixels, has_alpha }, w, h) => {
+                let pref = self.config.limits.alloc_pref;
+                let out = match format {
+                    OutputFormat::Rgba => native_to_rgba(pixels, w, h, has_alpha, pref)?,
+                    OutputFormat::Rgb => {
+                        if !has_alpha {
+                            pixels
+                        } else {
+                            let mut rgb = super::alloc_util::alloc_zeroed(
+                                pref,
+                                true,
+                                (w as usize) * (h as usize) * 3,
+                            )
+                            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                            garb::bytes::rgba_to_rgb(&pixels, &mut rgb)
+                                .map_err(|e| at!(garb_err(e)))?;
+                            rgb
+                        }
+                    }
+                    OutputFormat::Bgra => {
+                        let mut rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
+                        garb::bytes::rgba_to_bgra_inplace(&mut rgba)
+                            .map_err(|e| at!(garb_err(e)))?;
+                        rgba
+                    }
+                    OutputFormat::Argb => {
+                        let mut rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
+                        garb::bytes::rgba_to_argb_inplace(&mut rgba)
+                            .map_err(|e| at!(garb_err(e)))?;
+                        rgba
+                    }
+                    OutputFormat::Bgr => {
+                        let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
+                        let mut bgr = super::alloc_util::alloc_zeroed(
+                            pref,
+                            true,
+                            (w as usize) * (h as usize) * 3,
+                        )
+                        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                        garb::bytes::rgba_to_bgr(&rgba, &mut bgr).map_err(|e| at!(garb_err(e)))?;
+                        bgr
+                    }
+                };
+                Ok((out, w, h))
+            }
+        }
+    }
+
+    /// Decode directly into a caller buffer with an arbitrary byte row stride.
+    ///
+    /// Unlike [`stride`](Self::stride) (which counts whole pixels), `dst_stride_bytes`
+    /// may be any byte stride `>= width * format.bpp()`, including non-pixel-aligned
+    /// SIMD strides used by `zenpixels::PixelSliceMut`. Only the visible bytes of each
+    /// row (`row * dst_stride_bytes..row * dst_stride_bytes + width * bpp`) are written;
+    /// trailing padding after the last row is not required.
+    #[allow(dead_code)]
+    pub(crate) fn decode_into_bytes(
+        self,
+        output: &mut [u8],
+        dst_stride_bytes: usize,
+        format: OutputFormat,
+    ) -> DecodeResult<(u32, u32)> {
+        let options = self.config.to_options();
+        let (res, w, h) = decode_static_into_or_native(
+            self.data,
+            &options,
+            &self.config.limits,
+            self.stop,
+            self.pulse,
+            output,
+            StrideSpec::Bytes(dst_stride_bytes),
+            format,
+            emit_rows_for_format(format),
+        )?;
+        if let StaticDecodeInto::Native {
+            pixels,
+            has_alpha,
+            dst_stride,
+        } = res
+        {
+            let wu = w as usize;
+            let hu = h as usize;
+            let pref = self.config.limits.alloc_pref;
+            match format {
+                OutputFormat::Rgba => {
+                    if has_alpha {
+                        let row_bytes = wu * 4;
+                        for y in 0..hu {
+                            output[y * dst_stride..][..row_bytes]
+                                .copy_from_slice(&pixels[y * row_bytes..][..row_bytes]);
+                        }
+                    } else {
+                        garb::bytes::rgb_to_rgba_strided(
+                            &pixels,
+                            output,
+                            wu,
+                            hu,
+                            wu * 3,
+                            dst_stride,
+                        )
+                        .map_err(|e| at!(garb_err(e)))?;
+                    }
+                }
+                OutputFormat::Rgb => {
+                    if !has_alpha {
+                        let row_bytes = wu * 3;
+                        for y in 0..hu {
+                            output[y * dst_stride..][..row_bytes]
+                                .copy_from_slice(&pixels[y * row_bytes..][..row_bytes]);
+                        }
+                    } else {
+                        garb::bytes::rgba_to_rgb_strided(
+                            &pixels,
+                            output,
+                            wu,
+                            hu,
+                            wu * 4,
+                            dst_stride,
+                        )
+                        .map_err(|e| at!(garb_err(e)))?;
+                    }
+                }
+                OutputFormat::Bgra => {
+                    let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
+                    garb::bytes::rgba_to_bgra_strided(&rgba, output, wu, hu, wu * 4, dst_stride)
+                        .map_err(|e| at!(garb_err(e)))?;
+                }
+                OutputFormat::Argb => {
+                    let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
+                    garb::bytes::rgba_to_argb_strided(&rgba, output, wu, hu, wu * 4, dst_stride)
+                        .map_err(|e| at!(garb_err(e)))?;
+                }
+                OutputFormat::Bgr => {
+                    let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
+                    garb::bytes::rgba_to_bgr_strided(&rgba, output, wu, hu, wu * 4, dst_stride)
+                        .map_err(|e| at!(garb_err(e)))?;
+                }
             }
         }
         Ok((w, h))
@@ -2078,6 +2238,24 @@ fn refuse_animation(decoder: &WebPDecoder<'_>) -> DecodeResult<()> {
     Ok(())
 }
 
+enum StrideSpec {
+    /// Whole-pixel stride (`None` = packed `width`); requires `stride * h` bytes.
+    Pixels(Option<u32>),
+    /// Arbitrary byte stride (`>= width * bpp`); requires `(h - 1) * stride + row_bytes` bytes.
+    Bytes(usize),
+}
+
+#[allow(dead_code)]
+fn emit_rows_for_format(format: OutputFormat) -> EmitRowsFn {
+    match format {
+        OutputFormat::Rgb => emit_rgb_rows,
+        OutputFormat::Rgba => emit_rgba_rows,
+        OutputFormat::Bgr => emit_bgr_rows,
+        OutputFormat::Bgra => emit_bgra_rows,
+        OutputFormat::Argb => emit_argb_rows,
+    }
+}
+
 /// Validate output buffer length and pixel stride, returning `dst_stride` in bytes.
 fn validate_output_stride(
     output_len: usize,
@@ -2108,6 +2286,46 @@ fn validate_output_stride(
         ))));
     }
     Ok(dst_stride)
+}
+
+/// Validate output buffer length and arbitrary byte stride, returning `dst_stride_bytes`.
+///
+/// Matches `zenpixels` strided-slice bounds: `dst_stride_bytes >= w * bpp` and, for `h > 0`,
+/// `output_len >= (h - 1) * dst_stride_bytes + w * bpp` (no trailing padding required after
+/// the last row).
+fn validate_output_byte_stride(
+    output_len: usize,
+    w: u32,
+    h: u32,
+    bpp: usize,
+    dst_stride_bytes: usize,
+) -> DecodeResult<usize> {
+    let wu = w as usize;
+    let hu = h as usize;
+    let row_bytes = wu
+        .checked_mul(bpp)
+        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    if dst_stride_bytes < row_bytes {
+        return Err(at!(DecodeError::InvalidParameter(format!(
+            "dst_stride_bytes {} < row_bytes {}",
+            dst_stride_bytes, row_bytes
+        ))));
+    }
+    let required = if hu == 0 {
+        0
+    } else {
+        dst_stride_bytes
+            .checked_mul(hu - 1)
+            .and_then(|n| n.checked_add(row_bytes))
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?
+    };
+    if output_len < required {
+        return Err(at!(DecodeError::InvalidParameter(format!(
+            "output buffer too small: got {}, need {}",
+            output_len, required
+        ))));
+    }
+    Ok(dst_stride_bytes)
 }
 
 /// Bounds-validated chunk slice helper safe against `u64 -> usize` truncation on 32-bit targets.
@@ -2200,7 +2418,7 @@ fn decode_static_into_or_native(
     stop: Option<&dyn enough::Stop>,
     pulse: Option<&dyn how_far::Pulse>,
     output: &mut [u8],
-    stride_pixels: Option<u32>,
+    stride: StrideSpec,
     format: OutputFormat,
     emit_rows: EmitRowsFn,
 ) -> DecodeResult<(StaticDecodeInto, u32, u32)> {
@@ -2209,7 +2427,14 @@ fn decode_static_into_or_native(
     decoder.set_pulse(pulse);
     let (w, h) = decoder.dimensions();
     let bpp = format.bpp();
-    let dst_stride = validate_output_stride(output.len(), w, h, bpp, stride_pixels)?;
+    let dst_stride = match stride {
+        StrideSpec::Pixels(stride_pixels) => {
+            validate_output_stride(output.len(), w, h, bpp, stride_pixels)?
+        }
+        StrideSpec::Bytes(dst_stride_bytes) => {
+            validate_output_byte_stride(output.len(), w, h, bpp, dst_stride_bytes)?
+        }
+    };
 
     if decoder.is_static_lossless() || decoder.is_static_lossy() {
         if decoder.is_static_lossless() {
@@ -2566,7 +2791,7 @@ pub fn decode_bgra_into(
         None,
         None,
         output,
-        Some(stride_pixels),
+        StrideSpec::Pixels(Some(stride_pixels)),
         OutputFormat::Bgra,
         emit_bgra_rows,
     )?;
@@ -2639,7 +2864,7 @@ pub fn decode_argb_into(
         None,
         None,
         output,
-        Some(stride_pixels),
+        StrideSpec::Pixels(Some(stride_pixels)),
         OutputFormat::Argb,
         emit_argb_rows,
     )?;
@@ -2686,7 +2911,7 @@ pub fn decode_bgr_into(
         None,
         None,
         output,
-        Some(stride_pixels),
+        StrideSpec::Pixels(Some(stride_pixels)),
         OutputFormat::Bgr,
         emit_bgr_rows,
     )?;
@@ -3201,5 +3426,241 @@ mod yuv420_config_tests {
         let base = planes(AllocPreference::CodecDefault);
         assert_eq!(base, planes(AllocPreference::Fallible));
         assert_eq!(base, planes(AllocPreference::Infallible));
+    }
+}
+
+#[cfg(test)]
+mod byte_stride_and_format_tests {
+    use super::*;
+    use crate::mux::{AnimationConfig, AnimationEncoder};
+    use crate::{EncodeRequest, EncoderConfig, PixelLayout};
+
+    const W: u32 = 19;
+    const H: u32 = 13;
+
+    fn sample_rgb() -> Vec<u8> {
+        let mut out = vec![0u8; (W * H * 3) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let i = ((y * W + x) * 3) as usize;
+                out[i] = ((x * 13 + y * 7) & 0xff) as u8;
+                out[i + 1] = ((x * 5 + y * 19 + 40) & 0xff) as u8;
+                out[i + 2] = ((x * 23 + y * 3 + 90) & 0xff) as u8;
+            }
+        }
+        out
+    }
+
+    fn sample_rgba() -> Vec<u8> {
+        let mut out = vec![0u8; (W * H * 4) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let i = ((y * W + x) * 4) as usize;
+                out[i] = ((x * 13 + y * 7) & 0xff) as u8;
+                out[i + 1] = ((x * 5 + y * 19 + 40) & 0xff) as u8;
+                out[i + 2] = ((x * 23 + y * 3 + 90) & 0xff) as u8;
+                out[i + 3] = ((x * 11 + y * 17 + 15) & 0xff) as u8;
+            }
+        }
+        out
+    }
+
+    fn fixtures() -> Vec<(&'static str, Vec<u8>)> {
+        let rgb = sample_rgb();
+        let rgba = sample_rgba();
+        let vp8 = EncodeRequest::new(
+            &EncoderConfig::new_lossy().with_quality(75.0),
+            &rgb,
+            PixelLayout::Rgb8,
+            W,
+            H,
+        )
+        .encode()
+        .unwrap();
+        let vp8_alpha = EncodeRequest::new(
+            &EncoderConfig::new_lossy().with_quality(75.0),
+            &rgba,
+            PixelLayout::Rgba8,
+            W,
+            H,
+        )
+        .encode()
+        .unwrap();
+        let vp8l = EncodeRequest::new(
+            &EncoderConfig::new_lossless(),
+            &rgba,
+            PixelLayout::Rgba8,
+            W,
+            H,
+        )
+        .encode()
+        .unwrap();
+
+        let frame_cfg = EncoderConfig::new_lossy().with_quality(75.0);
+        let mut anim_rgb = AnimationEncoder::new(W, H, AnimationConfig::default()).unwrap();
+        anim_rgb
+            .add_frame(&rgb, PixelLayout::Rgb8, 0, &frame_cfg)
+            .unwrap();
+        anim_rgb
+            .add_frame(&rgb, PixelLayout::Rgb8, 100, &frame_cfg)
+            .unwrap();
+        let anim_opaque = anim_rgb.finalize(100).unwrap();
+
+        let mut anim_rgba = AnimationEncoder::new(W, H, AnimationConfig::default()).unwrap();
+        anim_rgba
+            .add_frame(&rgba, PixelLayout::Rgba8, 0, &frame_cfg)
+            .unwrap();
+        anim_rgba
+            .add_frame(&rgba, PixelLayout::Rgba8, 100, &frame_cfg)
+            .unwrap();
+        let anim_alpha = anim_rgba.finalize(100).unwrap();
+
+        vec![
+            ("vp8", vp8),
+            ("vp8+alph", vp8_alpha),
+            ("vp8l", vp8l),
+            ("anim_rgb", anim_opaque),
+            ("anim_rgba", anim_alpha),
+        ]
+    }
+
+    #[test]
+    fn decode_format_and_odd_byte_strides_match_oneshot() {
+        let formats = [
+            OutputFormat::Rgb,
+            OutputFormat::Rgba,
+            OutputFormat::Bgr,
+            OutputFormat::Bgra,
+            OutputFormat::Argb,
+        ];
+        let cfg = DecodeConfig::default();
+
+        for (label, webp) in fixtures() {
+            for fmt in formats {
+                let (expected, ew, eh) = match fmt {
+                    OutputFormat::Rgb => decode_rgb(&webp).unwrap(),
+                    OutputFormat::Rgba => decode_rgba(&webp).unwrap(),
+                    OutputFormat::Bgr => decode_bgr(&webp).unwrap(),
+                    OutputFormat::Bgra => decode_bgra(&webp).unwrap(),
+                    OutputFormat::Argb => decode_argb(&webp).unwrap(),
+                };
+                assert_eq!((ew, eh), (W, H), "{label} {fmt:?}");
+
+                // Packed decode_format must match oneshot bit-for-bit.
+                let (got, gw, gh) = DecodeRequest::new(&cfg, &webp).decode_format(fmt).unwrap();
+                assert_eq!((gw, gh), (W, H), "{label} {fmt:?}");
+                assert_eq!(got, expected, "decode_format mismatch on {label} {fmt:?}");
+
+                let bpp = fmt.bpp();
+                let row_bytes = W as usize * bpp;
+
+                // Non-pixel-aligned byte strides (e.g. +1, +3, +5 bytes).
+                for extra in [0usize, 1, 3, 5] {
+                    let stride = row_bytes + extra;
+
+                    // 1. Exact unpadded last-row length: (H - 1) * stride + row_bytes
+                    let min_len = (H as usize - 1) * stride + row_bytes;
+                    let mut tight_buf = vec![0xA5u8; min_len];
+                    let (dw, dh) = DecodeRequest::new(&cfg, &webp)
+                        .decode_into_bytes(&mut tight_buf, stride, fmt)
+                        .unwrap();
+                    assert_eq!((dw, dh), (W, H));
+                    for y in 0..H as usize {
+                        let start = y * stride;
+                        assert_eq!(
+                            &tight_buf[start..start + row_bytes],
+                            &expected[y * row_bytes..(y + 1) * row_bytes],
+                            "tight row {y} mismatch on {label} {fmt:?} extra={extra}"
+                        );
+                        if y + 1 < H as usize {
+                            assert!(
+                                tight_buf[start + row_bytes..start + stride]
+                                    .iter()
+                                    .all(|&b| b == 0xA5),
+                                "inter-row sentinel clobbered at row {y} on {label} {fmt:?}"
+                            );
+                        }
+                    }
+
+                    // 2. Full padded buffer with trailing bytes after the last row.
+                    let mut padded_buf = vec![0xA5u8; H as usize * stride + 7];
+                    DecodeRequest::new(&cfg, &webp)
+                        .decode_into_bytes(&mut padded_buf, stride, fmt)
+                        .unwrap();
+                    for y in 0..H as usize {
+                        let start = y * stride;
+                        assert_eq!(
+                            &padded_buf[start..start + row_bytes],
+                            &expected[y * row_bytes..(y + 1) * row_bytes],
+                            "padded row {y} mismatch on {label} {fmt:?} extra={extra}"
+                        );
+                        assert!(
+                            padded_buf[start + row_bytes..start + stride]
+                                .iter()
+                                .all(|&b| b == 0xA5),
+                            "padding sentinel clobbered at row {y} on {label} {fmt:?}"
+                        );
+                    }
+                    assert!(
+                        padded_buf[H as usize * stride..].iter().all(|&b| b == 0xA5),
+                        "trailing sentinel clobbered on {label} {fmt:?}"
+                    );
+                }
+
+                // Error bounds: stride too small, or 1 byte short of unpadded last-row min.
+                let mut ok_buf = vec![0u8; (H as usize) * (row_bytes + 5)];
+                assert!(
+                    DecodeRequest::new(&cfg, &webp)
+                        .decode_into_bytes(&mut ok_buf, row_bytes - 1, fmt)
+                        .is_err(),
+                    "stride < row_bytes must fail on {label} {fmt:?}"
+                );
+                let short_len = (H as usize - 1) * (row_bytes + 3) + row_bytes - 1;
+                let mut short_buf = vec![0u8; short_len];
+                assert!(
+                    DecodeRequest::new(&cfg, &webp)
+                        .decode_into_bytes(&mut short_buf, row_bytes + 3, fmt)
+                        .is_err(),
+                    "buffer 1 byte too short must fail on {label} {fmt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decode_into_bytes_simple_upsampling_unpadded_last_row() {
+        let rgb = sample_rgb();
+        let vp8 = EncodeRequest::new(
+            &EncoderConfig::new_lossy().with_quality(75.0),
+            &rgb,
+            PixelLayout::Rgb8,
+            W,
+            H,
+        )
+        .encode()
+        .unwrap();
+        let cfg = DecodeConfig::default().upsampling(UpsamplingMethod::Simple);
+        for fmt in [
+            OutputFormat::Rgb,
+            OutputFormat::Rgba,
+            OutputFormat::Bgr,
+            OutputFormat::Bgra,
+            OutputFormat::Argb,
+        ] {
+            let (expected, _, _) = DecodeRequest::new(&cfg, &vp8).decode_format(fmt).unwrap();
+            let row_bytes = W as usize * fmt.bpp();
+            let stride = row_bytes + 1;
+            let mut out = vec![0xA5u8; (H as usize - 1) * stride + row_bytes];
+            DecodeRequest::new(&cfg, &vp8)
+                .decode_into_bytes(&mut out, stride, fmt)
+                .unwrap();
+            for y in 0..H as usize {
+                assert_eq!(
+                    &out[y * stride..y * stride + row_bytes],
+                    &expected[y * row_bytes..(y + 1) * row_bytes],
+                    "simple upsampling row {y} mismatch for {fmt:?}"
+                );
+            }
+        }
     }
 }

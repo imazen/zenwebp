@@ -167,7 +167,6 @@ fn read_coefficients_generic(
 }
 
 /// Decode large coefficient values (x86-64 V3: `lzcnt` + BMI2 `shrx`/`shlx`).
-#[cfg(target_arch = "x86_64")]
 #[archmage::attune(v3, inline(never))]
 fn get_large_value_v3(
     _token: archmage::X64V3Token,
@@ -179,7 +178,6 @@ fn get_large_value_v3(
 
 /// Read and dequantize DCT coefficients for one 4x4 block (x86-64 V3:
 /// `lzcnt` + BMI2 `shrx`/`shlx`, single non-inlined copy to prevent BTB aliasing).
-#[cfg(target_arch = "x86_64")]
 #[archmage::attune(v3, inline(never))]
 fn read_coefficients_v3(
     token: archmage::X64V3Token,
@@ -347,8 +345,7 @@ pub(super) fn read_residual_data(
 }
 
 /// Read all DCT coefficients for a macroblock (x86-64 V3: calls `read_coefficients_v3`).
-#[cfg(target_arch = "x86_64")]
-#[archmage::rite]
+#[archmage::attune(v3, inline(hint))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_residual_data_v3(
     token: archmage::X64V3Token,

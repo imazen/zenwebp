@@ -3,7 +3,7 @@
 //! Key design points:
 //! - `DecoderContext` with buffer reuse (no memset per decode)
 //! - Streaming row pipeline (no full-frame Y/U/V buffers)
-//! - Single `#[arcane]` per MB row (predict+IDCT+filter in one region)
+//! - Single `#[attune(wrap)]` per MB row (predict+IDCT+filter in one region)
 //! - Precomputed filter/dequant tables in `FrameTables`
 //! - Flat u8 probability tables (no TreeNode indirection)
 //! - Fixed-size arrays for per-MB working storage
@@ -205,9 +205,14 @@ impl DecoderContext {
         let min_row_bytes = usize::from(w)
             .checked_mul(format.bpp())
             .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        let required = dst_stride
-            .checked_mul(usize::from(h))
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        let required = if h == 0 {
+            0
+        } else {
+            dst_stride
+                .checked_mul(usize::from(h - 1))
+                .and_then(|n| n.checked_add(min_row_bytes))
+                .ok_or_else(|| at!(DecodeError::ImageTooLarge))?
+        };
         if dst_stride < min_row_bytes || output.len() < required {
             return Err(at!(DecodeError::ImageTooLarge));
         }
@@ -757,10 +762,9 @@ impl DecoderContext {
 
 /// Fused x86-64 V3 MB-row loop: parses MB headers (with `lzcnt` + BMI2),
 /// reads residuals via `read_coefficients_v3`, runs luma + chroma predict/IDCT
-/// via `#[rite]` helpers (zero per-MB `incant!` dispatch), and builds loop
-/// filter + dither tables for the entire row inside one `#[arcane]` region.
-#[cfg(target_arch = "x86_64")]
-#[archmage::arcane]
+/// via `#[attune(v3)]` helpers (zero per-MB dispatch), and builds loop
+/// filter + dither tables for the entire row inside one `#[attune(wrap)]` region.
+#[archmage::attune(wrap)]
 fn process_mb_row_v3(
     token: archmage::X64V3Token,
     ctx: &mut DecoderContext,

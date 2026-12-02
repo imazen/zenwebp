@@ -1765,8 +1765,7 @@ fn high_edge_variance_16(
 /// Apply the subblock/inner filter (DoFilter4 from libwebp).
 /// When hev=true: only modify p0, q0 (use outer taps)
 /// When hev=false: modify p1, p0, q0, q1
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn do_filter4_16(
     _token: X64V3Token,
     p1: &mut __m128i,
@@ -1816,8 +1815,7 @@ fn do_filter4_16(
 /// Apply the macroblock/outer filter (DoFilter6 from libwebp).
 /// When hev=true: only modify p0, q0 (use outer taps)
 /// When hev=false: modify p2, p1, p0, q0, q1, q2 with weighted filter
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 #[allow(clippy::too_many_arguments)]
 fn do_filter6_16(
     _token: X64V3Token,
@@ -2303,9 +2301,8 @@ pub(crate) fn normal_h_filter16_edge(
 
 /// Core 3-edge horizontal inner filter loop starting with `(p3, p2, p1, p0)` already
 /// transposed in registers (columns `BASE_COL + 0..+4` of `region`).
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 fn normal_h_filter16i_from_regs<const BASE_COL: usize>(
     _token: X64V3Token,
     region: &mut [u8],
@@ -2355,9 +2352,8 @@ fn normal_h_filter16i_from_regs<const BASE_COL: usize>(
 }
 
 /// Fused normal horizontal subblock filter for all 3 inner edges of a macroblock.
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 pub(crate) fn normal_h_filter16i(
     _token: X64V3Token,
     pixels: &mut [u8],
@@ -2388,9 +2384,8 @@ pub(crate) fn normal_h_filter16i(
 
 /// Fused MB-edge + 3 inner horizontal luma filters: hands off already-transposed
 /// `(q0, q1, q2, q3)` straight into the 3 inner edges (saves 16 loads + 16×4 transpose).
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 fn normal_h_filter16_mb_and_inner(
     _token: X64V3Token,
     pixels: &mut [u8],
@@ -2538,9 +2533,8 @@ pub(crate) fn normal_h_filter_uv_edge(
 
 /// Fused MB-edge + inner horizontal UV filter: reuses transposed `(q0, q1, q2, q3)` from
 /// the MB edge directly into the single subblock edge at `x_start + 4`.
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 fn normal_h_filter_uv_mb_and_inner(
     _token: X64V3Token,
     u_pixels: &mut [u8],
@@ -3167,9 +3161,8 @@ pub(crate) fn normal_v_filter_uv_inner(
 
 /// Fused vertical luma filter for 3 inner edges (`y = 4, 8, 12`) starting with
 /// `(p3, p2, p1, p0)` already in registers (`region` rows `START_ROW - 4 .. START_ROW`).
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 fn normal_v_filter16i_from_regs<const START_ROW: usize>(
     _token: X64V3Token,
     region: &mut [u8],
@@ -3240,9 +3233,8 @@ fn normal_v_filter16i_from_regs<const START_ROW: usize>(
 }
 
 /// Fused vertical luma filter for 3 inner edges (`mby == 0`, no MB top edge).
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 fn normal_v_filter16i(
     _token: X64V3Token,
     pixels: &mut [u8],
@@ -3274,9 +3266,8 @@ fn normal_v_filter16i(
 }
 
 /// Fused MB top edge + 3 inner vertical luma edges (cuts loads from 32 → 20 per MB).
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 fn normal_v_filter16_mb_and_inner(
     _token: X64V3Token,
     pixels: &mut [u8],
@@ -3363,9 +3354,8 @@ fn normal_v_filter16_mb_and_inner(
 }
 
 /// Fused MB top edge + inner vertical UV filter (cuts UV row loads from 16 → 12 per MB).
-#[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
 fn normal_v_filter_uv_mb_and_inner(
     _token: X64V3Token,
     u_pixels: &mut [u8],
@@ -6695,9 +6685,9 @@ pub(crate) fn normal_filter_vertical_uv_sub(
 
 /// Filter a full row of macroblocks using SIMD, with a single target_feature boundary.
 ///
-/// All `#[rite]` filter functions inline into this one target_feature region,
+/// All `#[rite]` / `#[attune]` filter functions inline into this one target_feature region,
 /// eliminating per-call dispatch overhead.
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 pub(crate) fn filter_row_simd(
     _token: archmage::X64V3Token,
     cache_y: &mut [u8],
@@ -6911,7 +6901,7 @@ pub(crate) fn filter_row_simd(
 }
 
 /// NEON filter row entry point.
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 pub(crate) fn filter_row_simd(
     _token: archmage::NeonToken,
     cache_y: &mut [u8],
@@ -7083,7 +7073,7 @@ pub(crate) fn filter_row_simd(
 }
 
 /// WASM SIMD128 filter row entry point.
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 pub(crate) fn filter_row_simd(
     _token: archmage::Wasm128Token,
     cache_y: &mut [u8],

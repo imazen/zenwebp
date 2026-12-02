@@ -4,7 +4,7 @@
 //! which in little-endian memory is `[B, G, R, A]` (matching libwebp's `uint32_t`).
 //! This module is gated on `target_endian = "little"` in `decoder/mod.rs`.
 //!
-//! Uses archmage `#[arcane]` entry points with `#[rite]` inner kernels so LLVM
+//! Uses archmage `#[attune(wrap)]` entry points with `#[attune(v3/v1, inline(hint))]` inner kernels so LLVM
 //! inlines every predictor into a single target-feature region with zero per-op
 //! SIMD shims.
 
@@ -40,8 +40,7 @@ use super::lossless_transform::{
 // x86_64 V3 (AVX2) — 256-bit inverse transforms
 // =============================================================================
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn add_green_shuf_v3(_token: X64V3Token) -> __m256i {
     // Replicate byte 1 (G) to bytes 0 (B) and 2 (R), zero bytes 1 (G) and 3 (A),
     // independently in both 128-bit lanes.
@@ -51,8 +50,7 @@ fn add_green_shuf_v3(_token: X64V3Token) -> __m256i {
     )
 }
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn add_green_inplace_v3_entry(token: X64V3Token, data: &mut [u32]) {
     let shuf = add_green_shuf_v3(token);
     let (chunks, rem) = data.as_chunks_mut::<8>();
@@ -74,8 +72,7 @@ pub(crate) fn add_green_inplace_v3_entry(token: X64V3Token, data: &mut [u32]) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn add_green_src_v3_entry(token: X64V3Token, src: &[u32], dst: &mut [u32]) {
     let shuf = add_green_shuf_v3(token);
     let (s_chunks, s_rem) = src.as_chunks::<8>();
@@ -100,8 +97,7 @@ pub(crate) fn add_green_src_v3_entry(token: X64V3Token, src: &[u32], dst: &mut [
 
 // --- AVX2 cross-color transform inverse ---
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn color_constants_v3(_token: X64V3Token, tf: u32) -> (__m256i, __m256i) {
     let g2r = tf as u8 as i8;
     let g2b = (tf >> 8) as u8 as i8;
@@ -114,8 +110,7 @@ fn color_constants_v3(_token: X64V3Token, tf: u32) -> (__m256i, __m256i) {
     (mults_rb, mults_b2)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn color_perms_v3(_token: X64V3Token) -> (__m256i, __m256i, __m256i) {
     let mask_ag = _mm256_set1_epi32(0xff00_ff00_u32 as i32);
     // [B, G, R, A] -> [0, G, 0, G] (G in high byte of both u16 words)
@@ -131,8 +126,7 @@ fn color_perms_v3(_token: X64V3Token) -> (__m256i, __m256i, __m256i) {
     (mask_ag, perm1, perm2)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn transform_color_run_src_v3(
     token: X64V3Token,
     src: &[u32],
@@ -183,8 +177,7 @@ fn transform_color_run_src_v3(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn transform_color_run_inplace_v3(
     token: X64V3Token,
     data: &mut [u32],
@@ -232,8 +225,7 @@ fn transform_color_run_inplace_v3(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn transform_color_strip_src_v3_entry(
     token: X64V3Token,
     src: &[u32],
@@ -281,8 +273,7 @@ pub(crate) fn transform_color_strip_src_v3_entry(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn transform_color_strip_inplace_v3_entry(
     token: X64V3Token,
     data: &mut [u32],
@@ -319,24 +310,21 @@ pub(crate) fn transform_color_strip_inplace_v3_entry(
 
 // --- AVX2 predictor kernels ---
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn average2_m256i(_token: X64V3Token, a: __m256i, b: __m256i, ones: __m256i) -> __m256i {
     let avg1 = _mm256_avg_epu8(a, b);
     let odd = _mm256_and_si256(_mm256_xor_si256(a, b), ones);
     _mm256_sub_epi8(avg1, odd)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn average2_m128i_v3(_token: X64V3Token, a: __m128i, b: __m128i, ones: __m128i) -> __m128i {
     let avg1 = _mm_avg_epu8(a, b);
     let odd = _mm_and_si128(_mm_xor_si128(a, b), ones);
     _mm_sub_epi8(avg1, odd)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_0_v3(_token: X64V3Token, out: &mut [u32]) {
     let black = _mm256_set1_epi32(0xff00_0000_u32 as i32);
     let (chunks, rem) = out.as_chunks_mut::<8>();
@@ -353,8 +341,7 @@ fn pred_0_v3(_token: X64V3Token, out: &mut [u32]) {
     pred_0_scalar(tail);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_1_v3(_token: X64V3Token, out: &mut [u32], left_init: u32) {
     let bcast_7 = _mm256_set1_epi32(7);
     let mut prev = _mm256_set1_epi32(left_init as i32);
@@ -388,8 +375,7 @@ fn pred_1_v3(_token: X64V3Token, out: &mut [u32], left_init: u32) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_add_v3(_token: X64V3Token, out: &mut [u32], pred: &[u32]) {
     let (o8, o_rem) = out.as_chunks_mut::<8>();
     let (p8, p_rem) = pred.as_chunks::<8>();
@@ -408,8 +394,7 @@ fn pred_add_v3(_token: X64V3Token, out: &mut [u32], pred: &[u32]) {
     pred_add_scalar(ot, pt);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_avg_v3(token: X64V3Token, out: &mut [u32], a: &[u32], b: &[u32]) {
     let ones = _mm256_set1_epi8(1);
     let (o8, o_rem) = out.as_chunks_mut::<8>();
@@ -436,8 +421,7 @@ fn pred_avg_v3(token: X64V3Token, out: &mut [u32], a: &[u32], b: &[u32]) {
     pred_avg_scalar(ot, at, bt);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_10_v3(
     token: X64V3Token,
     out: &mut [u32],
@@ -504,8 +488,7 @@ fn pred_10_v3(
 /// `vpsadbw` (3c) -> `vpcmpgtd` (1c) -> `vpblendvb` (1c) -> `vpaddb` (1c).
 ///
 /// `upper_tl` has length `out.len() + 1`: `tl[i] == upper_tl[i]`, `t[i] == upper_tl[i + 1]`.
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_11_v3(_token: X64V3Token, out: &mut [u32], upper_tl: &[u32], left_init: u32) {
     let n = out.len();
     if n == 0 {
@@ -602,8 +585,7 @@ fn pred_11_v3(_token: X64V3Token, out: &mut [u32], upper_tl: &[u32], left_init: 
 }
 
 /// Predictor 12 (ClampedAddSubtractFull) AVX2 kernel with 4-cycle serial path on `L`.
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_12_v3(_token: X64V3Token, out: &mut [u32], upper_tl: &[u32], left_init: u32) {
     let n = out.len();
     if n == 0 {
@@ -684,8 +666,7 @@ fn pred_12_v3(_token: X64V3Token, out: &mut [u32], upper_tl: &[u32], left_init: 
 }
 
 /// Predictor 13 (ClampedAddSubtractHalf) VEX 128-bit kernel keeping `L` and `TL` unpacked in XMM.
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_13_v3(_token: X64V3Token, out: &mut [u32], upper_tl: &[u32], left_init: u32) {
     let n = out.len();
     if n == 0 {
@@ -710,8 +691,7 @@ fn pred_13_v3(_token: X64V3Token, out: &mut [u32], upper_tl: &[u32], left_init: 
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn dispatch_predictor_run_v3(
     token: X64V3Token,
     predictor: u8,
@@ -744,8 +724,7 @@ fn dispatch_predictor_run_v3(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_1_src_v3(_token: X64V3Token, src: &[u32], out: &mut [u32], left_init: u32) {
     let bcast_7 = _mm256_set1_epi32(7);
     let mut prev = _mm256_set1_epi32(left_init as i32);
@@ -782,8 +761,7 @@ fn pred_1_src_v3(_token: X64V3Token, src: &[u32], out: &mut [u32], left_init: u3
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_add_src_v3(_token: X64V3Token, src: &[u32], out: &mut [u32], pred: &[u32]) {
     let (s8, s_rem) = src.as_chunks::<8>();
     let (o8, o_rem) = out.as_chunks_mut::<8>();
@@ -806,8 +784,7 @@ fn pred_add_src_v3(_token: X64V3Token, src: &[u32], out: &mut [u32], pred: &[u32
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_11_src_v3(
     _token: X64V3Token,
     src: &[u32],
@@ -908,8 +885,7 @@ fn pred_11_src_v3(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn pred_12_src_v3(
     _token: X64V3Token,
     src: &[u32],
@@ -976,8 +952,7 @@ fn pred_12_src_v3(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn dispatch_predictor_run_src_v3(
     token: X64V3Token,
     predictor: u8,
@@ -1004,8 +979,7 @@ fn dispatch_predictor_run_src_v3(
 
 /// Monolithic AVX2 strip predictor transform with adjacent-block coalescing
 /// and zero-copy out-of-place fusion for hot modes (1, 2, 3, 4, 11, 12).
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn apply_predictor_strip_v3_entry(
     token: X64V3Token,
     in_rows: Option<&[u32]>,
@@ -1179,8 +1153,7 @@ pub(crate) fn apply_predictor_strip_v3_entry(
 // x86_64 V1 (SSE2) — 128-bit inverse transforms
 // =============================================================================
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn add_green_inplace_sse2_entry(_token: X64V1Token, data: &mut [u32]) {
     let (chunks, tail) = data.as_chunks_mut::<4>();
     for chunk in chunks {
@@ -1195,8 +1168,7 @@ pub(crate) fn add_green_inplace_sse2_entry(_token: X64V1Token, data: &mut [u32])
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn transform_color_run_sse2_core(
     _token: X64V1Token,
     inp: __m128i,
@@ -1217,8 +1189,7 @@ fn transform_color_run_sse2_core(
     _mm_or_si128(j, a)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn color_constants_sse2(_token: X64V1Token, tf: u32) -> (__m128i, __m128i) {
     let g2r = tf as u8 as i8;
     let g2b = (tf >> 8) as u8 as i8;
@@ -1231,8 +1202,7 @@ fn color_constants_sse2(_token: X64V1Token, tf: u32) -> (__m128i, __m128i) {
     (mults_rb, mults_b2)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn transform_color_strip_src_sse2_entry(
     token: X64V1Token,
     src: &[u32],
@@ -1285,8 +1255,7 @@ pub(crate) fn transform_color_strip_src_sse2_entry(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn transform_color_strip_inplace_sse2_entry(
     token: X64V1Token,
     data: &mut [u32],
@@ -1334,8 +1303,7 @@ pub(crate) fn transform_color_strip_inplace_sse2_entry(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn pred_0_sse2(_token: X64V1Token, out: &mut [u32]) {
     let black = _mm_set1_epi32(0xff00_0000_u32 as i32);
     let (c4, tail) = out.as_chunks_mut::<4>();
@@ -1346,8 +1314,7 @@ fn pred_0_sse2(_token: X64V1Token, out: &mut [u32]) {
     pred_0_scalar(tail);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn pred_1_sse2(_token: X64V1Token, out: &mut [u32], left_init: u32) {
     let mut prev = _mm_set1_epi32(left_init as i32);
     let (c4, tail) = out.as_chunks_mut::<4>();
@@ -1364,8 +1331,7 @@ fn pred_1_sse2(_token: X64V1Token, out: &mut [u32], left_init: u32) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn pred_add_sse2(_token: X64V1Token, out: &mut [u32], pred: &[u32]) {
     let (o4, ot) = out.as_chunks_mut::<4>();
     let (p4, pt) = pred.as_chunks::<4>();
@@ -1377,8 +1343,7 @@ fn pred_add_sse2(_token: X64V1Token, out: &mut [u32], pred: &[u32]) {
     pred_add_scalar(ot, pt);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn pred_avg_sse2(_token: X64V1Token, out: &mut [u32], a: &[u32], b: &[u32]) {
     let ones = _mm_set1_epi8(1);
     let (o4, ot) = out.as_chunks_mut::<4>();
@@ -1397,8 +1362,7 @@ fn pred_avg_sse2(_token: X64V1Token, out: &mut [u32], a: &[u32], b: &[u32]) {
     pred_avg_scalar(ot, at, bt);
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn pred_11_sse2(_token: X64V1Token, out: &mut [u32], upper_tl: &[u32], left_init: u32) {
     let n = out.len();
     if n == 0 {
@@ -1443,8 +1407,7 @@ fn pred_11_sse2(_token: X64V1Token, out: &mut [u32], upper_tl: &[u32], left_init
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn pred_12_sse2(_token: X64V1Token, out: &mut [u32], upper_tl: &[u32], left_init: u32) {
     let n = out.len();
     if n == 0 {
@@ -1490,8 +1453,7 @@ fn pred_12_sse2(_token: X64V1Token, out: &mut [u32], upper_tl: &[u32], left_init
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v1, inline(hint))]
 fn pred_13_sse2(_token: X64V1Token, out: &mut [u32], upper_tl: &[u32], left_init: u32) {
     let n = out.len();
     if n == 0 {
@@ -1516,8 +1478,7 @@ fn pred_13_sse2(_token: X64V1Token, out: &mut [u32], upper_tl: &[u32], left_init
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn apply_predictor_strip_sse2_entry(
     token: X64V1Token,
     strip_buf: &mut [u32],
@@ -1896,8 +1857,7 @@ fn apply_predictor_strip_portable<T: magetypes::simd::backends::U8x16Backend>(
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn apply_predictor_strip_neon_entry(
     token: NeonToken,
     strip_buf: &mut [u32],
@@ -1918,8 +1878,7 @@ pub(crate) fn apply_predictor_strip_neon_entry(
     );
 }
 
-#[cfg(target_arch = "wasm32")]
-#[arcane]
+#[attune(wrap)]
 pub(crate) fn apply_predictor_strip_wasm128_entry(
     token: Wasm128Token,
     strip_buf: &mut [u32],
@@ -1958,7 +1917,7 @@ mod tests {
     fn all_x86_tiers_match_scalar_for_every_predictor_and_color_transform() {
         use super::super::lossless::subsample_size;
         use super::super::lossless_transform::{
-            NUM_STRIP_ROWS, apply_color_transform_strip, apply_predictor_strip_impl_scalar,
+            NUM_STRIP_ROWS, apply_color_transform_strip, apply_predictor_strip_impl_scalar_t,
             apply_predictor_transform_strip, apply_subtract_green_strip, block_xsize,
         };
         use archmage::testing::{CompileTimePolicy, for_each_token_permutation};
@@ -1997,7 +1956,7 @@ mod tests {
             let mut y = 0usize;
             while y < usize::from(h) {
                 let n = (usize::from(h) - y).min(NUM_STRIP_ROWS);
-                apply_predictor_strip_impl_scalar(
+                apply_predictor_strip_impl_scalar_t(
                     ScalarToken,
                     Some(&input[y * usize::from(w)..(y + n) * usize::from(w)]),
                     &mut strip,
