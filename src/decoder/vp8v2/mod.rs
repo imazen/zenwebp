@@ -21,15 +21,16 @@ pub mod yuv_exact;
 pub(crate) mod yuv_exact;
 
 pub(crate) use context::DecoderContext;
+pub(crate) use yuv_exact::OutputFormat;
 
 use alloc::vec::Vec;
 
 use crate::common::types::Frame;
 use crate::common::types::{ChromaMode, IntraMode, LumaMode};
-#[allow(unused_imports)]
-use whereat::at;
+use whereat::{At, ResultAtExt, at};
 
 use crate::decoder::api::DecodeError;
+use crate::decoder::bit_reader::{VP8BorrowedPartitions, VP8SliceBitReader};
 use crate::decoder::internal_error::InternalDecodeError;
 use crate::decoder::loop_filter::MbFilterParams;
 
@@ -49,9 +50,11 @@ pub(super) struct MbRowEntry {
     pub(super) segmentid: u8,
     /// Whether all coefficients were skipped (zero block).
     pub(super) coeffs_skipped: bool,
-    /// Per-block non-zero bitmap. Bit i set = block i has non-zero coefficients.
-    /// Blocks 0-15 = Y, 16-19 = U, 20-23 = V.
-    pub(super) non_zero_blocks: u32,
+    /// Per-luma-block 2-bit transform code (blocks 0..16):
+    /// `0` = all zero, `1` = DC-only, `2` = AC3 (indices 0,1,4), `3` = full 4×4.
+    pub(super) nz_y: u32,
+    /// Per-chroma-block 2-bit transform code (U blocks 0..4, V blocks 4..8).
+    pub(super) nz_uv: u16,
     /// True if any block in this MB has non-zero DCT coefficients.
     pub(super) non_zero_dct: bool,
     /// True if any UV sub-block has non-zero AC coefficients.
@@ -66,9 +69,7 @@ impl DecoderContext {
     /// container, after the VP8 chunk header has been stripped).
     #[allow(dead_code)] // only test code calls the un-stopped variant
     pub fn decode_to_frame(&mut self, data: &[u8]) -> Result<Frame, whereat::At<DecodeError>> {
-        self.read_frame_header(data)?;
-        self.decode_to_frame_internal(None, None)
-            .map_err(|e| at!(DecodeError::from(e)))
+        self.decode_to_frame_with_stop(data, None)
     }
 
     /// [`Self::decode_to_frame`] with cancellation checked once per
@@ -77,19 +78,21 @@ impl DecoderContext {
         &mut self,
         data: &[u8],
         stop: Option<&dyn enough::Stop>,
-    ) -> Result<Frame, whereat::At<DecodeError>> {
-        self.read_frame_header(data)?;
-        self.decode_to_frame_internal(stop, None)
-            .map_err(|e| at!(DecodeError::from(e)))
+    ) -> Result<Frame, At<DecodeError>> {
+        let (mut hdr, mut parts) = self.parse_header_borrowed(data)?;
+        self.decode_to_frame_internal(&mut hdr, &mut parts, stop, None)
+            .map_err_at(DecodeError::from)
     }
 
     /// Internal: decode MB rows to full-frame Y/U/V and build a Frame.
     fn decode_to_frame_internal(
         &mut self,
+        hdr: &mut VP8SliceBitReader<'_>,
+        parts: &mut VP8BorrowedPartitions<'_>,
         stop: Option<&dyn enough::Stop>,
         report: Option<&dyn how_far::Report>,
-    ) -> Result<Frame, InternalDecodeError> {
-        self.decode_mb_rows(stop, report)?;
+    ) -> Result<Frame, At<InternalDecodeError>> {
+        self.decode_mb_rows(hdr, parts, stop, report)?;
 
         let tables = &self.tables;
 
@@ -117,15 +120,6 @@ impl DecoderContext {
     }
 
     /// Decode a VP8 bitstream to RGB or RGBA pixels.
-    ///
-    /// `data` is the raw VP8 bitstream. `output` receives the pixel data.
-    /// `bpp` is 3 for RGB or 4 for RGBA.
-    ///
-    /// Uses streaming cache-to-RGB conversion: each MB row's filtered cache
-    /// is converted directly to the output buffer. No full-frame Y/U/V
-    /// buffers are allocated (~4 MB saved for 4K images).
-    ///
-    /// Returns `(width, height)` on success.
     #[cfg(test)]
     pub fn decode_to_rgb(
         &mut self,
@@ -150,117 +144,192 @@ impl DecoderContext {
         if let Some(stop) = stop {
             stop.check().map_err(|e| at!(DecodeError::from(e)))?;
         }
-        if bpp != 3 && bpp != 4 {
-            return Err(at!(DecodeError::InvalidParameter(alloc::format!(
-                "unsupported bpp: {bpp}"
-            ))));
-        }
+        let format = match bpp {
+            3 => OutputFormat::Rgb,
+            4 => OutputFormat::Rgba,
+            _ => {
+                return Err(at!(DecodeError::InvalidParameter(alloc::format!(
+                    "unsupported bpp: {bpp}"
+                ))));
+            }
+        };
 
-        self.read_frame_header(data)?;
-
+        let (mut hdr, mut parts) = self.parse_header_borrowed(data)?;
         let w = self.tables.width;
         let h = self.tables.height;
-        if let Some(pulse) = pulse {
-            crate::pulse::declare_total(pulse, u64::from(h));
-        }
-        let report = pulse.map(|p| p as &dyn how_far::Report);
         let pixel_count = usize::from(w)
             .checked_mul(usize::from(h))
             .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
         let output_size = pixel_count
             .checked_mul(bpp)
             .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        // Full-image RGB/RGBA output sized from the decoded header dimensions →
-        // fallible by default (graceful OOM on a malicious header). A reused
-        // output buffer with enough capacity allocates nothing.
         crate::decoder::alloc_util::try_resize_zeroed(self.alloc_pref, true, output, output_size)
             .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        self.decode_parsed_to_slice(
+            &mut hdr,
+            &mut parts,
+            output,
+            usize::from(w) * bpp,
+            format,
+            stop,
+            pulse,
+        )?;
+        Ok((w, h))
+    }
+
+    /// Zero-copy direct VP8 decode into a caller-provided strided output slice
+    /// in any supported [`OutputFormat`]. Validates `expected_dims` (if given)
+    /// before writing to `output`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_to_slice_with_stop(
+        &mut self,
+        data: &[u8],
+        output: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+        expected_dims: Option<(u32, u32)>,
+        stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> Result<(u16, u16), whereat::At<DecodeError>> {
+        if let Some(stop) = stop {
+            stop.check().map_err(|e| at!(DecodeError::from(e)))?;
+        }
+        let (mut hdr, mut parts) = self.parse_header_borrowed(data)?;
+        let w = self.tables.width;
+        let h = self.tables.height;
+        if let Some((ew, eh)) = expected_dims
+            && (u32::from(w) != ew || u32::from(h) != eh)
+        {
+            return Err(at!(DecodeError::InconsistentImageSizes));
+        }
+        let min_row_bytes = usize::from(w)
+            .checked_mul(format.bpp())
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        let required = dst_stride
+            .checked_mul(usize::from(h))
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        if dst_stride < min_row_bytes || output.len() < required {
+            return Err(at!(DecodeError::ImageTooLarge));
+        }
+        self.decode_parsed_to_slice(
+            &mut hdr, &mut parts, output, dst_stride, format, stop, pulse,
+        )?;
+        Ok((w, h))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_parsed_to_slice(
+        &mut self,
+        hdr: &mut VP8SliceBitReader<'_>,
+        parts: &mut VP8BorrowedPartitions<'_>,
+        output: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+        stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> Result<(), whereat::At<DecodeError>> {
+        let h = self.tables.height;
+        if let Some(pulse) = pulse {
+            crate::pulse::declare_total(pulse, u64::from(h));
+        }
+        let report = pulse.map(|p| p as &dyn how_far::Report);
 
         let sampled = self.upsampling == crate::decoder::UpsamplingMethod::Simple;
         if self.tables.extra_y_rows >= 2 && !sampled {
-            // Streaming path: convert cache rows directly to RGB.
-            // Requires extra_y_rows >= 2 so the cache has enough UV rows
-            // for the fancy upsampler at MB row boundaries.
-            self.decode_mb_rows_to_rgb(output, bpp, stop, report)
-                .map_err(|e| at!(DecodeError::from(e)))?;
+            self.decode_mb_rows_to_slice(hdr, parts, output, dst_stride, format, stop, report)
+                .map_err_at(DecodeError::from)?;
         } else {
-            // Full-frame YUV buffers: the no-filter case (extra_y_rows=0,
-            // rare: very high quality / filter disabled) and point-sampled
-            // (no-fancy) output, which needs no cross-row chroma context.
             let frame = self
-                .decode_to_frame_internal(stop, report)
-                .map_err(|e| at!(DecodeError::from(e)))?;
+                .decode_to_frame_internal(hdr, parts, stop, report)
+                .map_err_at(DecodeError::from)?;
+            if let Some(stop) = stop {
+                stop.check().map_err(|e| at!(DecodeError::from(e)))?;
+            }
             let fw = usize::from(frame.width);
             let fh = usize::from(frame.height);
             let mbwidth = (fw + 15) / 16;
             let y_stride = mbwidth * 16;
             let uv_stride = mbwidth * 8;
-            let convert = if sampled {
-                yuv_exact::yuv420_to_rgb_sampled
+            if sampled {
+                yuv_exact::yuv420_to_slice_sampled(
+                    &frame.ybuf,
+                    &frame.ubuf,
+                    &frame.vbuf,
+                    fw,
+                    fh,
+                    y_stride,
+                    uv_stride,
+                    output,
+                    dst_stride,
+                    format,
+                );
             } else {
-                yuv_exact::yuv420_to_rgb_exact
-            };
-            convert(
-                &frame.ybuf,
-                &frame.ubuf,
-                &frame.vbuf,
-                fw,
-                fh,
-                y_stride,
-                uv_stride,
-                output,
-                bpp,
-            );
+                yuv_exact::yuv420_to_slice_exact(
+                    &frame.ybuf,
+                    &frame.ubuf,
+                    &frame.vbuf,
+                    fw,
+                    fh,
+                    y_stride,
+                    uv_stride,
+                    output,
+                    dst_stride,
+                    format,
+                );
+            }
         }
-
-        Ok((w, h))
+        Ok(())
     }
 
     /// Main decode loop for full-frame Y/U/V output. For each row: parse +
     /// predict/IDCT each MB individually, filter the row, copy to ybuf/ubuf/vbuf.
     fn decode_mb_rows(
         &mut self,
+        hdr: &mut VP8SliceBitReader<'_>,
+        parts: &mut VP8BorrowedPartitions<'_>,
         stop: Option<&dyn enough::Stop>,
         report: Option<&dyn how_far::Report>,
-    ) -> Result<(), InternalDecodeError> {
+    ) -> Result<(), At<InternalDecodeError>> {
         let mbwidth = usize::from(self.tables.mbwidth);
         let mbheight = usize::from(self.tables.mbheight);
 
         // Allocate full-frame Y/U/V buffers (overflow → error, not panic)
         let luma_w = mbwidth
             .checked_mul(16)
-            .ok_or(InternalDecodeError::BitStreamError)?;
+            .ok_or_else(|| at!(InternalDecodeError::BitStreamError))?;
         let chroma_w = mbwidth
             .checked_mul(8)
-            .ok_or(InternalDecodeError::BitStreamError)?;
+            .ok_or_else(|| at!(InternalDecodeError::BitStreamError))?;
         let chroma_h = mbheight
             .checked_mul(8)
             .and_then(|n| n.checked_add(1))
-            .ok_or(InternalDecodeError::BitStreamError)?;
+            .ok_or_else(|| at!(InternalDecodeError::BitStreamError))?;
         let ybuf_len = mbheight
             .checked_mul(16)
             .and_then(|n| n.checked_mul(luma_w))
-            .ok_or(InternalDecodeError::BitStreamError)?;
+            .ok_or_else(|| at!(InternalDecodeError::BitStreamError))?;
         let uvbuf_len = chroma_h
             .checked_mul(chroma_w)
-            .ok_or(InternalDecodeError::BitStreamError)?;
+            .ok_or_else(|| at!(InternalDecodeError::BitStreamError))?;
 
         // Full-frame Y/U/V buffers sized from the (untrusted) header macroblock
         // dimensions → fallible by default (graceful OOM on a malicious
         // header). Reused buffers with enough capacity allocate nothing.
         use crate::decoder::alloc_util::try_resize_zeroed;
         try_resize_zeroed(self.alloc_pref, true, &mut self.ybuf, ybuf_len)
-            .map_err(|_| InternalDecodeError::MemoryLimitExceeded)?;
+            .map_err(|_| at!(InternalDecodeError::MemoryLimitExceeded))?;
         try_resize_zeroed(self.alloc_pref, true, &mut self.ubuf, uvbuf_len)
-            .map_err(|_| InternalDecodeError::MemoryLimitExceeded)?;
+            .map_err(|_| at!(InternalDecodeError::MemoryLimitExceeded))?;
         try_resize_zeroed(self.alloc_pref, true, &mut self.vbuf, uvbuf_len)
-            .map_err(|_| InternalDecodeError::MemoryLimitExceeded)?;
+            .map_err(|_| at!(InternalDecodeError::MemoryLimitExceeded))?;
 
         for mby in 0..mbheight {
             if let Some(stop) = stop {
-                stop.check()?;
+                stop.check()
+                    .map_err(|r| at!(InternalDecodeError::from(r)))?;
             }
-            self.process_mb_row(mby)?;
+            self.process_mb_row_with(mby, hdr, parts)
+                .map_err(|e| at!(e))?;
 
             // Output cache to Y/U/V frame buffers
             self.output_row_from_cache(mby, mbheight, mbwidth);
@@ -285,15 +354,19 @@ impl DecoderContext {
         }
     }
 
-    /// Streaming decode loop: converts cache rows directly to RGB/RGBA output.
+    /// Streaming decode loop: converts cache rows directly to caller's strided output.
     /// No full-frame Y/U/V buffers are allocated.
-    fn decode_mb_rows_to_rgb(
+    #[allow(clippy::too_many_arguments)]
+    fn decode_mb_rows_to_slice(
         &mut self,
+        hdr: &mut VP8SliceBitReader<'_>,
+        parts: &mut VP8BorrowedPartitions<'_>,
         output: &mut [u8],
-        bpp: usize,
+        dst_stride: usize,
+        format: OutputFormat,
         stop: Option<&dyn enough::Stop>,
         report: Option<&dyn how_far::Report>,
-    ) -> Result<(), InternalDecodeError> {
+    ) -> Result<(), At<InternalDecodeError>> {
         let mbheight = usize::from(self.tables.mbheight);
         let width = usize::from(self.tables.width);
         let height = usize::from(self.tables.height);
@@ -306,12 +379,14 @@ impl DecoderContext {
 
         for mby in 0..mbheight {
             if let Some(stop) = stop {
-                stop.check()?;
+                stop.check()
+                    .map_err(|r| at!(InternalDecodeError::from(r)))?;
             }
-            self.process_mb_row(mby)?;
+            self.process_mb_row_with(mby, hdr, parts)
+                .map_err(|e| at!(e))?;
 
-            // Convert cache rows directly to RGB output
-            yuv_exact::convert_cache_rows_to_rgb(
+            // Convert cache rows directly to output
+            yuv_exact::convert_cache_rows_to_slice(
                 &self.cache_y,
                 &self.cache_u,
                 &self.cache_v,
@@ -323,15 +398,13 @@ impl DecoderContext {
                 width,
                 height,
                 output,
-                bpp,
+                dst_stride,
+                format,
                 &self.prev_last_u_row,
                 &self.prev_last_v_row,
             );
 
             // Save the boundary UV row for the next iteration's fancy upsampling.
-            // Cache UV row 7 is the last UV row in the visible region that won't
-            // survive rotation. The next MB row's first even Y row needs it as
-            // the "far" chroma reference.
             if mby + 1 < mbheight {
                 let boundary_cache_uv_row = 7;
                 let uv_start = boundary_cache_uv_row * self.cache_uv_stride;
@@ -354,13 +427,6 @@ impl DecoderContext {
     }
 
     /// Decode one MB row and convert to RGB/RGBA in a strip buffer.
-    ///
-    /// The strip buffer must be at least `width * max_strip_rows * bpp` bytes.
-    /// Returns `(y_start, num_rows)` — the absolute Y row and row count written.
-    ///
-    /// After the last MB row (returns `num_rows > 0` for the final call),
-    /// the caller should stop. This method handles all internal state
-    /// (rotate_extra_rows, left border resets, boundary UV saves).
     #[allow(dead_code)]
     pub(crate) fn decode_strip_mb_row(
         &mut self,
@@ -374,7 +440,19 @@ impl DecoderContext {
         let extra_y_rows = self.tables.extra_y_rows;
         let chroma_width = (width + 1) / 2;
 
-        self.process_mb_row(mby)?;
+        let mut hdr_owned = core::mem::take(&mut self.header_reader);
+        let mut parts_owned = core::mem::take(&mut self.partitions);
+        let row_res = {
+            let mut hdr = hdr_owned.as_slice_reader();
+            let mut parts = parts_owned.as_borrowed();
+            let r = self.process_mb_row_with(mby, &mut hdr, &mut parts);
+            hdr_owned.save_state(hdr.into_state());
+            parts_owned.save_states(&parts.states);
+            r
+        };
+        self.header_reader = hdr_owned;
+        self.partitions = parts_owned;
+        row_res?;
 
         let (y_start, num_rows) = yuv_exact::convert_cache_rows_to_strip(
             &self.cache_y,
@@ -423,9 +501,66 @@ impl DecoderContext {
         self.prev_last_v_row.resize(chroma_width, 128);
     }
 
-    /// Parse + predict/IDCT + filter one MB row. After this returns, the cache
-    /// contains filtered Y/U/V data ready for output (or direct conversion).
-    fn process_mb_row(&mut self, mby: usize) -> Result<(), InternalDecodeError> {
+    /// Parse + predict/IDCT + filter one MB row using borrowed partition readers.
+    fn process_mb_row_with(
+        &mut self,
+        mby: usize,
+        hdr: &mut VP8SliceBitReader<'_>,
+        parts: &mut VP8BorrowedPartitions<'_>,
+    ) -> Result<(), InternalDecodeError> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(token) = {
+            use archmage::SimdToken;
+            archmage::X64V3Token::summon()
+        } {
+            process_mb_row_v3(token, self, mby, hdr, parts)?;
+            let mbwidth = usize::from(self.tables.mbwidth);
+            crate::decoder::loop_filter::filter_row_simd(
+                token,
+                &mut self.cache_y,
+                &mut self.cache_u,
+                &mut self.cache_v,
+                self.cache_y_stride,
+                self.cache_uv_stride,
+                self.tables.extra_y_rows,
+                self.tables.filter_type,
+                mby,
+                &self.mb_filter_params[..mbwidth],
+            );
+            if self.dither_enabled {
+                self.apply_row_dither(mbwidth);
+            }
+            return Ok(());
+        }
+
+        self.process_mb_row_generic(mby, hdr, parts)
+    }
+
+    /// Apply chroma dithering to the current cache row.
+    fn apply_row_dither(&mut self, mbwidth: usize) {
+        let extra_uv_rows = self.tables.extra_y_rows / 2;
+        let cache_uv_stride = self.cache_uv_stride;
+        let dither_buf = core::mem::take(&mut self.mb_dither_buf);
+        crate::decoder::dither::dither_row(
+            &mut self.dither_rg,
+            crate::decoder::dither::DitherRowParams {
+                cache_u: &mut self.cache_u,
+                cache_v: &mut self.cache_v,
+                cache_uv_stride,
+                extra_uv_rows,
+                mb_dither_amps: &dither_buf[..mbwidth],
+            },
+        );
+        self.mb_dither_buf = dither_buf;
+    }
+
+    /// Generic / NEON / Wasm128 / scalar MB-row parse + predict/IDCT + filter.
+    fn process_mb_row_generic(
+        &mut self,
+        mby: usize,
+        hdr: &mut VP8SliceBitReader<'_>,
+        parts: &mut VP8BorrowedPartitions<'_>,
+    ) -> Result<(), InternalDecodeError> {
         let mbwidth = usize::from(self.tables.mbwidth);
         let extra_y_rows = self.tables.extra_y_rows;
         let filter_type = self.tables.filter_type;
@@ -433,16 +568,14 @@ impl DecoderContext {
         // num_partitions is 1, 2, 4, or 8 — always fits usize.
         let p = mby % self.tables.num_partitions as usize;
         self.left = PreviousMacroBlock::default();
+        let mut reader = parts.active_reader(p);
 
-        // Parse + predict/IDCT each MB immediately (single pass).
-        // Coefficients in self.coeff_blocks are consumed and cleared
-        // per MB, matching the expected decoder semantics.
         for mbx in 0..mbwidth {
             let mb = &mut self.mb_row_data[mbx];
             *mb = MbRowEntry::default();
 
             coefficients::read_macroblock_header(
-                &mut self.header_reader,
+                hdr,
                 &self.tables,
                 &mut self.top[mbx],
                 &mut self.left,
@@ -450,20 +583,15 @@ impl DecoderContext {
             )?;
 
             if !mb.coeffs_skipped {
-                {
-                    let mut reader = self.partitions.active_reader(p);
-                    coefficients::read_residual_data(
-                        &mut reader,
-                        mb,
-                        &mut self.coeff_blocks,
-                        &self.tables.probs_by_pos,
-                        // segmentid is 0..=3, always a valid index.
-                        &self.tables.dequant[mb.segmentid as usize],
-                        &mut self.top[mbx],
-                        &mut self.left,
-                    )?;
-                    // reader auto-saves state on drop
-                }
+                coefficients::read_residual_data(
+                    &mut reader,
+                    mb,
+                    &mut self.coeff_blocks,
+                    &self.tables.probs_by_pos,
+                    &self.tables.dequant[mb.segmentid as usize],
+                    &mut self.top[mbx],
+                    &mut self.left,
+                )?;
             } else {
                 // Clear complexity context for skipped blocks
                 let top_mb = &mut self.top[mbx];
@@ -548,20 +676,7 @@ impl DecoderContext {
 
         // Apply chroma dithering after filtering, before output.
         if dither_enabled {
-            let extra_uv_rows = extra_y_rows / 2;
-            let cache_uv_stride = self.cache_uv_stride;
-            let dither_buf = core::mem::take(&mut self.mb_dither_buf);
-            crate::decoder::dither::dither_row(
-                &mut self.dither_rg,
-                crate::decoder::dither::DitherRowParams {
-                    cache_u: &mut self.cache_u,
-                    cache_v: &mut self.cache_v,
-                    cache_uv_stride,
-                    extra_uv_rows,
-                    mb_dither_amps: &dither_buf[..mbwidth],
-                },
-            );
-            self.mb_dither_buf = dither_buf;
+            self.apply_row_dither(mbwidth);
         }
 
         Ok(())
@@ -638,4 +753,115 @@ impl DecoderContext {
         self.cache_v
             .copy_within(src_start_uv..src_start_uv + copy_size_uv, 0);
     }
+}
+
+/// Fused x86-64 V3 MB-row loop: parses MB headers (with `lzcnt` + BMI2),
+/// reads residuals via `read_coefficients_v3`, runs luma + chroma predict/IDCT
+/// via `#[rite]` helpers (zero per-MB `incant!` dispatch), and builds loop
+/// filter + dither tables for the entire row inside one `#[arcane]` region.
+#[cfg(target_arch = "x86_64")]
+#[archmage::arcane]
+fn process_mb_row_v3(
+    token: archmage::X64V3Token,
+    ctx: &mut DecoderContext,
+    mby: usize,
+    hdr: &mut VP8SliceBitReader<'_>,
+    parts: &mut VP8BorrowedPartitions<'_>,
+) -> Result<(), InternalDecodeError> {
+    let mbwidth = usize::from(ctx.tables.mbwidth);
+    let extra_y_rows = ctx.tables.extra_y_rows;
+    let dither_enabled = ctx.dither_enabled;
+    let p = mby % ctx.tables.num_partitions as usize;
+    ctx.left = PreviousMacroBlock::default();
+    let mut reader = parts.active_reader(p);
+
+    for mbx in 0..mbwidth {
+        let mb = &mut ctx.mb_row_data[mbx];
+        *mb = MbRowEntry::default();
+
+        coefficients::read_macroblock_header(
+            hdr,
+            &ctx.tables,
+            &mut ctx.top[mbx],
+            &mut ctx.left,
+            mb,
+        )?;
+
+        if !mb.coeffs_skipped {
+            coefficients::read_residual_data_v3(
+                token,
+                &mut reader,
+                mb,
+                &mut ctx.coeff_blocks,
+                &ctx.tables.probs_by_pos,
+                &ctx.tables.dequant[mb.segmentid as usize],
+                &mut ctx.top[mbx],
+                &mut ctx.left,
+            )?;
+        } else {
+            let top_mb = &mut ctx.top[mbx];
+            if mb.luma_mode != LumaMode::B {
+                ctx.left.complexity[0] = 0;
+                top_mb.complexity[0] = 0;
+            }
+            for i in 1usize..9 {
+                ctx.left.complexity[i] = 0;
+                top_mb.complexity[i] = 0;
+            }
+        }
+
+        predict_fused::process_luma_mb_v3_inner(
+            token,
+            &mut ctx.luma_ws,
+            &mut ctx.coeff_blocks,
+            mb,
+            &mut ctx.cache_y,
+            ctx.cache_y_stride,
+            extra_y_rows,
+            mbx,
+            mby,
+            mbwidth,
+            &mut ctx.top_border_y,
+            &mut ctx.left_border_y,
+        );
+        predict_fused::process_chroma_mb_v3_inner(
+            token,
+            &mut ctx.chroma_u_ws,
+            &mut ctx.chroma_v_ws,
+            &mut ctx.coeff_blocks,
+            mb,
+            &mut ctx.cache_u,
+            &mut ctx.cache_v,
+            ctx.cache_uv_stride,
+            extra_y_rows,
+            mbx,
+            mby,
+            &mut ctx.top_border_u,
+            &mut ctx.left_border_u,
+            &mut ctx.top_border_v,
+            &mut ctx.left_border_v,
+        );
+
+        let is_b = mb.luma_mode == LumaMode::B;
+        let fp = &ctx.tables.filter[mb.segmentid as usize][is_b as usize];
+        let do_subblock_filtering = is_b || (!mb.coeffs_skipped && mb.non_zero_dct);
+        ctx.mb_filter_params[mbx] = MbFilterParams {
+            filter_level: fp.filter_level,
+            interior_limit: fp.interior_limit,
+            hev_threshold: fp.hev_threshold,
+            mbedge_limit: fp.mbedge_limit,
+            sub_bedge_limit: fp.sub_bedge_limit,
+            do_subblock_filtering,
+        };
+
+        if dither_enabled {
+            ctx.mb_dither_buf[mbx] = if mb.coeffs_skipped || mb.has_nonzero_uv_ac {
+                0
+            } else {
+                ctx.dither_amp[mb.segmentid as usize]
+            };
+        }
+    }
+
+    Ok(())
 }

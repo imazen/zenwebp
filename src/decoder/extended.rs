@@ -279,6 +279,77 @@ pub(crate) fn get_alpha_predictor_from_alpha(
     }
 }
 
+/// Unfilter `alpha_chunk.data` in-place and scatter into the alpha byte of a
+/// strided 4-bpp output buffer (`alpha_offset` is 3 for RGBA/BGRA, 0 for ARGB).
+pub(crate) fn apply_alpha_to_strided_output(
+    alpha_chunk: &mut AlphaChunk,
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let data = &mut alpha_chunk.data[..width * height];
+    match alpha_chunk.filtering_method {
+        FilteringMethod::None => {}
+        FilteringMethod::Horizontal => {
+            for x in 1..width {
+                data[x] = data[x].wrapping_add(data[x - 1]);
+            }
+            for y in 1..height {
+                let row = y * width;
+                data[row] = data[row].wrapping_add(data[row - width]);
+                for x in 1..width {
+                    data[row + x] = data[row + x].wrapping_add(data[row + x - 1]);
+                }
+            }
+        }
+        FilteringMethod::Vertical => {
+            for x in 1..width {
+                data[x] = data[x].wrapping_add(data[x - 1]);
+            }
+            for y in 1..height {
+                let (prev, curr) = data[(y - 1) * width..(y + 1) * width].split_at_mut(width);
+                for (c, &p) in curr.iter_mut().zip(prev.iter()) {
+                    *c = c.wrapping_add(p);
+                }
+            }
+        }
+        FilteringMethod::Gradient => {
+            for x in 1..width {
+                data[x] = data[x].wrapping_add(data[x - 1]);
+            }
+            for y in 1..height {
+                let (prev, curr) = data[(y - 1) * width..(y + 1) * width].split_at_mut(width);
+                curr[0] = curr[0].wrapping_add(prev[0]);
+                for x in 1..width {
+                    let left = i16::from(curr[x - 1]);
+                    let top = i16::from(prev[x]);
+                    let top_left = i16::from(prev[x - 1]);
+                    let pred = (left + top - top_left).clamp(0, 255) as u8;
+                    curr[x] = curr[x].wrapping_add(pred);
+                }
+            }
+        }
+    }
+
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        for (px, &a) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
+}
+
 pub(crate) fn read_extended_header(
     reader: &mut SliceReader,
 ) -> Result<WebPExtendedInfo, whereat::At<DecodeError>> {
@@ -411,11 +482,15 @@ pub(crate) fn read_alpha_chunk_with_stop(
         )?;
         green
     } else {
-        let required = width as usize * height as usize;
+        let required = usize::from(width) * usize::from(height);
+        limits.check_memory(required)?;
         if alpha_data.len() < required {
             return Err(at!(DecodeError::BitStreamError));
         }
-        alpha_data[..required].to_vec()
+        let mut buf = crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, required)
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        buf.copy_from_slice(&alpha_data[..required]);
+        buf
     };
 
     let chunk = AlphaChunk {
