@@ -237,7 +237,10 @@ use core::ops::Range;
 use hashbrown::HashMap;
 
 use super::extended::{self, WebPExtendedInfo, get_alpha_predictor, read_alpha_chunk};
-use super::lossless::LosslessDecoder;
+use super::lossless::{
+    EmitRowsFn, LosslessDecoder, emit_argb_rows, emit_bgr_rows, emit_bgra_rows, emit_rgb_rows,
+    emit_rgba_rows,
+};
 use super::vp8v2::DecoderContext;
 use crate::slice_reader::SliceReader;
 
@@ -327,10 +330,16 @@ struct AnimationState {
     /// Reusable scratch buffer for per-frame decode data.
     /// Avoids allocating a fresh Vec<u8> for every animation frame.
     frame_scratch: Vec<u8>,
-    /// Reusable decoder context for lossy VP8 frames in animations.
-    /// Shared across all lossy frames to avoid per-frame allocation
-    /// of coefficient/prediction/filter buffers (~100KB savings per frame).
-    ctx: DecoderContext,
+    /// Reusable decoder context for lossy VP8 frames in animations and still VP8.
+    /// Lazily initialized on the first lossy frame so lossless decodes and header
+    /// probes never allocate lossy `FrameTables`.
+    ctx: Option<DecoderContext>,
+}
+impl AnimationState {
+    #[inline]
+    fn ctx_mut(&mut self) -> &mut DecoderContext {
+        self.ctx.get_or_insert_with(DecoderContext::new)
+    }
 }
 impl Default for AnimationState {
     fn default() -> Self {
@@ -346,7 +355,7 @@ impl Default for AnimationState {
             previous_frame_was_keyframe: false,
             canvas: None,
             frame_scratch: Vec::new(),
-            ctx: DecoderContext::new(),
+            ctx: None,
         }
     }
 }
@@ -548,39 +557,61 @@ impl<'a> DecodeRequest<'a> {
     /// contains. See issue #46 for the test gate that enforces this against
     /// libwebp on lossless and VP8X+ALPH inputs.
     pub fn decode_rgba(self) -> DecodeResult<(Vec<u8>, u32, u32)> {
-        let (rgba, w, h) = decode_to_rgba_internal(
+        let options = self.config.to_options();
+        match decode_lossless_or_native(
             self.data,
-            &self.config.to_options(),
+            &options,
             &self.config.limits,
             self.stop,
             self.pulse,
-        )?;
-        Ok((rgba, w, h))
+            4,
+            emit_rgba_rows,
+        )? {
+            (StaticDecode::Done(pixels), w, h) => Ok((pixels, w, h)),
+            (StaticDecode::Native { pixels, has_alpha }, w, h) => {
+                if has_alpha {
+                    Ok((pixels, w, h))
+                } else {
+                    let mut rgba = super::alloc_util::alloc_zeroed(
+                        self.config.limits.alloc_pref,
+                        true,
+                        (w as usize) * (h as usize) * 4,
+                    )
+                    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                    garb::bytes::rgb_to_rgba(&pixels, &mut rgba).map_err(|e| at!(garb_err(e)))?;
+                    Ok((rgba, w, h))
+                }
+            }
+        }
     }
 
     /// Decode to RGB pixels (no alpha). If the image has alpha, it is discarded.
     pub fn decode_rgb(self) -> DecodeResult<(Vec<u8>, u32, u32)> {
-        let (native, w, h, has_alpha) = decode_native_internal(
+        let options = self.config.to_options();
+        match decode_lossless_or_native(
             self.data,
-            &self.config.to_options(),
+            &options,
             &self.config.limits,
             self.stop,
             self.pulse,
-        )?;
-        if !has_alpha {
-            Ok((native, w, h))
-        } else {
-            let pixel_count = (w as usize) * (h as usize);
-            // Full-image conversion buffer, sized from the (limit-checked)
-            // header dimensions → fallible by default (#63).
-            let mut rgb = super::alloc_util::alloc_zeroed(
-                self.config.limits.alloc_pref,
-                true,
-                pixel_count * 3,
-            )
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            garb::bytes::rgba_to_rgb(&native, &mut rgb).map_err(|e| at!(garb_err(e)))?;
-            Ok((rgb, w, h))
+            3,
+            emit_rgb_rows,
+        )? {
+            (StaticDecode::Done(pixels), w, h) => Ok((pixels, w, h)),
+            (StaticDecode::Native { pixels, has_alpha }, w, h) => {
+                if !has_alpha {
+                    Ok((pixels, w, h))
+                } else {
+                    let mut rgb = super::alloc_util::alloc_zeroed(
+                        self.config.limits.alloc_pref,
+                        true,
+                        (w as usize) * (h as usize) * 3,
+                    )
+                    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                    garb::bytes::rgba_to_rgb(&pixels, &mut rgb).map_err(|e| at!(garb_err(e)))?;
+                    Ok((rgb, w, h))
+                }
+            }
         }
     }
 
@@ -589,28 +620,44 @@ impl<'a> DecodeRequest<'a> {
     /// If [`stride`](Self::stride) is set, rows are written with that pixel stride.
     /// Otherwise rows are packed (stride == width).
     pub fn decode_rgba_into(self, output: &mut [u8]) -> DecodeResult<(u32, u32)> {
-        let (rgba, w, h) = decode_to_rgba_internal(
+        let options = self.config.to_options();
+        let (res, w, h) = decode_lossless_into_or_native(
             self.data,
-            &self.config.to_options(),
+            &options,
             &self.config.limits,
             self.stop,
             self.pulse,
-        )?;
-        convert_to_output(
-            &rgba,
             output,
-            w,
-            h,
-            4,
             self.stride_pixels,
-            |src, dst, w, h, ss, ds| {
-                // RGBA -> RGBA is just a strided copy
-                for y in 0..h {
-                    dst[y * ds..][..w * 4].copy_from_slice(&src[y * ss..][..w * 4]);
-                }
-                Ok(())
-            },
+            4,
+            emit_rgba_rows,
         )?;
+        if let StaticDecodeInto::Native {
+            pixels,
+            has_alpha,
+            dst_stride,
+        } = res
+        {
+            let wu = w as usize;
+            let hu = h as usize;
+            let rgba = if has_alpha {
+                pixels
+            } else {
+                let mut rgba = super::alloc_util::alloc_zeroed(
+                    self.config.limits.alloc_pref,
+                    true,
+                    wu * hu * 4,
+                )
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                garb::bytes::rgb_to_rgba(&pixels, &mut rgba).map_err(|e| at!(garb_err(e)))?;
+                rgba
+            };
+            let src_stride = wu * 4;
+            for y in 0..hu {
+                output[y * dst_stride..][..src_stride]
+                    .copy_from_slice(&rgba[y * src_stride..][..src_stride]);
+            }
+        }
         Ok((w, h))
     }
 
@@ -619,24 +666,37 @@ impl<'a> DecodeRequest<'a> {
     /// If [`stride`](Self::stride) is set, rows are written with that pixel stride.
     /// Otherwise rows are packed (stride == width).
     pub fn decode_rgb_into(self, output: &mut [u8]) -> DecodeResult<(u32, u32)> {
-        let (rgba, w, h) = decode_to_rgba_internal(
+        let options = self.config.to_options();
+        let (res, w, h) = decode_lossless_into_or_native(
             self.data,
-            &self.config.to_options(),
+            &options,
             &self.config.limits,
             self.stop,
             self.pulse,
-        )?;
-        convert_to_output(
-            &rgba,
             output,
-            w,
-            h,
-            3,
             self.stride_pixels,
-            |src, dst, w, h, ss, ds| {
-                garb::bytes::rgba_to_rgb_strided(src, dst, w, h, ss, ds).map_err(garb_err)
-            },
+            3,
+            emit_rgb_rows,
         )?;
+        if let StaticDecodeInto::Native {
+            pixels,
+            has_alpha,
+            dst_stride,
+        } = res
+        {
+            let wu = w as usize;
+            let hu = h as usize;
+            if !has_alpha {
+                let src_stride = wu * 3;
+                for y in 0..hu {
+                    output[y * dst_stride..][..src_stride]
+                        .copy_from_slice(&pixels[y * src_stride..][..src_stride]);
+                }
+            } else {
+                garb::bytes::rgba_to_rgb_strided(&pixels, output, wu, hu, wu * 4, dst_stride)
+                    .map_err(|e| at!(garb_err(e)))?;
+            }
+        }
         Ok((w, h))
     }
 
@@ -1463,20 +1523,19 @@ impl<'a> WebPDecoder<'a> {
             decoder.set_report(report);
             decoder.set_limits(Some(&self.limits));
 
-            if self.has_alpha {
-                decoder.decode_frame(self.width, self.height, false, buf)?;
+            let (emit_rows, bpp): (EmitRowsFn, usize) = if self.has_alpha {
+                (emit_rgba_rows, 4)
             } else {
-                let alloc_size = self.width as usize * self.height as usize * 4;
-                self.limits.check_memory(alloc_size)?;
-                // Full-image RGBA scratch sized from the decoded header
-                // dimensions → fallible by default (graceful OOM on a
-                // malicious header).
-                let mut data =
-                    super::alloc_util::alloc_zeroed(self.limits.alloc_pref, true, alloc_size)
-                        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                decoder.decode_frame(self.width, self.height, false, &mut data)?;
-                garb::bytes::rgba_to_rgb(&data, buf).map_err(garb_err)?;
-            }
+                (emit_rgb_rows, 3)
+            };
+            decoder.decode_frame_into(
+                self.width,
+                self.height,
+                false,
+                buf,
+                self.width as usize * bpp,
+                emit_rows,
+            )?;
         } else {
             let range = self
                 .chunks
@@ -1495,24 +1554,18 @@ impl<'a> WebPDecoder<'a> {
 
             // Lossy VP8 direct decode path
             let bpp = if self.has_alpha() { 4 } else { 3 };
-            self.animation
-                .ctx
-                .set_dithering_strength(self.webp_decode_options.dithering_strength);
-            self.animation
-                .ctx
-                .set_upsampling(self.webp_decode_options.lossy_upsampling);
+            let dithering_strength = self.webp_decode_options.dithering_strength;
+            let lossy_upsampling = self.webp_decode_options.lossy_upsampling;
+            let alloc_pref = self.limits.alloc_pref;
+            let ctx = self.animation.ctx_mut();
+            ctx.set_dithering_strength(dithering_strength);
+            ctx.set_upsampling(lossy_upsampling);
             // Honor the allocation-fallibility policy for the row cache and the
             // RGB output buffer (set from the zencodec boundary; CodecDefault
             // on the native API → behavior unchanged).
-            self.animation.ctx.set_alloc_pref(self.limits.alloc_pref);
+            ctx.set_alloc_pref(alloc_pref);
             let mut output = Vec::new();
-            let (w, h) = self.animation.ctx.decode_to_rgb_with_stop(
-                vp8_data,
-                &mut output,
-                bpp,
-                stop,
-                pulse,
-            )?;
+            let (w, h) = ctx.decode_to_rgb_with_stop(vp8_data, &mut output, bpp, stop, pulse)?;
             if u32::from(w) != self.width || u32::from(h) != self.height {
                 return Err(at!(DecodeError::InconsistentImageSizes));
             }
@@ -1672,16 +1725,6 @@ impl<'a> WebPDecoder<'a> {
         let use_alpha_blending = frame_info & 0b00000010 == 0;
         let dispose = frame_info & 0b00000001 != 0;
 
-        // Propagate dithering strength to the reusable decoder context.
-        self.animation
-            .ctx
-            .set_dithering_strength(self.webp_decode_options.dithering_strength);
-        self.animation
-            .ctx
-            .set_upsampling(self.webp_decode_options.lossy_upsampling);
-        // Propagate the allocation-fallibility policy to the reusable context.
-        self.animation.ctx.set_alloc_pref(self.limits.alloc_pref);
-
         // Read normal bitstream now
         // Sub-chunk bounds use the padded ANMF size, as libwebp's
         // `ParseAnimationFrame` does: the ANMF's own pad byte may pad its last
@@ -1696,10 +1739,14 @@ impl<'a> WebPDecoder<'a> {
         let (frame_bpp, frame_declares_alpha): (usize, bool) = match chunk {
             WebPRiffChunk::VP8 => {
                 // Lossy VP8 decode with buffer reuse across animation frames.
-                // DecoderContext is reused from self.animation.ctx, saving
-                // ~100KB of allocation per frame for coefficient/filter buffers.
+                // DecoderContext is lazily created and reused across lossy frames,
+                // saving ~100KB of allocation per frame.
                 let data_slice = self.r.take_slice(chunk_size as usize)?;
-                let (w, h) = self.animation.ctx.decode_to_rgb_with_stop(
+                let ctx = self.animation.ctx.get_or_insert_with(DecoderContext::new);
+                ctx.set_dithering_strength(self.webp_decode_options.dithering_strength);
+                ctx.set_upsampling(self.webp_decode_options.lossy_upsampling);
+                ctx.set_alloc_pref(self.limits.alloc_pref);
+                let (w, h) = ctx.decode_to_rgb_with_stop(
                     data_slice,
                     &mut self.animation.frame_scratch,
                     3,
@@ -1768,7 +1815,11 @@ impl<'a> WebPDecoder<'a> {
                 }
 
                 let vp8_slice = self.r.take_slice(next_chunk_size as usize)?;
-                let (w, h) = self.animation.ctx.decode_to_rgb_with_stop(
+                let ctx = self.animation.ctx.get_or_insert_with(DecoderContext::new);
+                ctx.set_dithering_strength(self.webp_decode_options.dithering_strength);
+                ctx.set_upsampling(self.webp_decode_options.lossy_upsampling);
+                ctx.set_alloc_pref(self.limits.alloc_pref);
+                let (w, h) = ctx.decode_to_rgb_with_stop(
                     vp8_slice,
                     &mut self.animation.frame_scratch,
                     4,
@@ -1909,6 +1960,43 @@ impl<'a> WebPDecoder<'a> {
     pub fn set_lossy_upsampling(&mut self, upsampling_method: UpsamplingMethod) {
         self.webp_decode_options.lossy_upsampling = upsampling_method;
     }
+
+    /// True if this is a static (non-animated) VP8L lossless image.
+    #[inline]
+    fn is_static_lossless(&self) -> bool {
+        !self.is_animated() && self.chunks.contains_key(&WebPRiffChunk::VP8L)
+    }
+
+    /// Decode a static VP8L image directly into `output` using `emit_rows` and
+    /// `stride_bytes`, honoring `self.limits`, `self.stop`, and `self.pulse`.
+    fn read_lossless_into(
+        &mut self,
+        output: &mut [u8],
+        stride_bytes: usize,
+        emit_rows: EmitRowsFn,
+    ) -> DecodeResult<()> {
+        let range = self
+            .chunks
+            .get(&WebPRiffChunk::VP8L)
+            .ok_or_else(|| at!(DecodeError::ChunkMissing))?
+            .clone();
+        let data_slice = self.chunk_slice(&range)?;
+        let width = self.width;
+        let height = self.height;
+        let limits = &self.limits;
+        crate::pulse::with_pulse_opt(self.pulse, self.stop, |stop, pulse| {
+            if let Some(pulse) = pulse {
+                crate::pulse::declare_total(pulse, u64::from(height));
+            }
+            let report = pulse.map(|p| p as &dyn how_far::Report);
+            let mut decoder = LosslessDecoder::new(data_slice);
+            decoder.set_stop(stop);
+            decoder.set_report(report);
+            decoder.set_limits(Some(limits));
+            decoder.decode_frame_into(width, height, false, output, stride_bytes, emit_rows)?;
+            Ok(())
+        })
+    }
 }
 
 /// Convert a garb SizeError into a DecodeError.
@@ -1974,42 +2062,14 @@ fn refuse_animation(decoder: &WebPDecoder<'_>) -> DecodeResult<()> {
     Ok(())
 }
 
-/// Decode WebP data to RGBA pixels (always 4 bytes per pixel).
-/// For lossless images with alpha, decodes directly to RGBA (no scratch buffer).
-/// For lossy/opaque images, decodes to native format then expands to RGBA.
-fn decode_to_rgba_internal(
-    data: &[u8],
-    options: &WebPDecodeOptions,
-    limits: &super::limits::Limits,
-    stop: Option<&dyn enough::Stop>,
-    pulse: Option<&dyn how_far::Pulse>,
-) -> DecodeResult<(Vec<u8>, u32, u32)> {
-    let (native, w, h, has_alpha) = decode_native_internal(data, options, limits, stop, pulse)?;
-    if has_alpha {
-        Ok((native, w, h))
-    } else {
-        let pixel_count = (w as usize) * (h as usize);
-        let mut rgba = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, pixel_count * 4)
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        garb::bytes::rgb_to_rgba(&native, &mut rgba).map_err(|e| at!(garb_err(e)))?;
-        Ok((rgba, w, h))
-    }
-}
-
-/// Convert RGBA source pixels to a strided output buffer, validating dimensions.
-///
-/// `bpp` is the bytes per pixel of the output format.
-/// `convert_fn` receives (src, dst, width, height, src_stride, dst_stride) and
-/// writes the converted pixels.
-fn convert_to_output(
-    rgba: &[u8],
-    output: &mut [u8],
+/// Validate output buffer length and pixel stride, returning `dst_stride` in bytes.
+fn validate_output_stride(
+    output_len: usize,
     w: u32,
     h: u32,
     bpp: usize,
     stride_pixels: Option<u32>,
-    convert_fn: impl FnOnce(&[u8], &mut [u8], usize, usize, usize, usize) -> Result<(), DecodeError>,
-) -> DecodeResult<()> {
+) -> DecodeResult<usize> {
     let wu = w as usize;
     let hu = h as usize;
     let stride_px = stride_pixels.unwrap_or(w) as usize;
@@ -2019,17 +2079,145 @@ fn convert_to_output(
             stride_px, w
         ))));
     }
-    let dst_stride = stride_px * bpp;
-    let required = dst_stride * hu;
-    if output.len() < required {
+    let dst_stride = stride_px
+        .checked_mul(bpp)
+        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    let required = dst_stride
+        .checked_mul(hu)
+        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    if output_len < required {
         return Err(at!(DecodeError::InvalidParameter(format!(
             "output buffer too small: got {}, need {}",
-            output.len(),
-            required
+            output_len, required
         ))));
     }
-    let src_stride = wu * 4;
-    convert_fn(rgba, output, wu, hu, src_stride, dst_stride).map_err(|e| at!(e))
+    Ok(dst_stride)
+}
+
+enum StaticDecode {
+    /// Static VP8L decoded directly into the requested output format.
+    Done(Vec<u8>),
+    /// Lossy VP8 or animated image decoded into its native (RGB or RGBA) format.
+    Native { pixels: Vec<u8>, has_alpha: bool },
+}
+
+/// Non-generic helper that decodes static VP8L directly via `emit_rows` into a
+/// single output buffer, or falls back to native `read_image` for lossy/animated.
+#[allow(clippy::too_many_arguments)]
+fn decode_lossless_or_native(
+    data: &[u8],
+    options: &WebPDecodeOptions,
+    limits: &super::limits::Limits,
+    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
+    bpp: usize,
+    emit_rows: EmitRowsFn,
+) -> DecodeResult<(StaticDecode, u32, u32)> {
+    let mut decoder =
+        WebPDecoder::new_with_options_and_limits(data, options.clone(), limits.clone(), stop)?;
+    decoder.set_pulse(pulse);
+    let (w, h) = decoder.dimensions();
+
+    if decoder.is_static_lossless() {
+        let output_size = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(bpp))
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        limits.check_memory(output_size)?;
+        let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        decoder.read_lossless_into(&mut pixels, w as usize * bpp, emit_rows)?;
+        return Ok((StaticDecode::Done(pixels), w, h));
+    }
+
+    let output_size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+    decoder.read_image(&mut pixels)?;
+    Ok((
+        StaticDecode::Native {
+            pixels,
+            has_alpha: decoder.has_alpha(),
+        },
+        w,
+        h,
+    ))
+}
+
+enum StaticDecodeInto {
+    /// Static VP8L emitted directly into caller's `output`.
+    Done,
+    /// Lossy VP8 or animated image decoded into native (RGB or RGBA) buffer;
+    /// caller converts into `output` using `dst_stride`.
+    Native {
+        pixels: Vec<u8>,
+        has_alpha: bool,
+        dst_stride: usize,
+    },
+}
+
+/// Non-generic helper that emits static VP8L directly into `output`, or falls
+/// back to native `read_image` for lossy/animated images.
+#[allow(clippy::too_many_arguments)]
+fn decode_lossless_into_or_native(
+    data: &[u8],
+    options: &WebPDecodeOptions,
+    limits: &super::limits::Limits,
+    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
+    output: &mut [u8],
+    stride_pixels: Option<u32>,
+    bpp: usize,
+    emit_rows: EmitRowsFn,
+) -> DecodeResult<(StaticDecodeInto, u32, u32)> {
+    let mut decoder =
+        WebPDecoder::new_with_options_and_limits(data, options.clone(), limits.clone(), stop)?;
+    decoder.set_pulse(pulse);
+    let (w, h) = decoder.dimensions();
+
+    if decoder.is_static_lossless() {
+        let dst_stride = validate_output_stride(output.len(), w, h, bpp, stride_pixels)?;
+        decoder.read_lossless_into(output, dst_stride, emit_rows)?;
+        return Ok((StaticDecodeInto::Done, w, h));
+    }
+
+    let output_size = decoder
+        .output_buffer_size()
+        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+    decoder.read_image(&mut pixels)?;
+    let dst_stride = validate_output_stride(output.len(), w, h, bpp, stride_pixels)?;
+    Ok((
+        StaticDecodeInto::Native {
+            pixels,
+            has_alpha: decoder.has_alpha(),
+            dst_stride,
+        },
+        w,
+        h,
+    ))
+}
+
+/// Expand native (RGB or RGBA) pixels to RGBA when `!has_alpha`.
+fn native_to_rgba(
+    pixels: Vec<u8>,
+    w: u32,
+    h: u32,
+    has_alpha: bool,
+    alloc_pref: super::alloc_util::AllocPreference,
+) -> DecodeResult<Vec<u8>> {
+    if has_alpha {
+        Ok(pixels)
+    } else {
+        let mut rgba =
+            super::alloc_util::alloc_zeroed(alloc_pref, true, (w as usize) * (h as usize) * 4)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        garb::bytes::rgb_to_rgba(&pixels, &mut rgba).map_err(|e| at!(garb_err(e)))?;
+        Ok(rgba)
+    }
 }
 
 // ============================================================================
@@ -2267,9 +2455,23 @@ pub struct YuvPlanes {
 /// Returns the decoded pixels and dimensions.
 #[track_caller]
 pub fn decode_bgra(data: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32)> {
-    let (mut rgba, w, h) = decode_rgba(data)?;
-    garb::bytes::rgba_to_bgra_inplace(&mut rgba).map_err(|e| at!(garb_err(e)))?;
-    Ok((rgba, w, h))
+    let cfg = DecodeConfig::default();
+    match decode_lossless_or_native(
+        data,
+        &cfg.to_options(),
+        &cfg.limits,
+        None,
+        None,
+        4,
+        emit_bgra_rows,
+    )? {
+        (StaticDecode::Done(pixels), w, h) => Ok((pixels, w, h)),
+        (StaticDecode::Native { pixels, has_alpha }, w, h) => {
+            let mut rgba = native_to_rgba(pixels, w, h, has_alpha, cfg.limits.alloc_pref)?;
+            garb::bytes::rgba_to_bgra_inplace(&mut rgba).map_err(|e| at!(garb_err(e)))?;
+            Ok((rgba, w, h))
+        }
+    }
 }
 
 /// Decode WebP data to BGR pixels (blue, green, red order, no alpha).
@@ -2277,17 +2479,29 @@ pub fn decode_bgra(data: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32)> {
 /// Returns the decoded pixels and dimensions.
 #[track_caller]
 pub fn decode_bgr(data: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32)> {
-    let (rgba, w, h) = decode_rgba(data)?;
-    // Full-image conversion buffer sized from the (validated) header →
-    // fallible by default like the RGBA buffer it converts (#63).
-    let mut bgr = super::alloc_util::alloc_zeroed(
-        super::alloc_util::AllocPreference::CodecDefault,
-        true,
-        (w * h * 3) as usize,
-    )
-    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-    garb::bytes::rgba_to_bgr(&rgba, &mut bgr).map_err(|e| at!(garb_err(e)))?;
-    Ok((bgr, w, h))
+    let cfg = DecodeConfig::default();
+    match decode_lossless_or_native(
+        data,
+        &cfg.to_options(),
+        &cfg.limits,
+        None,
+        None,
+        3,
+        emit_bgr_rows,
+    )? {
+        (StaticDecode::Done(pixels), w, h) => Ok((pixels, w, h)),
+        (StaticDecode::Native { pixels, has_alpha }, w, h) => {
+            let rgba = native_to_rgba(pixels, w, h, has_alpha, cfg.limits.alloc_pref)?;
+            let mut bgr = super::alloc_util::alloc_zeroed(
+                cfg.limits.alloc_pref,
+                true,
+                (w as usize) * (h as usize) * 3,
+            )
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            garb::bytes::rgba_to_bgr(&rgba, &mut bgr).map_err(|e| at!(garb_err(e)))?;
+            Ok((bgr, w, h))
+        }
+    }
 }
 
 /// Decode WebP data directly into a pre-allocated BGRA buffer.
@@ -2307,18 +2521,35 @@ pub fn decode_bgra_into(
     output: &mut [u8],
     stride_pixels: u32,
 ) -> DecodeResult<(u32, u32)> {
-    let (rgba, w, h) = decode_rgba(data)?;
-    convert_to_output(
-        &rgba,
+    let cfg = DecodeConfig::default();
+    let (res, w, h) = decode_lossless_into_or_native(
+        data,
+        &cfg.to_options(),
+        &cfg.limits,
+        None,
+        None,
         output,
-        w,
-        h,
-        4,
         Some(stride_pixels),
-        |src, dst, w, h, ss, ds| {
-            garb::bytes::rgba_to_bgra_strided(src, dst, w, h, ss, ds).map_err(garb_err)
-        },
+        4,
+        emit_bgra_rows,
     )?;
+    if let StaticDecodeInto::Native {
+        pixels,
+        has_alpha,
+        dst_stride,
+    } = res
+    {
+        let rgba = native_to_rgba(pixels, w, h, has_alpha, cfg.limits.alloc_pref)?;
+        garb::bytes::rgba_to_bgra_strided(
+            &rgba,
+            output,
+            w as usize,
+            h as usize,
+            w as usize * 4,
+            dst_stride,
+        )
+        .map_err(|e| at!(garb_err(e)))?;
+    }
     Ok((w, h))
 }
 
@@ -2327,9 +2558,23 @@ pub fn decode_bgra_into(
 /// Returns the decoded pixels and dimensions.
 #[track_caller]
 pub fn decode_argb(data: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32)> {
-    let (mut rgba, w, h) = decode_rgba(data)?;
-    garb::bytes::rgba_to_argb_inplace(&mut rgba).map_err(|e| at!(garb_err(e)))?;
-    Ok((rgba, w, h))
+    let cfg = DecodeConfig::default();
+    match decode_lossless_or_native(
+        data,
+        &cfg.to_options(),
+        &cfg.limits,
+        None,
+        None,
+        4,
+        emit_argb_rows,
+    )? {
+        (StaticDecode::Done(pixels), w, h) => Ok((pixels, w, h)),
+        (StaticDecode::Native { pixels, has_alpha }, w, h) => {
+            let mut rgba = native_to_rgba(pixels, w, h, has_alpha, cfg.limits.alloc_pref)?;
+            garb::bytes::rgba_to_argb_inplace(&mut rgba).map_err(|e| at!(garb_err(e)))?;
+            Ok((rgba, w, h))
+        }
+    }
 }
 
 /// Decode WebP data directly into a pre-allocated ARGB buffer.
@@ -2349,18 +2594,35 @@ pub fn decode_argb_into(
     output: &mut [u8],
     stride_pixels: u32,
 ) -> DecodeResult<(u32, u32)> {
-    let (rgba, w, h) = decode_rgba(data)?;
-    convert_to_output(
-        &rgba,
+    let cfg = DecodeConfig::default();
+    let (res, w, h) = decode_lossless_into_or_native(
+        data,
+        &cfg.to_options(),
+        &cfg.limits,
+        None,
+        None,
         output,
-        w,
-        h,
-        4,
         Some(stride_pixels),
-        |src, dst, w, h, ss, ds| {
-            garb::bytes::rgba_to_argb_strided(src, dst, w, h, ss, ds).map_err(garb_err)
-        },
+        4,
+        emit_argb_rows,
     )?;
+    if let StaticDecodeInto::Native {
+        pixels,
+        has_alpha,
+        dst_stride,
+    } = res
+    {
+        let rgba = native_to_rgba(pixels, w, h, has_alpha, cfg.limits.alloc_pref)?;
+        garb::bytes::rgba_to_argb_strided(
+            &rgba,
+            output,
+            w as usize,
+            h as usize,
+            w as usize * 4,
+            dst_stride,
+        )
+        .map_err(|e| at!(garb_err(e)))?;
+    }
     Ok((w, h))
 }
 
@@ -2379,18 +2641,35 @@ pub fn decode_bgr_into(
     output: &mut [u8],
     stride_pixels: u32,
 ) -> DecodeResult<(u32, u32)> {
-    let (rgba, w, h) = decode_rgba(data)?;
-    convert_to_output(
-        &rgba,
+    let cfg = DecodeConfig::default();
+    let (res, w, h) = decode_lossless_into_or_native(
+        data,
+        &cfg.to_options(),
+        &cfg.limits,
+        None,
+        None,
         output,
-        w,
-        h,
-        3,
         Some(stride_pixels),
-        |src, dst, w, h, ss, ds| {
-            garb::bytes::rgba_to_bgr_strided(src, dst, w, h, ss, ds).map_err(garb_err)
-        },
+        3,
+        emit_bgr_rows,
     )?;
+    if let StaticDecodeInto::Native {
+        pixels,
+        has_alpha,
+        dst_stride,
+    } = res
+    {
+        let rgba = native_to_rgba(pixels, w, h, has_alpha, cfg.limits.alloc_pref)?;
+        garb::bytes::rgba_to_bgr_strided(
+            &rgba,
+            output,
+            w as usize,
+            h as usize,
+            w as usize * 4,
+            dst_stride,
+        )
+        .map_err(|e| at!(garb_err(e)))?;
+    }
     Ok((w, h))
 }
 

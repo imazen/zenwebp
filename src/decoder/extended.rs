@@ -389,28 +389,26 @@ pub(crate) fn read_alpha_chunk_with_stop(
 
     let alpha_data = &data[1..];
     let decoded_data = if lossless_compression {
-        let rgba_size = usize::from(width) * usize::from(height) * 4;
-        limits.check_memory(rgba_size)?;
+        let green_size = usize::from(width) * usize::from(height);
+        limits.check_memory(green_size)?;
 
         let mut decoder = LosslessDecoder::new(alpha_data);
         decoder.set_stop(stop);
         decoder.set_limits(Some(limits));
 
-        // Alpha-as-VP8L scratch + extracted green plane are sized from the
-        // (untrusted) header dimensions → fallible by default.
-        let mut rgba_data =
-            crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, rgba_size)
-                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        decoder.decode_frame(u32::from(width), u32::from(height), true, &mut rgba_data)?;
-
-        let green_size = usize::from(width) * usize::from(height);
-        limits.check_memory(green_size)?;
+        // Decode VP8L directly into the 1-byte-per-pixel green (alpha) plane,
+        // avoiding a 4× full-frame RGBA intermediate allocation.
         let mut green =
             crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, green_size)
                 .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        for (rgba_val, green_val) in rgba_data.as_chunks::<4>().0.iter().zip(green.iter_mut()) {
-            *green_val = rgba_val[1];
-        }
+        decoder.decode_frame_into(
+            u32::from(width),
+            u32::from(height),
+            true,
+            &mut green,
+            usize::from(width),
+            super::lossless::emit_alpha_green_rows,
+        )?;
         green
     } else {
         let required = width as usize * height as usize;

@@ -24,11 +24,13 @@ mod lossless;
 pub mod lossless_transform;
 #[cfg(not(feature = "_dev"))]
 mod lossless_transform;
-#[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
+#[cfg(all(
+    target_endian = "little",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )
 ))]
 mod lossless_transform_simd;
 mod streaming;
