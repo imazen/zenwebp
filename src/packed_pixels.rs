@@ -38,7 +38,11 @@ swizzles!(
 swizzles!(
     (src: &[u8], dst: &mut [u8], width: usize, height: usize, src_stride: usize, dst_stride: usize);
     bgr_to_rgb_strided,
+    bgra_to_argb_strided,
+    bgra_to_bgr_strided,
     bgra_to_rgb_strided,
+    bgra_to_rgba_strided,
+    rgb_to_rgba_strided,
     rgba_to_argb_strided,
     rgba_to_bgr_strided,
     rgba_to_bgra_strided,

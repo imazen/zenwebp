@@ -42,7 +42,7 @@ earlier history lives in git log and LOG.md.)
 
 - Restore shared declared row encoding and preserve strided samples; validate canvas/strip protocol and retain AT_FINISH buffering. See `docs/declared-rows.md`.
 
-- Source migration for the shared optional per-call Pulse contract: bounded whole-file decoding forwards `None` unchanged and retains job cancellation. Retained cancellation, supplied control polling and incremental parity controls pass against the paired core revision; see `docs/optional-pulse.md` for qualification scope (`d21253c3`, `6cba688f`).
+- Source migration for the shared optional per-call Pulse contract: bounded whole-file decoding forwards `None` unchanged and retains job cancellation. Retained cancellation, supplied control polling and incremental parity controls pass against the paired core revision; see `docs/optional-pulse.md` for qualification scope (`3d9b2f93`, `fbd86320`).
 
 ### Fixed
 
@@ -59,14 +59,14 @@ earlier history lives in git log and LOG.md.)
 
 - Accept the archmage and magetypes 0.9.31 stable release.
 
-- Converge root, fuzz and recompress on the shared core/pixel revisions; preserve legacy metadata-setter coverage and the recompress Profile A calibration. Checked metadata retention remains unsupported. See [qualification](benchmarks/sibling_cohort_2026-11-05.pointer.md) (`a6f84b56`).
+- Converge root, fuzz and recompress on the shared core/pixel revisions; preserve legacy metadata-setter coverage and the recompress Profile A calibration. Checked metadata retention remains unsupported. See [qualification](benchmarks/sibling_cohort_2026-11-05.pointer.md) (`47a99214`).
 
 - Fresh zeroed allocation uses `bytemuck::allocation::try_zeroed_vec` for
   both allocation preferences, with error policy applied only on failure.
   Fallible allocation errors, infallible OOM handling and capacity-overflow
   panics are preserved. Resize, arbitrary-fill and capacity-only helpers
   retain their existing paths.
-- Admit archmage/magetypes 0.9.31-beta.1 alongside compatible stable versions; use explicit-token aliases where needed. Formatting, strict library lint and library tests pass (`ab50d43c`).
+- Admit archmage/magetypes 0.9.31-beta.1 alongside compatible stable versions; use explicit-token aliases where needed. Formatting, strict library lint and library tests pass (`cd863180`).
 
 ### QUEUED BREAKING CHANGES
 
@@ -77,7 +77,7 @@ earlier history lives in git log and LOG.md.)
 
 - zencodec 0.2 (operation Pulse): the jobs implement the required `with_pulse`, the animation calls take
   `Option<&dyn zencodec::Pulse>`, and the incremental decoder's `step` takes `Option<&dyn zencodec::Pulse>`. zenwebp requires
-  zencodec `>=0.2.0` (`4827b8bb`, `39a79f98`).
+  zencodec `>=0.2.0` (`36ce59f3`, `97288e68`).
 
 (PR #105's unreleased native `*_with_stop` methods became the `*_with_pulse` methods below.)
 
@@ -94,8 +94,8 @@ earlier history lives in git log and LOG.md.)
 
 ### Fixed
 
-- A zencodec job given a pulse checked it twice per native poll: `with_pulse` stored the pulse and a `StopToken` wrapping it, and the native layer checks a pulse and a stop separately. The native layer now gets a pulse that can report as its pulse, and one that cannot (zencodec's deprecated `with_stop` adapter) as its stop, so legacy callers poll exactly where their token did. On the previous adapter `tests/pulse_polls.rs` measured a lossy decode at 11 polls against the legacy token's 6, three animation renders at 193 against 99, and a lossy encode at 56 against 24 (`39a79f98`).
-- A timeout raised at a VP8 macroblock-row or VP8L block cancellation check came back as `Cancelled`: the decoder's one-byte internal error dropped the stop's reason. It keeps `TimedOut` now (`add61c86`); `stop_reasons_survive_the_internal_error` and `tests/stop_reasons.rs` fail without it (`9d308213`).
+- A zencodec job given a pulse checked it twice per native poll: `with_pulse` stored the pulse and a `StopToken` wrapping it, and the native layer checks a pulse and a stop separately. The native layer now gets a pulse that can report as its pulse, and one that cannot (zencodec's deprecated `with_stop` adapter) as its stop, so legacy callers poll exactly where their token did. On the previous adapter `tests/pulse_polls.rs` measured a lossy decode at 11 polls against the legacy token's 6, three animation renders at 193 against 99, and a lossy encode at 56 against 24 (`97288e68`).
+- A timeout raised at a VP8 macroblock-row or VP8L block cancellation check came back as `Cancelled`: the decoder's one-byte internal error dropped the stop's reason. It keeps `TimedOut` now (`3d25f66c`); `stop_reasons_survive_the_internal_error` and `tests/stop_reasons.rs` fail without it (`8c7320c2`).
 - `WebPDemuxer` accepted an animated file whose image was a bare `VP8 `/`VP8L`/`ALPH` chunk instead of ANMF frames, reporting an animation with zero frames. It now refuses the layouts libwebp's `WebPDemux` refuses: an image chunk outside an ANMF in an animation or after ANIM, an ANMF before ANIM, and a file with no frame. The decoders already refused these files. `tests/container_walk.rs::demuxer_rejects_what_libwebp_demux_rejects` (libwebp oracle) fails without the fix; the 12,825-file scraped corpus still matches libwebp on every file.
 - `decode_yuv420` on lossless (VP8L) input matched no libwebp version: it averaged chroma with zenwebp's tuned conversion (vs libwebp main: 18,739 chroma samples off by 1 on one 512x512 file; vs 1.6.0: up to 6). It now uses the encoder's libwebp-exact RGB->YUV import on the decoded RGB, which is what libwebp does since "Have lossless use ImportYUVAFromRGB" (bug 432241412, after 1.6.0): byte-exact with libwebp main on all 897 lossless files of a 3,197-file corpus, alpha included (alpha does not weight chroma). The lossless branch also decodes under the caller's `DecodeConfig` now instead of the defaults. `tests/lossless_yuv.rs` pins libwebp main's output (digests from `dev/lossless_yuv_oracle.rs`); 12 of its 15 cases fail with the old conversion.
 - A single animation frame smaller than the canvas, or offset, was collapsed into a still of the frame's own size, losing the canvas and offset (a 2x2 frame at (2, 2) on a 6x4 canvas came out as a 2x2 image). `WebPMux::downgrade_single_frame_to_static` now applies only to a full-canvas frame at (0, 0), as libwebp's mux does. One full-canvas frame is still written as a still image by both `AnimationEncoder::finalize` and the zencodec animation encoder (#11), byte-identical to the still encoder (`tests/animation_libwebp_oracle.rs::single_frame_animation_encodes_as_still`). `single_subframe_animation_keeps_its_canvas` in `tests/mux_tests.rs` and `tests/animation_libwebp_oracle.rs` (libwebp reader) fails without the fix.
@@ -103,18 +103,18 @@ earlier history lives in git log and LOG.md.)
 - `inventory`: chunks of an incomplete VP8X file that `read_data` rejects with `ChunkMissing` were labelled "decoder rejects this file", but `probe()` still answers from the VP8X canvas header there and attaches `detect::probe`'s `WebPProbe`, which reads the ICCP, bitstream header and last VP8X. Those parts now name that reader. The both-directions overwrite harness had been failing with 108 such cases; it passes (20k inputs, and 100k each on two more seeds) and now runs in CI.
 - Test gates that passed without testing: `v2_pixel_perfect`'s corpus roundtrip read Kodak, which codec-corpus no longer carries, and skipped itself silently in every run (CI included). It now roundtrips the 41 CID22-512 validation photos at q50/75/90 against libwebp (123 roundtrips, pixel-exact) and fails if the corpus is missing. The ignored corpus tools (`webp_conformance`, `codec_benchmark`, `edge_tile_ssim2_comparison`, `clic_benchmark`, `debug_encode`, `_corpus_tests`) also fail instead of skipping, use CID22/CLIC instead of Kodak or a local png-codec-eval checkout, and take dev-only corpora from env vars. `test_webp_invalid_robustness` tested an `invalid/` folder that does not exist; it now derives 19,420 truncated/corrupted inputs from the valid set (no panics).
 - Container walk (#107, #108, #109), each checked against libwebp in `tests/container_walk.rs` (all 4 tests fail without the fix). The VP8X chunk walk stopped ten bytes past the RIFF end, so trailing data after a VP8X file failed the decode, or (zencodec lossy stills) silently dropped ICC/EXIF/XMP and alpha, and a chunk after the RIFF end was read as metadata; it now reads a chunk only when its header fits inside the RIFF size, as `WebPDemuxer` does. `read_frame` stepped to the next frame by the unpadded ANMF size and required the next chunk to be an ANMF, so an odd-sized ANMF or any other chunk between frames ended the animation; it now walks ANMF to ANMF the way `read_data` counts frames, and bounds ANMF sub-chunks by the padded ANMF size as libwebp does (an odd ANMF whose last sub-chunk uses the ANMF's pad byte failed at frame 1). The `inventory` model and its quirk tests now describe the fixed walk.
-- A pre-stopped cancellation token now fails native lossy decodes: `DecodeRequest::decode_rgba`/`decode_rgb` (via `WebPDecoder::read_image`) and `WebPDecoder::read_frame` decoded VP8 content to completion because the VP8 context carries no stop token (8d62efc fixed only the zencodec adapter). Entry checks added; `tests/lossy_cancellation.rs` fails 2/3 without them. Found while backporting to 0.4.x.
+- A pre-stopped cancellation token now fails native lossy decodes: `DecodeRequest::decode_rgba`/`decode_rgb` (via `WebPDecoder::read_image`) and `WebPDecoder::read_frame` decoded VP8 content to completion because the VP8 context carries no stop token (568647d fixed only the zencodec adapter). Entry checks added; `tests/lossy_cancellation.rs` fails 2/3 without them. Found while backporting to 0.4.x.
 - Test coverage from the 0.4.x backport: `tests/anmf_alph_dims_mismatch.rs` pins the 6c63e9e ALPH/ANMF dimension guard (panics without it); `h1_predictor_transform_allocation_rejected_with_alpha` pins the lossless sub-image memory gate, which the existing opaque H1 test does not (it passes with the gate removed); `committed_animations_match_libwebp` diffs the committed animated samples frame-by-frame against libwebp.
 
 - Keep native animation timestamp arguments and decoded frame fields as u32.
   Wide checked arithmetic refuses unrepresentable cumulative time, including
   final-frame duration; decoder overflow stays terminal until reset. Public
-  timestamp widening is not part of PR105 (`b7755a5b`).
+  timestamp widening is not part of PR105 (`c8c170da`).
 
 - Retain decoded ICC context and resolved color descriptors consistently across
   one-shot, scanline-batch and animation views; BGRA negotiation preserves
   color metadata and works by rows. Extraction denial still removes ICC bytes
-  (`403ee1bc`, `58ec506b`).
+  (`1467ccb8`, `a5c45dcc`).
 
 - Reject a known oversized whole-file source before requesting input even when the offered window starts at a nonzero offset; preserve the typed limit cause and terminal error state.
 
@@ -141,7 +141,7 @@ earlier history lives in git log and LOG.md.)
 
 ### Dependency integration
 
-- The zencodec 0.2 family at `e59b3803` in the root, fuzz and recompress graphs (`4827b8bb`). The root graph also keeps registry zencodec 0.1.26 for the zenpng 0.1.4 dev-dependency, which dev tools use only to decode PNG. The zensim git dependency points at imazen/zensimx, the renamed repository (`33b75d37`, from main `2495c7e5`).
+- The zencodec 0.2 family at `e59b3803` in the root, fuzz and recompress graphs (`36ce59f3`). The root graph also keeps registry zencodec 0.1.26 for the zenpng 0.1.4 dev-dependency, which dev tools use only to decode PNG. The zensim git dependency points at imazen/zensimx, the renamed repository (`40927173`, from main `53fbe608`).
 
 - Align the root codec, I/O driver and testkit source with zencodec `802952b7`; provide a reproducible rustdoc-JSON semver check for unpublished root patches.
 - Align root, fuzz and recompress locks with the separate metadata-channel probes in zencodec `d327434b`; add locked standalone gates and an assertion that every shared-interface package uses that same source.
@@ -151,7 +151,7 @@ earlier history lives in git log and LOG.md.)
 
 ### Tests
 
-- `tests/pulse_polls.rs` (builds against either zencodec): for a legacy token, a pulse that cannot report and one that can, every operation polls once per checkpoint, never loses cancellation, and a reporting pulse keeps its reports (`f39c12c7`). `tests/pulse_calls.rs`: a call's pulse and the job's pulse each stop every animation call (`f39c12c7`). `tests/stop_reasons.rs`: every native decode poll keeps a timeout's reason (`9d308213`).
+- `tests/pulse_polls.rs` (builds against either zencodec): for a legacy token, a pulse that cannot report and one that can, every operation polls once per checkpoint, never loses cancellation, and a reporting pulse keeps its reports (`85740749`). `tests/pulse_calls.rs`: a call's pulse and the job's pulse each stop every animation call (`85740749`). `tests/stop_reasons.rs`: every native decode poll keeps a timeout's reason (`8c7320c2`).
 
 - Exercise unchanged shared `check_all`, fixture pixels and structural header boundaries, slice/read-at/pull/first-frame parity with preferred formats, typed admission and exact-cap EOF, and independent libwebp readback of structured orientation.
 
@@ -248,24 +248,24 @@ earlier history lives in git log and LOG.md.)
   `no_fancy_upsampling` across `DecodeRequest`, `WebPDecoder` and
   `AnimationDecoder`; the zencodec streaming decoder falls back to the full
   decode for it. The `gallery1_nofancy` reference PNGs, which had been
-  regenerated from the broken output, are restored to dwebp's. (78a8e42)
+  regenerated from the broken output, are restored to dwebp's. (6ca63e2)
 - **Animation compositing is byte-identical to libwebp's `WebPAnimDecoder`.**
   Keyframes are copied instead of blended against the cleared canvas (which
   lost up to ~50 levels on translucent pixels and zeroed RGB under alpha 0);
   pixels inside a background-disposed previous frame are copied raw; the
   previous frame is disposed even when the current frame has no alpha (stale
-  pixels survived before); the blend uses libwebp's `(dst_a*(256-src_a))>>8`. (78a8e42)
+  pixels survived before); the blend uses libwebp's `(dst_a*(256-src_a))>>8`. (6ca63e2)
 - **Animations without frame alpha no longer lose transparency.** When a
   background dispose or an undersized first frame leaves transparent canvas
   pixels, `has_alpha()` / `AnimationInfo::has_alpha` now report alpha, so
-  frames decode as RGBA instead of turning those pixels opaque black. (78a8e42)
+  frames decode as RGBA instead of turning those pixels opaque black. (6ca63e2)
 
 ### Added
 
 - `dev/decode_parity_sweep.rs`: wide-corpus decoder parity sweep vs libwebp
   (13,601 files, 43,414 comparisons, all exact —
   `benchmarks/decode_parity_2026-10-01.md`), and
-  `tests/libwebp_decode_parity.rs` pinning the cases above. (78a8e42)
+  `tests/libwebp_decode_parity.rs` pinning the cases above. (6ca63e2)
 
 ### Changed
 
@@ -297,10 +297,10 @@ earlier history lives in git log and LOG.md.)
   `zenanalyze` type appears in any public signature, so a host on a different
   `zenanalyze` version can still drive `classify_image_type_from_offer`.
 
-**Next release from main is 0.5.0** — the picker removal (5d6df59) and the
+**Next release from main is 0.5.0** — the picker removal (1adbec3) and the
 `At<zencodec::CodecError>` Pattern-B migration (#69) below are already on
 main; the manifest is pre-bumped so a publish from head cannot ship them
-under a reused/lower version. **0.4.5 was published 2026-05-02 (`6e337c2`)
+under a reused/lower version. **0.4.5 was published 2026-05-02 (`dbc43c4`)
 and then yanked** (bundled a `zenpredict`-baked model via `include_bytes!`
 for the picker feature — see `docs/RECOVERY_REGISTER_2026-05-08.md`); the
 last currently-installable version is **0.4.4**. crates.io/cargo permanently
@@ -514,7 +514,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
 
 - `decode_yuv420` (free function and `DecodeRequest`) refuses animated files with `DecodeError::UnsupportedFeature`, as libwebp's `WebPDecode` does, instead of converting the first frame's composited canvas to YUV. The pixel decodes (RGB/RGBA/BGRA/…, `DecodeRequest::decode*`, `StreamingDecoder`, zencodec) still return the first frame. User decision 2026-10-25; `tests/animated_still_decode.rs` checks both against libwebp and `AnimationDecoder`.
 - Published 0.4.4 comparison: nine codec-trait associated errors now use
-  `At<CodecError>` instead of native errors (already in `162e05de`); see
+  `At<CodecError>` instead of native errors (already in `6d4cec44`); see
   [metadata integration](docs/metadata-integration.md).
 <!-- Not yet landed. Batch into a future 0.x minor once approved. -->
 - Remove `MuxError::FrameOutOfBounds` — never constructed anywhere in the
@@ -923,7 +923,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   contract hole); `LossyConfig` `Debug` now prints all fields.
 
 ### Removed (BREAKING)
-- **Removed the feature-gated v0.1 zenwebp picker** (5d6df59): the `picker`
+- **Removed the feature-gated v0.1 zenwebp picker** (1adbec3): the `picker`
   cargo feature and the `pub mod encoder::picker` surface
   (`PickError`/`TuningPick`/`pick_tuning`/`pick_tuning_from_features`/
   `encoder::picker::spec::{CellSpec, PickerConstraints, CELLS, FEAT_COLS,
@@ -973,8 +973,8 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   through the removed `From<At<DecodeError>> for DecodeError` dropper. Get the
   inner error with `e.error()` / `e.decompose().0`.
 - **`WebpEncoderConfig::with_sharp_yuv` is gated behind the `__expert` cargo
-  feature** (ebb30bf, 2026-05-02 — part of the `expert`→`__expert` rename
-  bundled into the never-published 0.4.5 manifest bump, `6e337c2`). It was
+  feature** (59842d9, 2026-05-02 — part of the `expert`→`__expert` rename
+  bundled into the never-published 0.4.5 manifest bump, `dbc43c4`). It was
   unconditionally public in the last actually-published release (0.4.4).
   Confirmed via `cargo semver-checks check-release` against a locally-built
   0.4.4 rustdoc-JSON baseline (`inherent_method_missing`: `with_sharp_yuv` no
@@ -1026,7 +1026,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   hung, and via `parse_extended` so would `WebPMux::from_data`,
   `decode_lossy_internal`, `DecoderContext::decode_animation`, and the
   zencodec `VP8X` branch. **64-bit targets were never affected** — no
-  narrowing, so the seek correctly errored. Present since `c73b75c`
+  narrowing, so the seek correctly errored. Present since `f5fef9b`
   (2026-02-03) and invisible because CI never executed a 32-bit target.
   Both narrowings are fixed at the source (range-check in `u64`, advance
   via `next_chunk_pos() -> u64`), along with the same class in the
@@ -1037,7 +1037,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   coverage in `tests/fuzz_regression.rs`.
 
 - **Lossy RGBA at m6 was ~40x slower than m4 — the tuned default no longer
-  escalates the alpha plane's VP8L to quality 100.** Since `376b7b6` (tuned
+  escalates the alpha plane's VP8L to quality 100.** Since `b97a29b` (tuned
   default adopts the libwebp alpha pipeline) every lossy-alpha encode at
   `method = 6` with the default `alpha_quality = 100` hit libwebp's
   `EncodeLossless` escape branch (`use_quality_100 && effort == 6` →
@@ -1076,7 +1076,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
 
 ### Changed
 - **zencodec encode memory pre-flight now gates on the calibrated peak
-  estimate (5b17fd84).** With `ResourceLimits::max_memory_bytes` set, the
+  estimate (12a2fd6e).** With `ResourceLimits::max_memory_bytes` set, the
   encode pre-flight compares the budget against
   `heuristics::estimate_encode(..)`'s `peak_memory_bytes` (the
   VmHWM-calibrated safe-upper-bound working set from the 2026-06-23 sweep:
@@ -1148,7 +1148,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   zensim. `benchmarks/rd_round3_2026-07-16.md`.
 
 - **Tuned default: libwebp-exact chroma conversion at m1+** (#38 RD
-  round 3, `6ef3df9b`): the gamma-corrected byte-rounded chroma measured
+  round 3, `d32e99d6`): the gamma-corrected byte-rounded chroma measured
   as a matched-quality loss on real content at every method (m2 −0.30%,
   m4 −0.24% bytes at equal zensim; 15-image corpus). The tuned default
   now uses libwebp's exact YUV_FIX+2 chroma at method ≥ 1; m0 keeps the
@@ -1162,7 +1162,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
 
 - **Encoder speed session 2: m4 instruction AND wall parity with libwebp,
   m2 beats it — zero byte changes** (#38 speed, 2026-07-16, chunks
-  `dd6236ec`/`dd352c55`/`7c33e0ae`/`f62983ab`/`479681c7`): the i16
+  `bd407b11`/`ff5c90f6`/`82606477`/`c1f33ce2`/`db06ba7b`): the i16
   coefficient port is complete — DCT block carriers, the fused
   quantize+dequantize family on every SIMD tier (input packs + output
   sign-extend unpacks deleted), i16 IDCT/ftransform/add-residue encoder
@@ -1182,8 +1182,8 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   `benchmarks/speed_parity_2026-07-16.md` has the full breakdown.
 
 - **Encoder speed: m2 at/above libwebp, m4 −14% instructions — zero
-  byte changes** (#38 speed, 2026-07-16, six chunks `ec577bba` through
-  `fdb928ab`): the final coding pass now uses the fused SIMD primitives
+  byte changes** (#38 speed, 2026-07-16, six chunks `0dc9f7c3` through
+  `dc84d0a9`): the final coding pass now uses the fused SIMD primitives
   (was per-coefficient scalar); reconstruction levels feed the token
   recorder directly (the raw DCT input was being re-quantized a second
   time); bordered prediction workspaces are shared across mode loops;
@@ -1382,7 +1382,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
 - **`StrictLibwebpParity` byte-exactness at 97.9% of the grid; m0-m2 closed**
   (#38, 2026-07-15): the committed byteparity grid (13 images × q5-95 × 4
   configs × m0-6 = 4004 cells) went 89.4% → 94.1% (Cat5/Cat6 stat-node,
-  `44ae3a0`) → 95.6% (StoreMaxDelta from the I16 candidate, `c9abe85`) →
+  `9b16d63`) → 95.6% (StoreMaxDelta from the I16 candidate, `2959218`) →
   **97.9% (3922/4004)** with the **m0-m2 skip-proba fix** (+93 cells, closing
   the entire m0-m2 axis, 94 → 1). Parity had forced `use_skip_proba = 0` for
   every method, but libwebp's assert only covers the m3-m6 token loop; m0-m2
@@ -1412,7 +1412,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   parity-gated; tuned default byte-unchanged; q75 still 14/14; full test suite
   green (689 passed). Scope: `benchmarks/byteparity_scope_2026-07-14.md`.
 - **`StrictLibwebpParity` byte-exactness generalized to 78.7% of the grid** (#38,
-  2026-07-15, `52cf96f2`/`41923466`/`7acdd775`): three parity-gated fixes took the
+  2026-07-15, `29c69e29`/`2b00b5e4`/`6de0bd11`): three parity-gated fixes took the
   broad byteparity grid (13 images × q5–95 × 4 configs × m0–6) from **32% → 78.7%**.
   (1) **Base quant truncates** — `setup_encoding` rounded `127*(1-c)` where libwebp
   `(int)`-truncates, diverging at q10/30/50/80. (2) **Segmentation disabled on
@@ -1426,7 +1426,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   proba + I4 sub-mode), and m6 (mode-RD) tail. Scope + next steps:
   `benchmarks/byteparity_scope_2026-07-14.md`.
 - **`StrictLibwebpParity` byte-exact at the traced operating point** (#38,
-  `816aea5`/`6b4fa0c`/`c96f767`+`8b60a62`/`8256bec`): all 14 (method × config)
+  `70b9314`/`c7660fb`/`7b67df6`+`9e73aa7`/`98b41c3`): all 14 (method × config)
   cells are byte-identical to libwebp **at q75 on CID22 382297** — m0–m6 at
   (SNS=0, filter=0, segs1) and (SNS=50, filter=60, segs4), verified by
   `methodcmp`. Closes the residual m3-6 cascade at that point: I4 flatness
@@ -1444,9 +1444,9 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   imazen-26 and adopted into `ZenwebpDefault` — (1) `max_i4_header_bits` now
   uses libwebp's `partition_limit`-derived value (65536 at the default) instead
   of the historical 16384 I4-suppression band-aid, −0.16% size / +0.014 zsim at
-  m4/m6 (`b9fd7cb`); (2) UV modes are RD-scored on the diffused reconstruction
+  m4/m6 (`cf39c18`); (2) UV modes are RD-scored on the diffused reconstruction
   at m3-6 (matching what emission produces), −0.22% size / +0.107 zsim
-  (`816aea5`). FastMBAnalyze-alpha (+4.25% bytes), the I4 flatness penalty
+  (`70b9314`). FastMBAnalyze-alpha (+4.25% bytes), the I4 flatness penalty
   (wash), and a mid-row level_costs refresh (regression) were measured and
   rejected. Provenance: `benchmarks/tuned_candidates_2026-07-14.md` +
   `benchmarks/maxi4_header_bits_2026-07-14.md`.
@@ -1467,27 +1467,27 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   causes of the m3+ RD divergence, closing much of the gap on 382297 q75 segs1
   (y_same 89.7→92.0%, uv_same 80.6→84.5%, I4 count 914→888 vs lib 874, bytes
   51632→51582 vs lib 51386; m0-2 remain byte-identical). (1) **Zigzag cost
-  order** (3b90e27, unconditional): the I16/UV RD coefficient cost
+  order** (67e84ba, unconditional): the I16/UV RD coefficient cost
   (`get_cost_luma16`/`get_cost_uv`) now walks coefficients in zigzag scan order
   like libwebp, instead of natural (raster) order — the natural-order walk used
   the wrong per-position bands and `last`, systematically under-costing and
   flipping mode picks (the I4 path already zigzagged). (2) **Chroma DC error
-  diffusion in UV RD scoring** (0692ad6, parity-gated): `pick_best_uv` now
+  diffusion in UV RD scoring** (8d57223, parity-gated): `pick_best_uv` now
   applies `CorrectDCValues` per candidate mode like libwebp's `ReconstructUV`,
   via a shared `diffuse_chroma_dc_inplace`. (3) **I16/UV mode tie-break order**
-  (0eeff05, parity-gated): ties now resolve to the lowest libwebp mode number
+  (1eac5fa, parity-gated): ties now resolve to the lowest libwebp mode number
   (eval order DC,TM,V,H) so edge TM/H ties pick the same mode. (4) tlambda
-  `CheckLambdaValue(>=1)` clamp documented (5488ef1) — correct parity value but
+  `CheckLambdaValue(>=1)` clamp documented (d157422) — correct parity value but
   left off pending an I4 sub-block ctx0 fix it regresses without. Residual gap
   is cascade-dominated (I4 sub-block context + downstream reconstruction).
-- **Lossless m5/m6 predictor transform-bits search** (#70, 37cae10):
+- **Lossless m5/m6 predictor transform-bits search** (#70, e2dee08):
   VP8LResidualImage parity — methods above 4 search every predictor
   sampling in `[max_bits − 2·(m−4), max_bits]` by mode-usage + residual
   entropy, and the winning mode image is coarsened via OptimizeSampling
   (now also applied to the cross-color multiplier image). Photos vs
   libwebp: m5 1.0086× → 1.0011×, m6 1.0078× → 1.0003× (the m3–m6 ladder
   was byte-flat before). `benchmarks/msweep_post70_2026-07-14.tsv`.
-- **Independent no-cache dual refs at m5+ q≥75** (#70, cd6714c):
+- **Independent no-cache dual refs at m5+ q≥75** (#70, 298c4f3):
   libwebp `do_no_cache` parity — the cache-free token stream gets its own
   LZ77-type selection, TraceBackwards, and full encode trial, replacing
   the strip-based cache trial (which measurably never won).
@@ -1513,7 +1513,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   Net: m0 is now smaller than libwebp m0 on the whole benchmark grid
   (−5% to −19%) at ~1.0–1.2× its wall time. An m0 chain-iteration cap was
   measured and rejected (+8.5% to +75% on smooth gradients).
-- **m0 chain-walk no-progress pruning** (d8c9e3d): walks are abandoned after
+- **m0 chain-walk no-progress pruning** (d311e53): walks are abandoned after
   24 consecutive non-improving candidates instead of a flat iteration cap —
   productive deep walks keep their budget. Photo −0.7% bytes and ~20% less
   wall, frymire −30% wall (+0.45%), real-content sizes within ±0.5%; the
@@ -1649,7 +1649,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   (3.0× → 1.30× of libwebp)**, m1 ~1.45×; m2 bytes/PSNR shift to libwebp-
   m2-like RD points (photo 12,772 B/36.91 dB; +12.8% bytes vs libwebp m2,
   within all matrix gates). The SSE I4 pick loop runs in a single
-  `#[arcane]` region (739bc14 recipe, bit-exact). m3+ RD paths unchanged.
+  `#[arcane]` region (266dabe recipe, bit-exact). m3+ RD paths unchanged.
 - **Lossy m0/m1 mode decimation is SSE-scored** (libwebp
   `RefineUsingDistortion` shape): I16-hint macroblocks pick among all four
   modes by SSE + fixed cost (was DC-only), I4-hint macroblocks pick each
@@ -1662,7 +1662,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
 ### Fixed
 
 - **wasm32 SIMD128 decoded every lossy WebP to solid green** (shipped since
-  v0.4.2, `0811747`). In `yuv_fused::wasm_fused::fused_row_2uv_wasm`, the Y/U/V
+  v0.4.2, `9a786cb`). In `yuv_fused::wasm_fused::fused_row_2uv_wasm`, the Y/U/V
   widening emulated libwebp's `_mm_unpacklo_epi8(zero, x)` with
   `i8x16_shuffle::<8, 0, 9, 1, ...>(zero, x_half)` — every index is < 16, so all
   sixteen lanes came from `zero` and the samples were discarded. With Y=U=V=0 the
@@ -1677,7 +1677,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   `--no-default-features` without `+simd128` never even compiled the kernel.
 
 - **StrictLibwebpParity: ALL 14 of 14 method×segment cells now byte-identical
-  to libwebp** (#38, 8256bec / 8b60a62 / c96f767 / 6b4fa0c). Four more
+  to libwebp** (#38, 8256bec / 8b60a62 / c96f767 / c7660fb). Four more
   parity-gated fixes (tuned default unchanged) closed the last three cells
   (m4-segs4, m5-segs1, m5-segs4): (1) **I16 flat-source penalty as a latch** —
   libwebp refines a single `is_flat` flag in DC→TM→V→H order and doubles a
@@ -1698,7 +1698,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   segs1 m0-m6 and segs4 m0-m6. Full inventory:
   `benchmarks/bitexact_parity_2026-07-14.md` (part 14).
 - **StrictLibwebpParity: 11 of 14 method×segment cells now byte-identical to
-  libwebp** (#38, 44b6a38 / a899036 / 4d41a33 / defebc5 / e6ee888). Six
+  libwebp** (#38, 44b6a38 / a899036 / 4d41a33 / defebc5 / 00113e0). Six
   parity-gated fixes (tuned default unchanged): (1) pad the VP8 bitstream to
   even *inside* the `VP8 ` chunk like libwebp's `VP8EncWrite` instead of a RIFF
   pad after it (differed on every odd-length stream); (2) finalize method-0
@@ -1718,21 +1718,21 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   `tlambda` of m4/sns>0). Full inventory:
   `benchmarks/bitexact_parity_2026-07-14.md` (parts 11-13).
 - **Lossy m0-m2 emitted the wrong Intra4 mode for LD/RD/VR sub-blocks**
-  (cd5cc85, #38): the m0-m2 I4 mode pick indexed a mode-lookup array in
+  (ce10262, #38): the m0-m2 I4 mode pick indexed a mode-lookup array in
   libwebp's internal B-mode numbering while scoring in zenwebp's IntraMode
   order, so a winning LD/RD/VR *prediction* was emitted and reconstructed as a
   different mode. Every affected sub-block got a worse prediction and larger
   residual. Fix: derive the mode from the winning index via `IntraMode::from_i8`.
   Equal-PSNR lossy corpus: **m0 −2.14%, m1 −2.14%, m2 −7.88%** bytes; m3-m6
   unaffected (already correct). `benchmarks/bitexact_parity_2026-07-14.md`.
-- **Forward Walsh-Hadamard transform rounded incorrectly** (4a154e1, #38):
+- **Forward Walsh-Hadamard transform rounded incorrectly** (53cf14a, #38):
   `wht4x4` (I16 Y2 DC transform) finalized with `(x + (x>0?1:0))/2` instead of
   the VP8/libwebp arithmetic `x >> 1` (floor), diverging on every odd
   intermediate and occasionally flipping a Y2 DC coefficient across a
   quantization boundary. Fixed to `>> 1`; quality- and size-neutral on the
   corpus (±0.02%), spec-correct.
 - **VP8 lossy m0/m1 single-segment collapsed every macroblock to I16-DC**
-  (331f386, #38): FastMBAnalyze mode hints were only populated when
+  (5e29cd5, #38): FastMBAnalyze mode hints were only populated when
   `num_segments > 1`; with one segment the encoder never explored V/H/TM/I4.
   Fix restores full mode selection — decode PSNR at m0 matches libwebp's.
 - **VP8L encoder wrote Huffman tree groups for clusters unreferenced by the
@@ -1753,7 +1753,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   the compaction itself in `meta_huffman.rs`. All four were confirmed to fail
   against a deliberately reintroduced defect, so they gate rather than merely
   pass.
-- **VP8L decoder rejected valid deep-Huffman-tree streams** (efddb6c3): the
+- **VP8L decoder rejected valid deep-Huffman-tree streams** (a39084ee): the
   pixel-loop bit-window refills were under-budgeted — a literal's
   GREEN+RED+BLUE+ALPHA codes can need 60 bits but `fill()` guarantees 56 and
   the mid-literal refill only guarded 15; the backref path similarly lacked
@@ -1912,7 +1912,7 @@ the re-release plan recorded in `docs/RECOVERY_REGISTER_2026-05-08.md`
   silently emitting an untagged sRGB-assumed file. Metadata retention now
   flows through `with_metadata_policy` / `Metadata::filtered`. Deps bumped to
   published zencodec 0.1.21 / zenpixels 0.2.11 / zenpixels-convert 0.2.12
-  (8bc51dbe).
+  (5bf26a5c).
 
 ### Changed
 

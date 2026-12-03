@@ -464,27 +464,6 @@ mod benches {
 /// WebP max dimension is 16383, rounded up to MB boundary = 16384.
 const MAX_STRIDE: usize = 16384;
 
-/// Fixed region size for simple vertical filter: 4 rows (p1, p0, q0, q1) plus 16 bytes.
-const V_FILTER_REGION: usize = 3 * MAX_STRIDE + 16;
-
-/// Fixed region size for normal vertical filter: 8 rows (p3-p0, q0-q3) plus 16 bytes.
-const V_FILTER_NORMAL_REGION: usize = 7 * MAX_STRIDE + 16;
-
-/// Fixed region size for simple horizontal filter: 16 rows of 4 bytes each.
-const H_FILTER_SIMPLE_REGION: usize = 15 * MAX_STRIDE + 4;
-
-/// Fixed region size for normal horizontal filter: 16 rows of 8 bytes each.
-const H_FILTER_NORMAL_REGION: usize = 15 * MAX_STRIDE + 8;
-
-/// Fixed region size for normal horizontal filter fused 3-edge: 16 rows of 16 bytes each.
-const H_FILTER_FUSED_REGION: usize = 15 * MAX_STRIDE + 16;
-
-/// Fixed region size for UV horizontal filter: 8 rows of 8 bytes each.
-const H_FILTER_UV_REGION: usize = 7 * MAX_STRIDE + 8;
-
-/// Fixed region size for UV vertical filter: 8 rows of 16 bytes (load 8, store needs 16).
-const V_FILTER_UV_REGION: usize = 7 * MAX_STRIDE + 16;
-
 /// Compute the "needs filter" mask for simple filter.
 /// Returns a mask where each byte is 0xFF if the pixel should be filtered, 0x00 otherwise.
 /// Condition: |p0 - q0| * 2 + |p1 - q1| / 2 <= thresh
@@ -551,14 +530,15 @@ fn get_base_delta_16(
 }
 
 /// Signed right shift by 3 for packed bytes (in signed domain).
+///
+/// Exact 8-bit implementation: `(((v ^ 0x80) >> 3) & 0x1F) - 16 == (v as i8) >> 3`
+/// for all 256 `i8` values, avoiding 16-bit unpack/pack shuffle overhead.
 #[cfg(target_arch = "x86_64")]
 #[rite]
 fn signed_shift_right_3(_token: X64V3Token, v: __m128i) -> __m128i {
-    // For signed bytes, we need to handle sign extension properly.
-    // Unpack to 16-bit, shift, pack back.
-    let lo = _mm_srai_epi16(_mm_unpacklo_epi8(v, v), 11); // sign-extend and shift
-    let hi = _mm_srai_epi16(_mm_unpackhi_epi8(v, v), 11);
-    _mm_packs_epi16(lo, hi)
+    let u = _mm_xor_si128(v, _mm_set1_epi8(-128i8));
+    let shifted = _mm_and_si128(_mm_srli_epi16(u, 3), _mm_set1_epi8(0x1F));
+    _mm_sub_epi8(shifted, _mm_set1_epi8(16))
 }
 
 /// Apply the simple filter to p0 and q0 given the filter value.
@@ -606,13 +586,9 @@ pub(crate) fn simple_v_filter16(
     stride: usize,
     thresh: i32,
 ) {
-    // Fixed-region approach: single bounds check, then all interior accesses are check-free.
-    // Requires pixel buffer to have FILTER_PADDING bytes at the end.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let start = point - 2 * stride;
-    let region: &mut [u8; V_FILTER_REGION] =
-        <&mut [u8; V_FILTER_REGION]>::try_from(&mut pixels[start..start + V_FILTER_REGION])
-            .expect("simple_v_filter16: buffer too small (missing FILTER_PADDING?)");
+    let region = &mut pixels[start..start + 3 * stride + 16];
 
     // Offsets within fixed region - compiler proves these are in-bounds
     let off_p1 = 0;
@@ -652,9 +628,6 @@ pub(crate) fn simple_v_filter16(
 // ============================================================================
 // AVX2 32-pixel filters (2x throughput vs SSE2)
 // ============================================================================
-
-/// Fixed region size for 32-pixel simple vertical filter.
-const V_FILTER_REGION_32: usize = 3 * MAX_STRIDE + 32;
 
 /// Compute "needs filter" mask for 32 pixels using AVX2.
 #[cfg(target_arch = "x86_64")]
@@ -764,12 +737,9 @@ pub(crate) fn simple_v_filter32(
     stride: usize,
     thresh: i32,
 ) {
-    // Fixed-region approach for bounds check elimination
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let start = point - 2 * stride;
-    let region: &mut [u8; V_FILTER_REGION_32] =
-        <&mut [u8; V_FILTER_REGION_32]>::try_from(&mut pixels[start..start + V_FILTER_REGION_32])
-            .expect("simple_v_filter32: buffer too small");
+    let region = &mut pixels[start..start + 3 * stride + 32];
 
     let off_p1 = 0;
     let off_p0 = stride;
@@ -810,9 +780,6 @@ pub(crate) fn simple_v_filter32(
 // =============================================================================
 // AVX2 32-pixel Normal Filter Helpers
 // =============================================================================
-
-/// Fixed region size for normal vertical filter with 32 pixels.
-const V_FILTER_NORMAL_REGION_32: usize = 7 * MAX_STRIDE + 32;
 
 /// Check if normal filtering is needed for 32 pixels using AVX2.
 /// Returns a mask where each byte is 0xFF if the pixel should be filtered.
@@ -1152,11 +1119,7 @@ pub(crate) fn normal_v_filter32_inner(
 ) {
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let start = point - 4 * stride;
-    let region: &mut [u8; V_FILTER_NORMAL_REGION_32] =
-        <&mut [u8; V_FILTER_NORMAL_REGION_32]>::try_from(
-            &mut pixels[start..start + V_FILTER_NORMAL_REGION_32],
-        )
-        .expect("normal_v_filter32_inner: buffer too small");
+    let region = &mut pixels[start..start + 7 * stride + 32];
 
     let off_p3 = 0;
     let off_p2 = stride;
@@ -1235,11 +1198,7 @@ pub(crate) fn normal_v_filter32_edge(
 ) {
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let start = point - 4 * stride;
-    let region: &mut [u8; V_FILTER_NORMAL_REGION_32] =
-        <&mut [u8; V_FILTER_NORMAL_REGION_32]>::try_from(
-            &mut pixels[start..start + V_FILTER_NORMAL_REGION_32],
-        )
-        .expect("normal_v_filter32_edge: buffer too small");
+    let region = &mut pixels[start..start + 7 * stride + 32];
 
     let off_p3 = 0;
     let off_p2 = stride;
@@ -1426,6 +1385,22 @@ macro_rules! store_16x4_impl {
     }};
 }
 
+/// Load 4 bytes from each of 8 U rows and 8 V rows, producing 4 column __m128i values
+/// (low 8 bytes = U rows 0..8, high 8 bytes = V rows 0..8).
+#[cfg(target_arch = "x86_64")]
+macro_rules! load_uv_16x4_impl {
+    ($u:expr, $v:expr, $base:expr, $stride:expr) => {{
+        let (pq_lo_u, pq_hi_u) = load_8x4_impl!($u, $base, $stride);
+        let (pq_lo_v, pq_hi_v) = load_8x4_impl!($v, $base, $stride);
+        (
+            _mm_unpacklo_epi64(pq_lo_u, pq_lo_v),
+            _mm_unpackhi_epi64(pq_lo_u, pq_lo_v),
+            _mm_unpacklo_epi64(pq_hi_u, pq_hi_v),
+            _mm_unpackhi_epi64(pq_hi_u, pq_hi_v),
+        )
+    }};
+}
+
 /// Store q1,q2 as 2-byte rows for 16 rows.
 #[cfg(target_arch = "x86_64")]
 macro_rules! store_q1q2_16_impl {
@@ -1434,10 +1409,9 @@ macro_rules! store_q1q2_16_impl {
         let t1_ = _mm_unpackhi_epi8($q1, $q2);
         macro_rules! _sq {
             ($r:expr, $l:expr, $row:expr) => {
-                let val_ = _mm_extract_epi16($r, $l) as u16;
+                let val_ = (_mm_extract_epi16($r, $l) as u16).to_le_bytes();
                 let off_ = $base + $row * $stride;
-                $pixels[off_] = val_ as u8;
-                $pixels[off_ + 1] = (val_ >> 8) as u8;
+                $pixels[off_..off_ + 2].copy_from_slice(&val_);
             };
         }
         _sq!(t0_, 0, 0);
@@ -1486,10 +1460,9 @@ macro_rules! store_q1q2_uv_16_impl {
         let t1_ = _mm_unpackhi_epi8($q1, $q2); // V rows 0-7
         macro_rules! _sq {
             ($r:expr, $l:expr, $buf:expr, $row:expr) => {
-                let val_ = _mm_extract_epi16($r, $l) as u16;
+                let val_ = (_mm_extract_epi16($r, $l) as u16).to_le_bytes();
                 let off_ = $base + $row * $stride;
-                $buf[off_] = val_ as u8;
-                $buf[off_ + 1] = (val_ >> 8) as u8;
+                $buf[off_..off_ + 2].copy_from_slice(&val_);
             };
         }
         _sq!(t0_, 0, $u, 0);
@@ -1621,14 +1594,9 @@ pub(crate) fn simple_h_filter16(
     stride: usize,
     thresh: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let base = y_start * stride + x - 2;
-    let region: &mut [u8; H_FILTER_SIMPLE_REGION] = <&mut [u8; H_FILTER_SIMPLE_REGION]>::try_from(
-        &mut pixels[base..base + H_FILTER_SIMPLE_REGION],
-    )
-    .expect("simple_h_filter16: buffer too small (missing FILTER_PADDING?)");
+    let region = &mut pixels[base..base + 15 * stride + 4];
 
     // Load 4 bytes per row (p1,p0,q0,q1) from 16 rows, transpose into 4 columns
     let (p1, p0, q0, q1) = load_16x4_impl!(region, 0, stride);
@@ -1785,36 +1753,19 @@ fn high_edge_variance_16(
     hev_thresh: i32,
 ) -> __m128i {
     let t = _mm_set1_epi8(hev_thresh as i8);
-
-    // |p1 - p0|
     let d_p1_p0 = _mm_or_si128(_mm_subs_epu8(p1, p0), _mm_subs_epu8(p0, p1));
-
-    // |q1 - q0|
     let d_q1_q0 = _mm_or_si128(_mm_subs_epu8(q1, q0), _mm_subs_epu8(q0, q1));
-
-    // Check if either > thresh
-    // subs_epu8 saturates at 0, so d > t means d - t > 0
-    let p_exceeds = _mm_subs_epu8(d_p1_p0, t);
-    let q_exceeds = _mm_subs_epu8(d_q1_q0, t);
-
-    // hev = true if exceeds > 0 (i.e., not equal to zero)
-    let p_hev = _mm_xor_si128(
-        _mm_cmpeq_epi8(p_exceeds, _mm_setzero_si128()),
+    let exceeds = _mm_subs_epu8(_mm_max_epu8(d_p1_p0, d_q1_q0), t);
+    _mm_xor_si128(
+        _mm_cmpeq_epi8(exceeds, _mm_setzero_si128()),
         _mm_set1_epi8(-1),
-    );
-    let q_hev = _mm_xor_si128(
-        _mm_cmpeq_epi8(q_exceeds, _mm_setzero_si128()),
-        _mm_set1_epi8(-1),
-    );
-
-    _mm_or_si128(p_hev, q_hev)
+    )
 }
 
 /// Apply the subblock/inner filter (DoFilter4 from libwebp).
 /// When hev=true: only modify p0, q0 (use outer taps)
 /// When hev=false: modify p1, p0, q0, q1
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 fn do_filter4_16(
     _token: X64V3Token,
     p1: &mut __m128i,
@@ -1832,68 +1783,39 @@ fn do_filter4_16(
     let q0s = _mm_xor_si128(*q0, sign);
     let q1s = _mm_xor_si128(*q1, sign);
 
-    // Compute base filter value
-    // When hev: use outer taps (p1 - q1)
-    // When !hev: no outer taps
     let outer = _mm_subs_epi8(p1s, q1s);
-    let outer_masked = _mm_and_si128(outer, hev); // Only use outer when hev
+    let outer_masked = _mm_and_si128(outer, hev);
 
-    // q0 - p0 (will multiply by 3)
     let q0_p0 = _mm_subs_epi8(q0s, p0s);
-
-    // a = outer + 3*(q0 - p0)
     let a = _mm_adds_epi8(outer_masked, q0_p0);
     let a = _mm_adds_epi8(a, q0_p0);
     let a = _mm_adds_epi8(a, q0_p0);
-
-    // Apply mask
     let a = _mm_and_si128(a, mask);
 
-    // Compute filter1 = (a + 4) >> 3 and filter2 = (a + 3) >> 3
-    let k3 = _mm_set1_epi8(3);
-    let k4 = _mm_set1_epi8(4);
+    let f1 = signed_shift_right_3(_token, _mm_adds_epi8(a, _mm_set1_epi8(4)));
+    let f2 = signed_shift_right_3(_token, _mm_adds_epi8(a, _mm_set1_epi8(3)));
 
-    let f1 = _mm_adds_epi8(a, k4);
-    let f2 = _mm_adds_epi8(a, k3);
-
-    let f1 = signed_shift_right_3(_token, f1);
-    let f2 = signed_shift_right_3(_token, f2);
-
-    // Update p0, q0
     let new_p0s = _mm_adds_epi8(p0s, f2);
     let new_q0s = _mm_subs_epi8(q0s, f1);
 
-    // For !hev case, also update p1, q1
-    // a2 = (f1 + 1) >> 1 -- spread the filter to outer pixels
-    let a2 = _mm_adds_epi8(f1, _mm_set1_epi8(1));
-    let a2 = signed_shift_right_1(_token, a2);
-    let a2 = _mm_andnot_si128(hev, a2); // Only when !hev
-    let a2 = _mm_and_si128(a2, mask); // Only when filtered
+    // a2 = (f1 + 1) >> 1 in 8-bit: avg_epu8(f1 ^ 0x80, 0x80) ^ 0x80 (exact for f1 in [-16..=16])
+    let a2 = _mm_xor_si128(_mm_avg_epu8(_mm_xor_si128(f1, sign), sign), sign);
+    let a2 = _mm_andnot_si128(hev, a2);
+    // Note: when mask == 0, a == 0 => f1 == 0 => a2 == 0, so no extra mask AND needed.
 
     let new_p1s = _mm_adds_epi8(p1s, a2);
     let new_q1s = _mm_subs_epi8(q1s, a2);
 
-    // Convert back to unsigned
     *p0 = _mm_xor_si128(new_p0s, sign);
     *q0 = _mm_xor_si128(new_q0s, sign);
     *p1 = _mm_xor_si128(new_p1s, sign);
     *q1 = _mm_xor_si128(new_q1s, sign);
 }
 
-/// Signed right shift by 1 for packed bytes
-#[cfg(target_arch = "x86_64")]
-#[rite]
-fn signed_shift_right_1(_token: X64V3Token, v: __m128i) -> __m128i {
-    let lo = _mm_srai_epi16(_mm_unpacklo_epi8(v, v), 9);
-    let hi = _mm_srai_epi16(_mm_unpackhi_epi8(v, v), 9);
-    _mm_packs_epi16(lo, hi)
-}
-
 /// Apply the macroblock/outer filter (DoFilter6 from libwebp).
 /// When hev=true: only modify p0, q0 (use outer taps)
 /// When hev=false: modify p2, p1, p0, q0, q1, q2 with weighted filter
-#[cfg(target_arch = "x86_64")]
-#[rite]
+#[attune(v3, inline(hint))]
 #[allow(clippy::too_many_arguments)]
 fn do_filter6_16(
     _token: X64V3Token,
@@ -1907,9 +1829,7 @@ fn do_filter6_16(
     hev: __m128i,
 ) {
     let sign = _mm_set1_epi8(-128i8);
-    let not_hev = _mm_andnot_si128(hev, _mm_set1_epi8(-1));
 
-    // Convert to signed
     let p2s = _mm_xor_si128(*p2, sign);
     let p1s = _mm_xor_si128(*p1, sign);
     let p0s = _mm_xor_si128(*p0, sign);
@@ -1917,140 +1837,83 @@ fn do_filter6_16(
     let q1s = _mm_xor_si128(*q1, sign);
     let q2s = _mm_xor_si128(*q2, sign);
 
-    // For hev path: same as simple filter
+    let mask_hev = _mm_and_si128(mask, hev);
+    let mask_not_hev = _mm_andnot_si128(hev, mask);
+
+    // HEV path: simple filter on p0, q0 where (mask & hev)
     let outer = _mm_subs_epi8(p1s, q1s);
-    let outer_hev = _mm_and_si128(outer, hev);
-
     let q0_p0 = _mm_subs_epi8(q0s, p0s);
-    let a_hev = _mm_adds_epi8(outer_hev, q0_p0);
+    let a_hev = _mm_adds_epi8(outer, q0_p0);
     let a_hev = _mm_adds_epi8(a_hev, q0_p0);
     let a_hev = _mm_adds_epi8(a_hev, q0_p0);
-    let a_hev = _mm_and_si128(a_hev, _mm_and_si128(mask, hev));
+    let a_hev = _mm_and_si128(a_hev, mask_hev);
 
-    let k3 = _mm_set1_epi8(3);
-    let k4 = _mm_set1_epi8(4);
-    let f1_hev = signed_shift_right_3(_token, _mm_adds_epi8(a_hev, k4));
-    let f2_hev = signed_shift_right_3(_token, _mm_adds_epi8(a_hev, k3));
+    let f1_hev = signed_shift_right_3(_token, _mm_adds_epi8(a_hev, _mm_set1_epi8(4)));
+    let f2_hev = signed_shift_right_3(_token, _mm_adds_epi8(a_hev, _mm_set1_epi8(3)));
 
-    // For !hev path: wide filter using 16-bit precision
-    // w = clamp(p1 - q1 + 3*(q0 - p0))
-    // a0 = (27*w + 63) >> 7  (applied to p0, q0)
-    // a1 = (18*w + 63) >> 7  (applied to p1, q1)
-    // a2 = (9*w + 63) >> 7   (applied to p2, q2)
+    // Wide (!hev) path: all 16 lanes in one AVX2 256-bit register (branchless)
+    // w = clamp(p1 - q1 + 3*(q0 - p0), -128, 127)
+    let p1_16 = _mm256_cvtepi8_epi16(p1s);
+    let p0_16 = _mm256_cvtepi8_epi16(p0s);
+    let q0_16 = _mm256_cvtepi8_epi16(q0s);
+    let q1_16 = _mm256_cvtepi8_epi16(q1s);
 
-    // We need 16-bit precision for the multiply
-    // Process low and high halves separately
-    let (new_p2_lo, new_p1_lo, new_p0_lo, new_q0_lo, new_q1_lo, new_q2_lo) = filter6_wide_half(
-        _token,
-        _mm_unpacklo_epi8(p2s, p2s),
-        _mm_unpacklo_epi8(p1s, p1s),
-        _mm_unpacklo_epi8(p0s, p0s),
-        _mm_unpacklo_epi8(q0s, q0s),
-        _mm_unpacklo_epi8(q1s, q1s),
-        _mm_unpacklo_epi8(q2s, q2s),
+    let p1_q1 = _mm256_sub_epi16(p1_16, q1_16);
+    let q0_p0_16 = _mm256_sub_epi16(q0_16, p0_16);
+    let three_q0_p0 = _mm256_add_epi16(_mm256_add_epi16(q0_p0_16, q0_p0_16), q0_p0_16);
+    let w = _mm256_add_epi16(p1_q1, three_q0_p0);
+    let w = _mm256_max_epi16(
+        _mm256_min_epi16(w, _mm256_set1_epi16(127)),
+        _mm256_set1_epi16(-128),
     );
 
-    let (new_p2_hi, new_p1_hi, new_p0_hi, new_q0_hi, new_q1_hi, new_q2_hi) = filter6_wide_half(
-        _token,
-        _mm_unpackhi_epi8(p2s, p2s),
-        _mm_unpackhi_epi8(p1s, p1s),
-        _mm_unpackhi_epi8(p0s, p0s),
-        _mm_unpackhi_epi8(q0s, q0s),
-        _mm_unpackhi_epi8(q1s, q1s),
-        _mm_unpackhi_epi8(q2s, q2s),
+    let k63 = _mm256_set1_epi16(63);
+    let a0_16 = _mm256_srai_epi16(
+        _mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(27)), k63),
+        7,
+    );
+    let a1_16 = _mm256_srai_epi16(
+        _mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(18)), k63),
+        7,
+    );
+    let a2_16 = _mm256_srai_epi16(
+        _mm256_add_epi16(_mm256_mullo_epi16(w, _mm256_set1_epi16(9)), k63),
+        7,
     );
 
-    // Pack back to bytes
-    let new_p2_wide = _mm_packs_epi16(new_p2_lo, new_p2_hi);
-    let new_p1_wide = _mm_packs_epi16(new_p1_lo, new_p1_hi);
-    let new_p0_wide = _mm_packs_epi16(new_p0_lo, new_p0_hi);
-    let new_q0_wide = _mm_packs_epi16(new_q0_lo, new_q0_hi);
-    let new_q1_wide = _mm_packs_epi16(new_q1_lo, new_q1_hi);
-    let new_q2_wide = _mm_packs_epi16(new_q2_lo, new_q2_hi);
+    // Deltas are in [-27, +27] → pack to i8 and apply directly via 8-bit saturating add/sub.
+    let a0 = _mm_and_si128(
+        _mm_packs_epi16(
+            _mm256_castsi256_si128(a0_16),
+            _mm256_extracti128_si256::<1>(a0_16),
+        ),
+        mask_not_hev,
+    );
+    let a1 = _mm_and_si128(
+        _mm_packs_epi16(
+            _mm256_castsi256_si128(a1_16),
+            _mm256_extracti128_si256::<1>(a1_16),
+        ),
+        mask_not_hev,
+    );
+    let a2 = _mm_and_si128(
+        _mm_packs_epi16(
+            _mm256_castsi256_si128(a2_16),
+            _mm256_extracti128_si256::<1>(a2_16),
+        ),
+        mask_not_hev,
+    );
 
-    // Blend hev and !hev results
-    let mask_not_hev = _mm_and_si128(mask, not_hev);
+    // Disjoint masks (mask_hev & mask_not_hev == 0; inactive lanes have delta == 0).
+    let delta_p0 = _mm_or_si128(f2_hev, a0);
+    let delta_q0 = _mm_or_si128(f1_hev, a0);
 
-    // For p0, q0: use hev result where hev, wide result where !hev
-    let new_p0s = _mm_adds_epi8(p0s, f2_hev); // hev path
-    let new_q0s = _mm_subs_epi8(q0s, f1_hev);
-
-    // Blend: select wide where !hev, hev result where hev (and filtered)
-    let final_p0s = _mm_blendv_epi8(new_p0s, new_p0_wide, mask_not_hev);
-    let final_q0s = _mm_blendv_epi8(new_q0s, new_q0_wide, mask_not_hev);
-
-    // For p1, q1, p2, q2: only update when !hev
-    let final_p1s = _mm_blendv_epi8(p1s, new_p1_wide, mask_not_hev);
-    let final_q1s = _mm_blendv_epi8(q1s, new_q1_wide, mask_not_hev);
-    let final_p2s = _mm_blendv_epi8(p2s, new_p2_wide, mask_not_hev);
-    let final_q2s = _mm_blendv_epi8(q2s, new_q2_wide, mask_not_hev);
-
-    // Convert back to unsigned
-    *p0 = _mm_xor_si128(final_p0s, sign);
-    *q0 = _mm_xor_si128(final_q0s, sign);
-    *p1 = _mm_xor_si128(final_p1s, sign);
-    *q1 = _mm_xor_si128(final_q1s, sign);
-    *p2 = _mm_xor_si128(final_p2s, sign);
-    *q2 = _mm_xor_si128(final_q2s, sign);
-}
-
-/// Helper for filter6 wide path - processes 8 pixels in 16-bit precision
-#[cfg(target_arch = "x86_64")]
-#[rite]
-fn filter6_wide_half(
-    _token: X64V3Token,
-    p2: __m128i,
-    p1: __m128i,
-    p0: __m128i,
-    q0: __m128i,
-    q1: __m128i,
-    q2: __m128i,
-) -> (__m128i, __m128i, __m128i, __m128i, __m128i, __m128i) {
-    // Sign extend to 16-bit (values are duplicated, take every other)
-    let p2_16 = _mm_srai_epi16(p2, 8);
-    let p1_16 = _mm_srai_epi16(p1, 8);
-    let p0_16 = _mm_srai_epi16(p0, 8);
-    let q0_16 = _mm_srai_epi16(q0, 8);
-    let q1_16 = _mm_srai_epi16(q1, 8);
-    let q2_16 = _mm_srai_epi16(q2, 8);
-
-    // w = clamp(p1 - q1 + 3*(q0 - p0))
-    let p1_q1 = _mm_sub_epi16(p1_16, q1_16);
-    let q0_p0 = _mm_sub_epi16(q0_16, p0_16);
-    let three_q0_p0 = _mm_add_epi16(_mm_add_epi16(q0_p0, q0_p0), q0_p0);
-    let w = _mm_add_epi16(p1_q1, three_q0_p0);
-    let w = _mm_max_epi16(_mm_min_epi16(w, _mm_set1_epi16(127)), _mm_set1_epi16(-128));
-
-    // a0 = (27*w + 63) >> 7
-    let k27 = _mm_set1_epi16(27);
-    let k18 = _mm_set1_epi16(18);
-    let k9 = _mm_set1_epi16(9);
-    let k63 = _mm_set1_epi16(63);
-
-    let a0 = _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(w, k27), k63), 7);
-    let a1 = _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(w, k18), k63), 7);
-    let a2 = _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(w, k9), k63), 7);
-
-    // Apply adjustments
-    let new_p0 = _mm_add_epi16(p0_16, a0);
-    let new_q0 = _mm_sub_epi16(q0_16, a0);
-    let new_p1 = _mm_add_epi16(p1_16, a1);
-    let new_q1 = _mm_sub_epi16(q1_16, a1);
-    let new_p2 = _mm_add_epi16(p2_16, a2);
-    let new_q2 = _mm_sub_epi16(q2_16, a2);
-
-    // Clamp to [-128, 127]
-    let clamp =
-        |v: __m128i| _mm_max_epi16(_mm_min_epi16(v, _mm_set1_epi16(127)), _mm_set1_epi16(-128));
-
-    (
-        clamp(new_p2),
-        clamp(new_p1),
-        clamp(new_p0),
-        clamp(new_q0),
-        clamp(new_q1),
-        clamp(new_q2),
-    )
+    *p0 = _mm_xor_si128(_mm_adds_epi8(p0s, delta_p0), sign);
+    *q0 = _mm_xor_si128(_mm_subs_epi8(q0s, delta_q0), sign);
+    *p1 = _mm_xor_si128(_mm_adds_epi8(p1s, a1), sign);
+    *q1 = _mm_xor_si128(_mm_subs_epi8(q1s, a1), sign);
+    *p2 = _mm_xor_si128(_mm_adds_epi8(p2s, a2), sign);
+    *q2 = _mm_xor_si128(_mm_subs_epi8(q2s, a2), sign);
 }
 
 /// Apply normal vertical filter (DoFilter4) to 16 pixels across a horizontal edge.
@@ -2066,13 +1929,9 @@ pub(crate) fn normal_v_filter16_inner(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: single bounds check, then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let start = point - 4 * stride;
-    let region: &mut [u8; V_FILTER_NORMAL_REGION] = <&mut [u8; V_FILTER_NORMAL_REGION]>::try_from(
-        &mut pixels[start..start + V_FILTER_NORMAL_REGION],
-    )
-    .expect("normal_v_filter16_inner: buffer too small (missing FILTER_PADDING?)");
+    let region = &mut pixels[start..start + 7 * stride + 16];
 
     // Offsets within fixed region - compiler proves these are in-bounds
     let off_p3 = 0;
@@ -2150,13 +2009,9 @@ pub(crate) fn normal_v_filter16_edge(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: single bounds check, then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let start = point - 4 * stride;
-    let region: &mut [u8; V_FILTER_NORMAL_REGION] = <&mut [u8; V_FILTER_NORMAL_REGION]>::try_from(
-        &mut pixels[start..start + V_FILTER_NORMAL_REGION],
-    )
-    .expect("normal_v_filter16_edge: buffer too small (missing FILTER_PADDING?)");
+    let region = &mut pixels[start..start + 7 * stride + 16];
 
     // Offsets within fixed region
     let off_p3 = 0;
@@ -2324,14 +2179,9 @@ pub(crate) fn normal_h_filter16_inner(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let base = y_start * stride + x - 4;
-    let region: &mut [u8; H_FILTER_NORMAL_REGION] = <&mut [u8; H_FILTER_NORMAL_REGION]>::try_from(
-        &mut pixels[base..base + H_FILTER_NORMAL_REGION],
-    )
-    .expect("normal_h_filter16_inner: buffer too small (missing FILTER_PADDING?)");
+    let region = &mut pixels[base..base + 15 * stride + 8];
 
     // Load 16 rows of 8 pixels each (p3,p2,p1,p0,q0,q1,q2,q3)
     let mut rows = [_mm_setzero_si128(); 16];
@@ -2397,14 +2247,9 @@ pub(crate) fn normal_h_filter16_edge(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let base = y_start * stride + x - 4;
-    let region: &mut [u8; H_FILTER_NORMAL_REGION] = <&mut [u8; H_FILTER_NORMAL_REGION]>::try_from(
-        &mut pixels[base..base + H_FILTER_NORMAL_REGION],
-    )
-    .expect("normal_h_filter16_edge: buffer too small (missing FILTER_PADDING?)");
+    let region = &mut pixels[base..base + 15 * stride + 8];
 
     // Load 16 rows of 8 pixels each
     let mut rows = [_mm_setzero_si128(); 16];
@@ -2454,16 +2299,61 @@ pub(crate) fn normal_h_filter16_edge(
     store_q1q2_16_impl!(region, 5, stride, q1, q2);
 }
 
-/// Fused normal horizontal subblock filter for all 3 inner edges of a macroblock.
-///
-/// Matches libwebp's HFilter16i_SSE2: loads 4 columns at a time via Load16x4,
-/// reuses columns between adjacent edges. Each edge only needs one new Load16x4
-/// instead of a full 8-column load + 8x16 transpose.
-///
-/// Processes edges at x_start+4, x_start+8, x_start+12.
-#[cfg(target_arch = "x86_64")]
+/// Core 3-edge horizontal inner filter loop starting with `(p3, p2, p1, p0)` already
+/// transposed in registers (columns `BASE_COL + 0..+4` of `region`).
 #[allow(clippy::too_many_arguments)]
-#[rite]
+#[attune(v3, inline(hint))]
+fn normal_h_filter16i_from_regs<const BASE_COL: usize>(
+    _token: X64V3Token,
+    region: &mut [u8],
+    stride: usize,
+    mut p3: __m128i,
+    mut p2: __m128i,
+    mut p1: __m128i,
+    mut p0: __m128i,
+    hev_thresh: i32,
+    interior_limit: i32,
+    edge_limit: i32,
+) {
+    let i_limit = _mm_set1_epi8(interior_limit as i8);
+    let zero = _mm_setzero_si128();
+
+    for k in 0usize..3 {
+        let next_off = BASE_COL + 4 + k * 4;
+
+        let d_p1_p0 = _mm_or_si128(_mm_subs_epu8(p1, p0), _mm_subs_epu8(p0, p1));
+        let d_p3_p2 = _mm_or_si128(_mm_subs_epu8(p3, p2), _mm_subs_epu8(p2, p3));
+        let d_p2_p1 = _mm_or_si128(_mm_subs_epu8(p2, p1), _mm_subs_epu8(p1, p2));
+        let mut max_diff = _mm_max_epu8(d_p1_p0, _mm_max_epu8(d_p3_p2, d_p2_p1));
+
+        let (mut fq0, mut fq1, tmp1, tmp2) = load_16x4_impl!(region, next_off, stride);
+
+        let d1 = _mm_or_si128(_mm_subs_epu8(fq0, fq1), _mm_subs_epu8(fq1, fq0));
+        let d2 = _mm_or_si128(_mm_subs_epu8(tmp1, tmp2), _mm_subs_epu8(tmp2, tmp1));
+        let d3 = _mm_or_si128(_mm_subs_epu8(fq1, tmp1), _mm_subs_epu8(tmp1, fq1));
+        max_diff = _mm_max_epu8(max_diff, _mm_max_epu8(d1, _mm_max_epu8(d2, d3)));
+
+        let exceeds = _mm_subs_epu8(max_diff, i_limit);
+        let interior_ok = _mm_cmpeq_epi8(exceeds, zero);
+        let simple_mask = needs_filter_16(_token, p1, p0, fq0, fq1, edge_limit);
+        let mask = _mm_and_si128(simple_mask, interior_ok);
+
+        let hev = high_edge_variance_16(_token, p1, p0, fq0, fq1, hev_thresh);
+        let mut fp1 = p1;
+        let mut fp0 = p0;
+        do_filter4_16(_token, &mut fp1, &mut fp0, &mut fq0, &mut fq1, mask, hev);
+        store_16x4_impl!(region, next_off - 2, stride, fp1, fp0, fq0, fq1);
+
+        p3 = fq0;
+        p2 = fq1;
+        p1 = tmp1;
+        p0 = tmp2;
+    }
+}
+
+/// Fused normal horizontal subblock filter for all 3 inner edges of a macroblock.
+#[allow(clippy::too_many_arguments)]
+#[attune(v3, inline(hint))]
 pub(crate) fn normal_h_filter16i(
     _token: X64V3Token,
     pixels: &mut [u8],
@@ -2474,75 +2364,91 @@ pub(crate) fn normal_h_filter16i(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let base = y_start * stride + x_start;
-    let region: &mut [u8; H_FILTER_FUSED_REGION] = <&mut [u8; H_FILTER_FUSED_REGION]>::try_from(
-        &mut pixels[base..base + H_FILTER_FUSED_REGION],
-    )
-    .expect("normal_h_filter16i: buffer too small (missing FILTER_PADDING?)");
-
-    // Prologue: load first 4 columns (x_start..x_start+3 = p3, p2, p1, p0 for first edge)
+    let region = &mut pixels[base..base + 15 * stride + 16];
     let (p3, p2, p1, p0) = load_16x4_impl!(region, 0, stride);
-    let mut p3 = p3;
-    let mut p2 = p2;
-    let mut p1 = p1;
-    let mut p0 = p0;
+    normal_h_filter16i_from_regs::<0>(
+        _token,
+        region,
+        stride,
+        p3,
+        p2,
+        p1,
+        p0,
+        hev_thresh,
+        interior_limit,
+        edge_limit,
+    );
+}
 
-    for k in 0..3 {
-        let edge_x = x_start + 4 + k * 4;
+/// Fused MB-edge + 3 inner horizontal luma filters: hands off already-transposed
+/// `(q0, q1, q2, q3)` straight into the 3 inner edges (saves 16 loads + 16×4 transpose).
+#[allow(clippy::too_many_arguments)]
+#[attune(v3, inline(hint))]
+fn normal_h_filter16_mb_and_inner(
+    _token: X64V3Token,
+    pixels: &mut [u8],
+    x_start: usize,
+    y_start: usize,
+    stride: usize,
+    hev_thresh: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    let base = y_start * stride + x_start - 4;
+    let region = &mut pixels[base..base + 15 * stride + 20];
 
-        // MAX_DIFF1: compute left-side interior diffs from current p3,p2,p1,p0
-        let d_p1_p0 = _mm_or_si128(_mm_subs_epu8(p1, p0), _mm_subs_epu8(p0, p1));
-        let d_p3_p2 = _mm_or_si128(_mm_subs_epu8(p3, p2), _mm_subs_epu8(p2, p3));
-        let d_p2_p1 = _mm_or_si128(_mm_subs_epu8(p2, p1), _mm_subs_epu8(p1, p2));
-        let mut max_diff = _mm_max_epu8(d_p1_p0, _mm_max_epu8(d_p3_p2, d_p2_p1));
-
-        // Load next 4 columns (q0, q1, q2, q3 relative to this edge)
-        // In libwebp: Load16x4 overwrites p3, p2, and puts extras in tmp1, tmp2
-        let next_off = edge_x - x_start;
-        let (new_p3, new_p2, tmp1, tmp2) = load_16x4_impl!(region, next_off, stride);
-        // new_p3 = col at edge_x (= q0), new_p2 = col at edge_x+1 (= q1)
-        // tmp1 = col at edge_x+2 (= q2), tmp2 = col at edge_x+3 (= q3)
-
-        // MAX_DIFF2: add right-side interior diffs
-        let d1 = _mm_or_si128(_mm_subs_epu8(new_p3, new_p2), _mm_subs_epu8(new_p2, new_p3));
-        let d2 = _mm_or_si128(_mm_subs_epu8(tmp1, tmp2), _mm_subs_epu8(tmp2, tmp1));
-        let d3 = _mm_or_si128(_mm_subs_epu8(new_p2, tmp1), _mm_subs_epu8(tmp1, new_p2));
-        max_diff = _mm_max_epu8(max_diff, _mm_max_epu8(d1, _mm_max_epu8(d2, d3)));
-
-        // ComplexMask: interior check + simple threshold
-        // p1, p0 are the left pair; new_p3 (=q0), new_p2 (=q1) are the right pair
-        let i_limit = _mm_set1_epi8(interior_limit as i8);
-        let exceeds = _mm_subs_epu8(max_diff, i_limit);
-        let interior_ok = _mm_cmpeq_epi8(exceeds, _mm_setzero_si128());
-        let simple_mask = needs_filter_16(_token, p1, p0, new_p3, new_p2, edge_limit);
-        let mask = _mm_and_si128(simple_mask, interior_ok);
-
-        // HEV check
-        let hev = high_edge_variance_16(_token, p1, p0, new_p3, new_p2, hev_thresh);
-
-        // DoFilter4: modifies p1, p0, q0, q1 in place
-        let mut fp1 = p1;
-        let mut fp0 = p0;
-        let mut fq0 = new_p3;
-        let mut fq1 = new_p2;
-        do_filter4_16(_token, &mut fp1, &mut fp0, &mut fq0, &mut fq1, mask, hev);
-
-        // Store 4 modified columns: p1, p0, q0, q1 centered on the edge
-        let store_off = edge_x - x_start - 2;
-        store_16x4_impl!(region, store_off, stride, fp1, fp0, fq0, fq1);
-
-        // Rotate for next edge (matching libwebp):
-        // After filter: fq0 = filtered q0, fq1 = filtered q1
-        // These become p3, p2 for the next edge.
-        // tmp1, tmp2 (= q2, q3) become p1, p0.
-        p3 = fq0;
-        p2 = fq1;
-        p1 = tmp1;
-        p0 = tmp2;
+    let mut rows = [_mm_setzero_si128(); 16];
+    for (i, row) in rows.iter_mut().enumerate() {
+        let row_start = i * stride;
+        *row =
+            simd_mem_x86::_mm_loadu_si64(<&[u8; 8]>::try_from(&region[row_start..][..8]).unwrap());
     }
+
+    let cols = transpose_8x16_to_16x8(_token, &rows);
+    let p3 = cols[0];
+    let mut p2 = cols[1];
+    let mut p1 = cols[2];
+    let mut p0 = cols[3];
+    let mut q0 = cols[4];
+    let mut q1 = cols[5];
+    let mut q2 = cols[6];
+    let q3 = cols[7];
+
+    let mask = needs_filter_normal_16(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        mbedge_limit,
+        interior_limit,
+    );
+    let hev = high_edge_variance_16(_token, p1, p0, q0, q1, hev_thresh);
+    do_filter6_16(
+        _token, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, mask, hev,
+    );
+    store_16x4_impl!(region, 1, stride, p2, p1, p0, q0);
+    store_q1q2_16_impl!(region, 5, stride, q1, q2);
+
+    normal_h_filter16i_from_regs::<4>(
+        _token,
+        region,
+        stride,
+        q0,
+        q1,
+        q2,
+        q3,
+        hev_thresh,
+        interior_limit,
+        sub_bedge_limit,
+    );
 }
 
 // ============================================================================
@@ -2568,16 +2474,10 @@ pub(crate) fn normal_h_filter_uv_edge(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion per plane,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let base = y_start * stride + x - 4;
-    let u_region: &mut [u8; H_FILTER_UV_REGION] =
-        <&mut [u8; H_FILTER_UV_REGION]>::try_from(&mut u_pixels[base..base + H_FILTER_UV_REGION])
-            .expect("normal_h_filter_uv_edge: u_pixels buffer too small");
-    let v_region: &mut [u8; H_FILTER_UV_REGION] =
-        <&mut [u8; H_FILTER_UV_REGION]>::try_from(&mut v_pixels[base..base + H_FILTER_UV_REGION])
-            .expect("normal_h_filter_uv_edge: v_pixels buffer too small");
+    let u_region = &mut u_pixels[base..base + 7 * stride + 8];
+    let v_region = &mut v_pixels[base..base + 7 * stride + 8];
 
     // Load 8 U rows and 8 V rows into a 16-row array
     let mut rows = [_mm_setzero_si128(); 16];
@@ -2631,6 +2531,89 @@ pub(crate) fn normal_h_filter_uv_edge(
     store_q1q2_uv_16_impl!(u_region, v_region, 5, stride, q1, q2);
 }
 
+/// Fused MB-edge + inner horizontal UV filter: reuses transposed `(q0, q1, q2, q3)` from
+/// the MB edge directly into the single subblock edge at `x_start + 4`.
+#[allow(clippy::too_many_arguments)]
+#[attune(v3, inline(hint))]
+fn normal_h_filter_uv_mb_and_inner(
+    _token: X64V3Token,
+    u_pixels: &mut [u8],
+    v_pixels: &mut [u8],
+    x_start: usize,
+    y_start: usize,
+    stride: usize,
+    hev_thresh: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    let base = y_start * stride + x_start - 4;
+    let u_region = &mut u_pixels[base..base + 7 * stride + 12];
+    let v_region = &mut v_pixels[base..base + 7 * stride + 12];
+
+    let mut rows = [_mm_setzero_si128(); 16];
+    for i in 0..8 {
+        let row_start = i * stride;
+        rows[i] = simd_mem_x86::_mm_loadu_si64(
+            <&[u8; 8]>::try_from(&u_region[row_start..][..8]).unwrap(),
+        );
+        rows[i + 8] = simd_mem_x86::_mm_loadu_si64(
+            <&[u8; 8]>::try_from(&v_region[row_start..][..8]).unwrap(),
+        );
+    }
+
+    let cols = transpose_8x16_to_16x8(_token, &rows);
+    let p3 = cols[0];
+    let mut p2 = cols[1];
+    let mut p1 = cols[2];
+    let mut p0 = cols[3];
+    let mut q0 = cols[4];
+    let mut q1 = cols[5];
+    let mut q2 = cols[6];
+    let q3 = cols[7];
+
+    let mask = needs_filter_normal_16(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        mbedge_limit,
+        interior_limit,
+    );
+    let hev = high_edge_variance_16(_token, p1, p0, q0, q1, hev_thresh);
+    do_filter6_16(
+        _token, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, mask, hev,
+    );
+    store_uv_16x4_impl!(u_region, v_region, 1, stride, p2, p1, p0, q0);
+    store_q1q2_uv_16_impl!(u_region, v_region, 5, stride, q1, q2);
+
+    // Inner edge at region col +8 (= x_start + 4): left side is already (q0, q1, q2, q3)!
+    let (mut nq0, mut nq1, nq2, nq3) = load_uv_16x4_impl!(u_region, v_region, 8, stride);
+    let imask = needs_filter_normal_16(
+        _token,
+        q0,
+        q1,
+        q2,
+        q3,
+        nq0,
+        nq1,
+        nq2,
+        nq3,
+        sub_bedge_limit,
+        interior_limit,
+    );
+    let ihev = high_edge_variance_16(_token, q2, q3, nq0, nq1, hev_thresh);
+    let mut np1 = q2;
+    let mut np0 = q3;
+    do_filter4_16(_token, &mut np1, &mut np0, &mut nq0, &mut nq1, imask, ihev);
+    store_uv_16x4_impl!(u_region, v_region, 6, stride, np1, np0, nq0, nq1);
+}
+
 /// Apply normal horizontal filter (DoFilter4) to U and V planes together at subblock edges.
 /// Processes 8 U rows and 8 V rows as a single 16-row operation.
 /// Uses 8-wide load + full transpose, Store16x4 for output.
@@ -2649,16 +2632,10 @@ pub(crate) fn normal_h_filter_uv_inner(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion per plane,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let base = y_start * stride + x - 4;
-    let u_region: &mut [u8; H_FILTER_UV_REGION] =
-        <&mut [u8; H_FILTER_UV_REGION]>::try_from(&mut u_pixels[base..base + H_FILTER_UV_REGION])
-            .expect("normal_h_filter_uv_inner: u_pixels buffer too small");
-    let v_region: &mut [u8; H_FILTER_UV_REGION] =
-        <&mut [u8; H_FILTER_UV_REGION]>::try_from(&mut v_pixels[base..base + H_FILTER_UV_REGION])
-            .expect("normal_h_filter_uv_inner: v_pixels buffer too small");
+    let u_region = &mut u_pixels[base..base + 7 * stride + 8];
+    let v_region = &mut v_pixels[base..base + 7 * stride + 8];
 
     // Load 8 U rows and 8 V rows
     let mut rows = [_mm_setzero_si128(); 16];
@@ -3026,25 +3003,14 @@ pub(crate) fn normal_v_filter_uv_edge(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion per plane,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let region_start = point - 4 * stride;
-    let u_region: &mut [u8; V_FILTER_UV_REGION] = <&mut [u8; V_FILTER_UV_REGION]>::try_from(
-        &mut u_pixels[region_start..region_start + V_FILTER_UV_REGION],
-    )
-    .expect("normal_v_filter_uv_edge: u_pixels buffer too small");
-    let v_region: &mut [u8; V_FILTER_UV_REGION] = <&mut [u8; V_FILTER_UV_REGION]>::try_from(
-        &mut v_pixels[region_start..region_start + V_FILTER_UV_REGION],
-    )
-    .expect("normal_v_filter_uv_edge: v_pixels buffer too small");
+    let u_region = &mut u_pixels[region_start..region_start + 7 * stride + 8];
+    let v_region = &mut v_pixels[region_start..region_start + 7 * stride + 8];
 
     // Helper to load a row with 8 U + 8 V pixels packed together
     // Offsets are relative to region start (point - 4*stride)
-    let load_uv_row = |u_reg: &[u8; V_FILTER_UV_REGION],
-                       v_reg: &[u8; V_FILTER_UV_REGION],
-                       offset: usize|
-     -> __m128i {
+    let load_uv_row = |u_reg: &[u8], v_reg: &[u8], offset: usize| -> __m128i {
         let u = simd_mem_x86::_mm_loadu_si64(<&[u8; 8]>::try_from(&u_reg[offset..][..8]).unwrap());
         let v = simd_mem_x86::_mm_loadu_si64(<&[u8; 8]>::try_from(&v_reg[offset..][..8]).unwrap());
         _mm_unpacklo_epi64(u, v)
@@ -3094,18 +3060,11 @@ pub(crate) fn normal_v_filter_uv_edge(
 
     // Store results back - low 64 bits to U, high 64 bits to V
     // Offsets relative to region start (point - 4*stride)
-    let store_uv_row = |u_reg: &mut [u8; V_FILTER_UV_REGION],
-                        v_reg: &mut [u8; V_FILTER_UV_REGION],
-                        offset: usize,
-                        reg: __m128i| {
-        simd_mem_x86::_mm_storel_epi64(
-            <&mut [u8; 16]>::try_from(&mut u_reg[offset..][..16]).unwrap(),
-            reg,
-        );
-        simd_mem_x86::_mm_storel_epi64(
-            <&mut [u8; 16]>::try_from(&mut v_reg[offset..][..16]).unwrap(),
-            _mm_srli_si128(reg, 8),
-        );
+    let store_uv_row = |u_reg: &mut [u8], v_reg: &mut [u8], offset: usize, reg: __m128i| {
+        let u_bytes = (_mm_cvtsi128_si64(reg) as u64).to_le_bytes();
+        let v_bytes = (_mm_cvtsi128_si64(_mm_srli_si128(reg, 8)) as u64).to_le_bytes();
+        u_reg[offset..offset + 8].copy_from_slice(&u_bytes);
+        v_reg[offset..offset + 8].copy_from_slice(&v_bytes);
     };
 
     store_uv_row(u_region, v_region, off_p2, p2);
@@ -3132,25 +3091,14 @@ pub(crate) fn normal_v_filter_uv_inner(
     interior_limit: i32,
     edge_limit: i32,
 ) {
-    // Fixed-region approach: assert stride bound + single array conversion per plane,
-    // then all interior accesses are check-free.
     assert!(stride <= MAX_STRIDE, "stride exceeds MAX_STRIDE");
     let region_start = point - 4 * stride;
-    let u_region: &mut [u8; V_FILTER_UV_REGION] = <&mut [u8; V_FILTER_UV_REGION]>::try_from(
-        &mut u_pixels[region_start..region_start + V_FILTER_UV_REGION],
-    )
-    .expect("normal_v_filter_uv_inner: u_pixels buffer too small");
-    let v_region: &mut [u8; V_FILTER_UV_REGION] = <&mut [u8; V_FILTER_UV_REGION]>::try_from(
-        &mut v_pixels[region_start..region_start + V_FILTER_UV_REGION],
-    )
-    .expect("normal_v_filter_uv_inner: v_pixels buffer too small");
+    let u_region = &mut u_pixels[region_start..region_start + 7 * stride + 8];
+    let v_region = &mut v_pixels[region_start..region_start + 7 * stride + 8];
 
     // Helper to load a row with 8 U + 8 V pixels packed together
     // Offsets are relative to region start (point - 4*stride)
-    let load_uv_row = |u_reg: &[u8; V_FILTER_UV_REGION],
-                       v_reg: &[u8; V_FILTER_UV_REGION],
-                       offset: usize|
-     -> __m128i {
+    let load_uv_row = |u_reg: &[u8], v_reg: &[u8], offset: usize| -> __m128i {
         let u = simd_mem_x86::_mm_loadu_si64(<&[u8; 8]>::try_from(&u_reg[offset..][..8]).unwrap());
         let v = simd_mem_x86::_mm_loadu_si64(<&[u8; 8]>::try_from(&v_reg[offset..][..8]).unwrap());
         _mm_unpacklo_epi64(u, v)
@@ -3198,24 +3146,303 @@ pub(crate) fn normal_v_filter_uv_inner(
 
     // Store results back - low 64 bits to U, high 64 bits to V
     // Offsets relative to region start (point - 4*stride)
-    let store_uv_row = |u_reg: &mut [u8; V_FILTER_UV_REGION],
-                        v_reg: &mut [u8; V_FILTER_UV_REGION],
-                        offset: usize,
-                        reg: __m128i| {
-        simd_mem_x86::_mm_storel_epi64(
-            <&mut [u8; 16]>::try_from(&mut u_reg[offset..][..16]).unwrap(),
-            reg,
-        );
-        simd_mem_x86::_mm_storel_epi64(
-            <&mut [u8; 16]>::try_from(&mut v_reg[offset..][..16]).unwrap(),
-            _mm_srli_si128(reg, 8),
-        );
+    let store_uv_row = |u_reg: &mut [u8], v_reg: &mut [u8], offset: usize, reg: __m128i| {
+        let u_bytes = (_mm_cvtsi128_si64(reg) as u64).to_le_bytes();
+        let v_bytes = (_mm_cvtsi128_si64(_mm_srli_si128(reg, 8)) as u64).to_le_bytes();
+        u_reg[offset..offset + 8].copy_from_slice(&u_bytes);
+        v_reg[offset..offset + 8].copy_from_slice(&v_bytes);
     };
 
     store_uv_row(u_region, v_region, off_p1, p1);
     store_uv_row(u_region, v_region, off_p0, p0);
     store_uv_row(u_region, v_region, off_q0, q0);
     store_uv_row(u_region, v_region, off_q1, q1);
+}
+
+/// Fused vertical luma filter for 3 inner edges (`y = 4, 8, 12`) starting with
+/// `(p3, p2, p1, p0)` already in registers (`region` rows `START_ROW - 4 .. START_ROW`).
+#[allow(clippy::too_many_arguments)]
+#[attune(v3, inline(hint))]
+fn normal_v_filter16i_from_regs<const START_ROW: usize>(
+    _token: X64V3Token,
+    region: &mut [u8],
+    stride: usize,
+    mut p3: __m128i,
+    mut p2: __m128i,
+    mut p1: __m128i,
+    mut p0: __m128i,
+    hev_thresh: i32,
+    interior_limit: i32,
+    edge_limit: i32,
+) {
+    for k in 0usize..3 {
+        let row = START_ROW + k * 4;
+        let off_q0 = row * stride;
+        let off_q1 = (row + 1) * stride;
+        let off_q2 = (row + 2) * stride;
+        let off_q3 = (row + 3) * stride;
+
+        let mut q0 =
+            simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[off_q0..][..16]).unwrap());
+        let mut q1 =
+            simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[off_q1..][..16]).unwrap());
+        let q2 =
+            simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[off_q2..][..16]).unwrap());
+        let q3 =
+            simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[off_q3..][..16]).unwrap());
+
+        let mask = needs_filter_normal_16(
+            _token,
+            p3,
+            p2,
+            p1,
+            p0,
+            q0,
+            q1,
+            q2,
+            q3,
+            edge_limit,
+            interior_limit,
+        );
+        let hev = high_edge_variance_16(_token, p1, p0, q0, q1, hev_thresh);
+        let mut fp1 = p1;
+        let mut fp0 = p0;
+        do_filter4_16(_token, &mut fp1, &mut fp0, &mut q0, &mut q1, mask, hev);
+        simd_mem_x86::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut region[(row - 2) * stride..][..16]).unwrap(),
+            fp1,
+        );
+        simd_mem_x86::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut region[(row - 1) * stride..][..16]).unwrap(),
+            fp0,
+        );
+        simd_mem_x86::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut region[off_q0..][..16]).unwrap(),
+            q0,
+        );
+        simd_mem_x86::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut region[off_q1..][..16]).unwrap(),
+            q1,
+        );
+
+        p3 = q0;
+        p2 = q1;
+        p1 = q2;
+        p0 = q3;
+    }
+}
+
+/// Fused vertical luma filter for 3 inner edges (`mby == 0`, no MB top edge).
+#[allow(clippy::too_many_arguments)]
+#[attune(v3, inline(hint))]
+fn normal_v_filter16i(
+    _token: X64V3Token,
+    pixels: &mut [u8],
+    point: usize,
+    stride: usize,
+    hev_thresh: i32,
+    interior_limit: i32,
+    edge_limit: i32,
+) {
+    let region = &mut pixels[point..point + 15 * stride + 16];
+    let p3 = simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[0..][..16]).unwrap());
+    let p2 = simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[stride..][..16]).unwrap());
+    let p1 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[2 * stride..][..16]).unwrap());
+    let p0 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[3 * stride..][..16]).unwrap());
+    normal_v_filter16i_from_regs::<4>(
+        _token,
+        region,
+        stride,
+        p3,
+        p2,
+        p1,
+        p0,
+        hev_thresh,
+        interior_limit,
+        edge_limit,
+    );
+}
+
+/// Fused MB top edge + 3 inner vertical luma edges (cuts loads from 32 → 20 per MB).
+#[allow(clippy::too_many_arguments)]
+#[attune(v3, inline(hint))]
+fn normal_v_filter16_mb_and_inner(
+    _token: X64V3Token,
+    pixels: &mut [u8],
+    point: usize,
+    stride: usize,
+    hev_thresh: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    let start = point - 4 * stride;
+    let region = &mut pixels[start..start + 19 * stride + 16];
+
+    let p3 = simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[0..][..16]).unwrap());
+    let mut p2 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[stride..][..16]).unwrap());
+    let mut p1 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[2 * stride..][..16]).unwrap());
+    let mut p0 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[3 * stride..][..16]).unwrap());
+    let mut q0 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[4 * stride..][..16]).unwrap());
+    let mut q1 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[5 * stride..][..16]).unwrap());
+    let mut q2 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[6 * stride..][..16]).unwrap());
+    let q3 =
+        simd_mem_x86::_mm_loadu_si128(<&[u8; 16]>::try_from(&region[7 * stride..][..16]).unwrap());
+
+    let mask = needs_filter_normal_16(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        mbedge_limit,
+        interior_limit,
+    );
+    let hev = high_edge_variance_16(_token, p1, p0, q0, q1, hev_thresh);
+    do_filter6_16(
+        _token, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, mask, hev,
+    );
+    simd_mem_x86::_mm_storeu_si128(
+        <&mut [u8; 16]>::try_from(&mut region[stride..][..16]).unwrap(),
+        p2,
+    );
+    simd_mem_x86::_mm_storeu_si128(
+        <&mut [u8; 16]>::try_from(&mut region[2 * stride..][..16]).unwrap(),
+        p1,
+    );
+    simd_mem_x86::_mm_storeu_si128(
+        <&mut [u8; 16]>::try_from(&mut region[3 * stride..][..16]).unwrap(),
+        p0,
+    );
+    simd_mem_x86::_mm_storeu_si128(
+        <&mut [u8; 16]>::try_from(&mut region[4 * stride..][..16]).unwrap(),
+        q0,
+    );
+    simd_mem_x86::_mm_storeu_si128(
+        <&mut [u8; 16]>::try_from(&mut region[5 * stride..][..16]).unwrap(),
+        q1,
+    );
+    simd_mem_x86::_mm_storeu_si128(
+        <&mut [u8; 16]>::try_from(&mut region[6 * stride..][..16]).unwrap(),
+        q2,
+    );
+
+    normal_v_filter16i_from_regs::<8>(
+        _token,
+        region,
+        stride,
+        q0,
+        q1,
+        q2,
+        q3,
+        hev_thresh,
+        interior_limit,
+        sub_bedge_limit,
+    );
+}
+
+/// Fused MB top edge + inner vertical UV filter (cuts UV row loads from 16 → 12 per MB).
+#[allow(clippy::too_many_arguments)]
+#[attune(v3, inline(hint))]
+fn normal_v_filter_uv_mb_and_inner(
+    _token: X64V3Token,
+    u_pixels: &mut [u8],
+    v_pixels: &mut [u8],
+    point: usize,
+    stride: usize,
+    hev_thresh: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    let region_start = point - 4 * stride;
+    let u_region = &mut u_pixels[region_start..region_start + 11 * stride + 8];
+    let v_region = &mut v_pixels[region_start..region_start + 11 * stride + 8];
+
+    let load_uv_row = |u_reg: &[u8], v_reg: &[u8], offset: usize| -> __m128i {
+        let u = simd_mem_x86::_mm_loadu_si64(<&[u8; 8]>::try_from(&u_reg[offset..][..8]).unwrap());
+        let v = simd_mem_x86::_mm_loadu_si64(<&[u8; 8]>::try_from(&v_reg[offset..][..8]).unwrap());
+        _mm_unpacklo_epi64(u, v)
+    };
+    let store_uv_row = |u_reg: &mut [u8], v_reg: &mut [u8], offset: usize, reg: __m128i| {
+        let u_bytes = (_mm_cvtsi128_si64(reg) as u64).to_le_bytes();
+        let v_bytes = (_mm_cvtsi128_si64(_mm_srli_si128(reg, 8)) as u64).to_le_bytes();
+        u_reg[offset..offset + 8].copy_from_slice(&u_bytes);
+        v_reg[offset..offset + 8].copy_from_slice(&v_bytes);
+    };
+
+    let p3 = load_uv_row(u_region, v_region, 0);
+    let mut p2 = load_uv_row(u_region, v_region, stride);
+    let mut p1 = load_uv_row(u_region, v_region, 2 * stride);
+    let mut p0 = load_uv_row(u_region, v_region, 3 * stride);
+    let mut q0 = load_uv_row(u_region, v_region, 4 * stride);
+    let mut q1 = load_uv_row(u_region, v_region, 5 * stride);
+    let mut q2 = load_uv_row(u_region, v_region, 6 * stride);
+    let q3 = load_uv_row(u_region, v_region, 7 * stride);
+
+    let mask = needs_filter_normal_16(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        mbedge_limit,
+        interior_limit,
+    );
+    let hev = high_edge_variance_16(_token, p1, p0, q0, q1, hev_thresh);
+    do_filter6_16(
+        _token, &mut p2, &mut p1, &mut p0, &mut q0, &mut q1, &mut q2, mask, hev,
+    );
+    store_uv_row(u_region, v_region, stride, p2);
+    store_uv_row(u_region, v_region, 2 * stride, p1);
+    store_uv_row(u_region, v_region, 3 * stride, p0);
+    store_uv_row(u_region, v_region, 4 * stride, q0);
+    store_uv_row(u_region, v_region, 5 * stride, q1);
+    store_uv_row(u_region, v_region, 6 * stride, q2);
+
+    // Inner edge at row 8: top 4 rows are already (q0, q1, q2, q3)
+    let mut nq0 = load_uv_row(u_region, v_region, 8 * stride);
+    let mut nq1 = load_uv_row(u_region, v_region, 9 * stride);
+    let nq2 = load_uv_row(u_region, v_region, 10 * stride);
+    let nq3 = load_uv_row(u_region, v_region, 11 * stride);
+
+    let imask = needs_filter_normal_16(
+        _token,
+        q0,
+        q1,
+        q2,
+        q3,
+        nq0,
+        nq1,
+        nq2,
+        nq3,
+        sub_bedge_limit,
+        interior_limit,
+    );
+    let ihev = high_edge_variance_16(_token, q2, q3, nq0, nq1, hev_thresh);
+    let mut np1 = q2;
+    let mut np0 = q3;
+    do_filter4_16(_token, &mut np1, &mut np0, &mut nq0, &mut nq1, imask, ihev);
+    store_uv_row(u_region, v_region, 6 * stride, np1);
+    store_uv_row(u_region, v_region, 7 * stride, np0);
+    store_uv_row(u_region, v_region, 8 * stride, nq0);
+    store_uv_row(u_region, v_region, 9 * stride, nq1);
 }
 
 #[cfg(test)]
@@ -3225,6 +3452,19 @@ mod tests {
     use super::*;
     #[cfg(target_arch = "x86_64")]
     use alloc::vec;
+
+    #[cfg(target_arch = "x86_64")]
+    const V_FILTER_REGION: usize = 3 * MAX_STRIDE + 16;
+    #[cfg(target_arch = "x86_64")]
+    const V_FILTER_NORMAL_REGION: usize = 7 * MAX_STRIDE + 16;
+    #[cfg(target_arch = "x86_64")]
+    const H_FILTER_SIMPLE_REGION: usize = 15 * MAX_STRIDE + 4;
+    #[cfg(target_arch = "x86_64")]
+    const H_FILTER_NORMAL_REGION: usize = 15 * MAX_STRIDE + 8;
+    #[cfg(target_arch = "x86_64")]
+    const V_FILTER_REGION_32: usize = 3 * MAX_STRIDE + 32;
+    #[cfg(target_arch = "x86_64")]
+    const V_FILTER_NORMAL_REGION_32: usize = 7 * MAX_STRIDE + 32;
 
     // #[arcane] wrappers for calling #[rite] filter functions from tests.
     // These are needed because #[rite] functions have #[target_feature] and
@@ -6445,9 +6685,9 @@ pub(crate) fn normal_filter_vertical_uv_sub(
 
 /// Filter a full row of macroblocks using SIMD, with a single target_feature boundary.
 ///
-/// All `#[rite]` filter functions inline into this one target_feature region,
+/// All `#[rite]` / `#[attune]` filter functions inline into this one target_feature region,
 /// eliminating per-call dispatch overhead.
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 pub(crate) fn filter_row_simd(
     _token: archmage::X64V3Token,
     cache_y: &mut [u8],
@@ -6474,9 +6714,9 @@ pub(crate) fn filter_row_simd(
         let hev_i = i32::from(p.hev_threshold);
         let interior_i = i32::from(p.interior_limit);
 
-        // Filter across left of macroblock (horizontal filter on vertical edge)
-        if mbx > 0 {
-            if filter_type {
+        // Horizontal filters (vertical edges): MB left edge + subblock inner edges
+        if filter_type {
+            if mbx > 0 {
                 simple_h_filter16(
                     _token,
                     cache_y,
@@ -6485,7 +6725,46 @@ pub(crate) fn filter_row_simd(
                     cache_y_stride,
                     mbedge_limit_i,
                 );
-            } else {
+            }
+            if p.do_subblock_filtering {
+                for x in (4usize..16 - 1).step_by(4) {
+                    simple_h_filter16(
+                        _token,
+                        cache_y,
+                        mbx * 16 + x,
+                        extra_y_rows,
+                        cache_y_stride,
+                        sub_bedge_limit_i,
+                    );
+                }
+            }
+        } else if mbx > 0 && p.do_subblock_filtering {
+            // Fused MB-edge + inner edges: reuses transposed columns in registers
+            normal_h_filter16_mb_and_inner(
+                _token,
+                cache_y,
+                mbx * 16,
+                extra_y_rows,
+                cache_y_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+            normal_h_filter_uv_mb_and_inner(
+                _token,
+                cache_u,
+                cache_v,
+                mbx * 8,
+                extra_uv_rows,
+                cache_uv_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+        } else {
+            if mbx > 0 {
                 normal_h_filter16_edge(
                     _token,
                     cache_y,
@@ -6508,23 +6787,7 @@ pub(crate) fn filter_row_simd(
                     mbedge_limit_i,
                 );
             }
-        }
-
-        // Filter across vertical subblocks
-        if p.do_subblock_filtering {
-            if filter_type {
-                for x in (4usize..16 - 1).step_by(4) {
-                    simple_h_filter16(
-                        _token,
-                        cache_y,
-                        mbx * 16 + x,
-                        extra_y_rows,
-                        cache_y_stride,
-                        sub_bedge_limit_i,
-                    );
-                }
-            } else {
-                // Use fused 3-edge horizontal filter for luma subblocks
+            if p.do_subblock_filtering {
                 normal_h_filter16i(
                     _token,
                     cache_y,
@@ -6549,12 +6812,45 @@ pub(crate) fn filter_row_simd(
             }
         }
 
-        // Filter across top of macroblock (vertical filter on horizontal edge)
-        if mby > 0 {
-            if filter_type {
+        // Vertical filters (horizontal edges): MB top edge + subblock inner edges
+        if filter_type {
+            if mby > 0 {
                 let point = extra_y_rows * cache_y_stride + mbx * 16;
                 simple_v_filter16(_token, cache_y, point, cache_y_stride, mbedge_limit_i);
-            } else {
+            }
+            if p.do_subblock_filtering {
+                for y in (4usize..16 - 1).step_by(4) {
+                    let point = (extra_y_rows + y) * cache_y_stride + mbx * 16;
+                    simple_v_filter16(_token, cache_y, point, cache_y_stride, sub_bedge_limit_i);
+                }
+            }
+        } else if mby > 0 && p.do_subblock_filtering {
+            // Fused MB-edge + inner edges: keeps rows in registers across y = 0,4,8,12
+            let point_y = extra_y_rows * cache_y_stride + mbx * 16;
+            normal_v_filter16_mb_and_inner(
+                _token,
+                cache_y,
+                point_y,
+                cache_y_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+            let point_uv = extra_uv_rows * cache_uv_stride + mbx * 8;
+            normal_v_filter_uv_mb_and_inner(
+                _token,
+                cache_u,
+                cache_v,
+                point_uv,
+                cache_uv_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+        } else {
+            if mby > 0 {
                 let point_y = extra_y_rows * cache_y_stride + mbx * 16;
                 normal_v_filter16_edge(
                     _token,
@@ -6577,28 +6873,17 @@ pub(crate) fn filter_row_simd(
                     mbedge_limit_i,
                 );
             }
-        }
-
-        // Filter across horizontal subblock edges
-        if p.do_subblock_filtering {
-            if filter_type {
-                for y in (4usize..16 - 1).step_by(4) {
-                    let point = (extra_y_rows + y) * cache_y_stride + mbx * 16;
-                    simple_v_filter16(_token, cache_y, point, cache_y_stride, sub_bedge_limit_i);
-                }
-            } else {
-                for y in (4usize..16 - 3).step_by(4) {
-                    let point = (extra_y_rows + y) * cache_y_stride + mbx * 16;
-                    normal_v_filter16_inner(
-                        _token,
-                        cache_y,
-                        point,
-                        cache_y_stride,
-                        hev_i,
-                        interior_i,
-                        sub_bedge_limit_i,
-                    );
-                }
+            if p.do_subblock_filtering {
+                let point_y = extra_y_rows * cache_y_stride + mbx * 16;
+                normal_v_filter16i(
+                    _token,
+                    cache_y,
+                    point_y,
+                    cache_y_stride,
+                    hev_i,
+                    interior_i,
+                    sub_bedge_limit_i,
+                );
                 let point_uv = (extra_uv_rows + 4) * cache_uv_stride + mbx * 8;
                 normal_v_filter_uv_inner(
                     _token,
@@ -6616,7 +6901,7 @@ pub(crate) fn filter_row_simd(
 }
 
 /// NEON filter row entry point.
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 pub(crate) fn filter_row_simd(
     _token: archmage::NeonToken,
     cache_y: &mut [u8],
@@ -6788,7 +7073,7 @@ pub(crate) fn filter_row_simd(
 }
 
 /// WASM SIMD128 filter row entry point.
-#[archmage::arcane]
+#[archmage::attune(wrap)]
 pub(crate) fn filter_row_simd(
     _token: archmage::Wasm128Token,
     cache_y: &mut [u8],

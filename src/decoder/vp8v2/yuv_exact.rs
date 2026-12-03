@@ -2,7 +2,7 @@
 //!
 //! Replaces the two-stage pipeline (upsample chroma → convert YUV444 → RGB)
 //! with a single pass that keeps everything in registers. Uses archmage SIMD
-//! with `incant!` dispatch across V3 (AVX2+FMA), NEON, and WASM128 tiers.
+//! with `attuned!` dispatch across V3 (AVX2+FMA), NEON, and WASM128 tiers.
 //!
 //! ## Exact math
 //!
@@ -29,6 +29,55 @@ use crate::decoder::yuv::{get_fancy_chroma_value, yuv_to_b, yuv_to_g, yuv_to_r};
 // Public API
 // ============================================================================
 
+/// Target pixel layout for direct VP8 YUV→RGB/RGBA conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputFormat {
+    Rgb,
+    Rgba,
+    Bgr,
+    Bgra,
+    Argb,
+}
+
+impl OutputFormat {
+    #[inline(always)]
+    pub(crate) const fn bpp(self) -> usize {
+        match self {
+            Self::Rgb | Self::Bgr => 3,
+            Self::Rgba | Self::Bgra | Self::Argb => 4,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn alpha_offset(self) -> Option<usize> {
+        match self {
+            Self::Rgb | Self::Bgr => None,
+            Self::Rgba | Self::Bgra => Some(3),
+            Self::Argb => Some(0),
+        }
+    }
+}
+
+/// Apply channel swizzle in-place on a single decoded RGB/RGBA row when the
+/// requested output format is BGR, BGRA, or ARGB.
+#[inline(always)]
+fn swizzle_row_inplace(row: &mut [u8], format: OutputFormat) {
+    match format {
+        OutputFormat::Rgb | OutputFormat::Rgba => {}
+        OutputFormat::Bgr => {
+            for px in row.as_chunks_mut::<3>().0 {
+                px.swap(0, 2);
+            }
+        }
+        OutputFormat::Bgra => {
+            let _ = crate::packed_pixels::rgba_to_bgra_inplace(row);
+        }
+        OutputFormat::Argb => {
+            let _ = crate::packed_pixels::rgba_to_argb_inplace(row);
+        }
+    }
+}
+
 /// Convert full-frame YUV420 (with fancy chroma upsampling) to RGB or RGBA,
 /// bit-exact with libwebp. `bpp` must be 3 (RGB) or 4 (RGBA).
 ///
@@ -39,6 +88,7 @@ use crate::decoder::yuv::{get_fancy_chroma_value, yuv_to_b, yuv_to_g, yuv_to_r};
 /// - `ubuf`/`vbuf` have `uv_stride * (mbheight * 8 + 1)` bytes
 ///
 /// `output` is resized to `width * height * bpp`.
+#[cfg_attr(not(any(test, feature = "_dev")), allow(dead_code))]
 pub(crate) fn yuv420_to_rgb_exact(
     ybuf: &[u8],
     ubuf: &[u8],
@@ -52,32 +102,69 @@ pub(crate) fn yuv420_to_rgb_exact(
 ) {
     debug_assert!(bpp == 3 || bpp == 4);
     output.resize(width * height * bpp, 0);
+    let format = if bpp == 4 {
+        OutputFormat::Rgba
+    } else {
+        OutputFormat::Rgb
+    };
+    yuv420_to_slice_exact(
+        ybuf,
+        ubuf,
+        vbuf,
+        width,
+        height,
+        y_stride,
+        uv_stride,
+        output,
+        width * bpp,
+        format,
+    );
+}
 
+/// Convert full-frame YUV420 (with fancy chroma upsampling) directly into a
+/// caller-provided strided slice, bit-exact with libwebp.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn yuv420_to_slice_exact(
+    ybuf: &[u8],
+    ubuf: &[u8],
+    vbuf: &[u8],
+    width: usize,
+    height: usize,
+    y_stride: usize,
+    uv_stride: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    format: OutputFormat,
+) {
     if height == 0 || width == 0 {
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = archmage::X64V3Token::summon() {
+        x86_impl::yuv420_to_slice_v3(
+            token, ybuf, ubuf, vbuf, width, height, y_stride, uv_stride, output, dst_stride, format,
+        );
+        return;
+    }
+
+    let bpp = format.bpp();
+    let row_bytes = width * bpp;
     let chroma_width = (width + 1) / 2;
 
     // First row: only one chroma row (mirror top = bottom)
-    fill_1uv_row(
-        &mut output[..width * bpp],
-        &ybuf[..width],
-        &ubuf[..chroma_width],
-        &vbuf[..chroma_width],
-        bpp,
-    );
+    {
+        let dst_row = &mut output[..row_bytes];
+        fill_1uv_row(
+            dst_row,
+            &ybuf[..width],
+            &ubuf[..chroma_width],
+            &vbuf[..chroma_width],
+            bpp,
+        );
+        swizzle_row_inplace(dst_row, format);
+    }
 
-    // Interior: process pairs of Y rows sharing two adjacent chroma rows.
-    // Y row 1,2 share chroma rows 0,1. Y row 3,4 share chroma rows 1,2. Etc.
-    // For Y row at index r:
-    //   chroma_near = chroma row (r / 2)
-    //   chroma_far  = chroma row ((r + 1) / 2) for odd r, ((r - 1) / 2) for even r
-    //
-    // Matching the existing fill_rgb_buffer_fancy pattern:
-    //   Pairs of Y rows are iterated. For each pair (y_row_1, y_row_2):
-    //     y_row_1 uses u_row_1=near, u_row_2=far
-    //     y_row_2 uses u_row_2=near, u_row_1=far  (swapped)
     let mut y_row_idx = 1;
     let mut uv_row_idx = 0;
 
@@ -86,8 +173,8 @@ pub(crate) fn yuv420_to_rgb_exact(
         let y1_start = (y_row_idx + 1) * y_stride;
         let uv0_start = uv_row_idx * uv_stride;
         let uv1_start = (uv_row_idx + 1) * uv_stride;
-        let rgb0_start = y_row_idx * width * bpp;
-        let rgb1_start = (y_row_idx + 1) * width * bpp;
+        let rgb0_start = y_row_idx * dst_stride;
+        let rgb1_start = (y_row_idx + 1) * dst_stride;
 
         let y_row_0 = &ybuf[y0_start..y0_start + width];
         let y_row_1 = &ybuf[y1_start..y1_start + width];
@@ -96,33 +183,16 @@ pub(crate) fn yuv420_to_rgb_exact(
         let v_near = &vbuf[uv0_start..uv0_start + chroma_width];
         let v_far = &vbuf[uv1_start..uv1_start + chroma_width];
 
-        // First Y row of pair: near=top chroma, far=bottom chroma
-        incant!(
-            fill_2uv_row(
-                &mut output[rgb0_start..rgb0_start + width * bpp],
-                y_row_0,
-                u_near,
-                u_far,
-                v_near,
-                v_far,
-                bpp,
-            ),
-            [v3, neon, wasm128, scalar]
-        );
-
-        // Second Y row of pair: near=bottom chroma, far=top chroma (swapped)
-        incant!(
-            fill_2uv_row(
-                &mut output[rgb1_start..rgb1_start + width * bpp],
-                y_row_1,
-                u_far,
-                u_near,
-                v_far,
-                v_near,
-                bpp,
-            ),
-            [v3, neon, wasm128, scalar]
-        );
+        {
+            let dst0 = &mut output[rgb0_start..rgb0_start + row_bytes];
+            fill_2uv_dispatch(dst0, y_row_0, u_near, u_far, v_near, v_far, bpp);
+            swizzle_row_inplace(dst0, format);
+        }
+        {
+            let dst1 = &mut output[rgb1_start..rgb1_start + row_bytes];
+            fill_2uv_dispatch(dst1, y_row_1, u_far, u_near, v_far, v_near, bpp);
+            swizzle_row_inplace(dst1, format);
+        }
 
         y_row_idx += 2;
         uv_row_idx += 1;
@@ -132,25 +202,23 @@ pub(crate) fn yuv420_to_rgb_exact(
     if y_row_idx < height {
         let y_start = y_row_idx * y_stride;
         let uv_start = uv_row_idx * uv_stride;
-        let rgb_start = y_row_idx * width * bpp;
+        let rgb_start = y_row_idx * dst_stride;
+        let dst_row = &mut output[rgb_start..rgb_start + row_bytes];
 
         fill_1uv_row(
-            &mut output[rgb_start..rgb_start + width * bpp],
+            dst_row,
             &ybuf[y_start..y_start + width],
             &ubuf[uv_start..uv_start + chroma_width],
             &vbuf[uv_start..uv_start + chroma_width],
             bpp,
         );
+        swizzle_row_inplace(dst_row, format);
     }
 }
 
-/// Convert full-frame YUV420 to RGB or RGBA with point-sampled chroma: pixel
-/// (x, y) uses chroma sample (x/2, y/2). Matches libwebp's `EmitSampledRGB`
-/// (`WebPSamplerProcessPlane` + `YuvTo{Rgb,Rgba}Row`), i.e. `no_fancy_upsampling`.
-///
-/// `output` is resized to `width * height * bpp`.
+/// Convert full-frame YUV420 to point-sampled pixels directly into a strided slice.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn yuv420_to_rgb_sampled(
+pub(crate) fn yuv420_to_slice_sampled(
     ybuf: &[u8],
     ubuf: &[u8],
     vbuf: &[u8],
@@ -158,16 +226,18 @@ pub(crate) fn yuv420_to_rgb_sampled(
     height: usize,
     y_stride: usize,
     uv_stride: usize,
-    output: &mut Vec<u8>,
-    bpp: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    format: OutputFormat,
 ) {
-    debug_assert!(bpp == 3 || bpp == 4);
-    output.resize(width * height * bpp, 0);
     if height == 0 || width == 0 {
         return;
     }
+    let bpp = format.bpp();
+    let row_bytes = width * bpp;
     let chroma_width = (width + 1) / 2;
-    for (y, out_row) in output.chunks_exact_mut(width * bpp).enumerate() {
+    for y in 0..height {
+        let out_row = &mut output[y * dst_stride..y * dst_stride + row_bytes];
         let y_row = &ybuf[y * y_stride..][..width];
         let uv_off = (y / 2) * uv_stride;
         let u_row = &ubuf[uv_off..][..chroma_width];
@@ -175,6 +245,7 @@ pub(crate) fn yuv420_to_rgb_sampled(
         for (x, (dst, &luma)) in out_row.chunks_exact_mut(bpp).zip(y_row).enumerate() {
             write_pixel(dst, luma, u_row[x / 2], v_row[x / 2]);
         }
+        swizzle_row_inplace(out_row, format);
     }
 }
 
@@ -197,7 +268,7 @@ pub(crate) fn yuv420_to_rgb_sampled(
 ///   previous MB row's cache, used as the "far" chroma reference for the first
 ///   even Y row at the MB boundary
 #[allow(clippy::too_many_arguments)]
-pub(super) fn convert_cache_rows_to_rgb(
+pub(super) fn convert_cache_rows_to_slice(
     cache_y: &[u8],
     cache_u: &[u8],
     cache_v: &[u8],
@@ -209,15 +280,40 @@ pub(super) fn convert_cache_rows_to_rgb(
     width: usize,
     height: usize,
     output: &mut [u8],
-    bpp: usize,
+    dst_stride: usize,
+    format: OutputFormat,
     prev_last_u_row: &[u8],
     prev_last_v_row: &[u8],
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = archmage::X64V3Token::summon() {
+        x86_impl::convert_cache_rows_v3(
+            token,
+            cache_y,
+            cache_u,
+            cache_v,
+            cache_y_stride,
+            cache_uv_stride,
+            extra_y_rows,
+            mby,
+            mbheight,
+            width,
+            height,
+            output,
+            dst_stride,
+            format,
+            prev_last_u_row,
+            prev_last_v_row,
+        );
+        return;
+    }
+
+    let bpp = format.bpp();
+    let row_bytes = width * bpp;
     let extra_uv_rows = extra_y_rows / 2;
     let is_first_row = mby == 0;
     let is_last_row = mby == mbheight - 1;
 
-    // Determine which cache rows to output and their full-image Y row positions.
     let (src_y_start, num_y_rows, dst_img_y_row) = if is_first_row && is_last_row {
         (extra_y_rows, 16usize, 0usize)
     } else if is_first_row {
@@ -229,50 +325,31 @@ pub(super) fn convert_cache_rows_to_rgb(
     };
 
     let chroma_width = (width + 1) / 2;
-
-    // Clamp num_y_rows to not exceed the image height
     let num_y_rows = num_y_rows.min(height - dst_img_y_row);
 
-    // The first image UV row stored in the cache at row 0.
-    // For mby=0: the extra rows are 128-initialized (not real data), so
-    //   image UV row 0 starts at cache UV row extra_uv_rows.
-    //   Cache row 0 doesn't correspond to a real image UV row.
-    // For mby>0: after rotate_extra_rows, cache UV row 0 =
-    //   image UV row (mby * 8 - extra_uv_rows).
     let first_cache_img_uv = if is_first_row {
-        // For first MB row, only rows starting at extra_uv_rows are real
-        // image data. Map cache_uv_row = extra_uv_rows -> image UV 0.
         0isize - extra_uv_rows as isize
     } else {
         (mby * 8 - extra_uv_rows) as isize
     };
 
-    // Process each visible Y row
     for i in 0..num_y_rows {
         let cache_y_row = src_y_start + i;
         let img_y_row = dst_img_y_row + i;
-        let rgb_offset = img_y_row * width * bpp;
+        let rgb_offset = img_y_row * dst_stride;
 
         let y_start = cache_y_row * cache_y_stride;
         let y_row = &cache_y[y_start..y_start + width];
-        let rgb_row = &mut output[rgb_offset..rgb_offset + width * bpp];
+        let rgb_row = &mut output[rgb_offset..rgb_offset + row_bytes];
 
-        // Map image UV row to cache UV row:
-        // cache_uv_row = img_uv_row - first_cache_img_uv
-        // img_y_row fits in isize (max 16383, well below isize::MAX).
         let img_uv_row = (img_y_row / 2) as isize;
         let cache_uv_row_signed = img_uv_row - first_cache_img_uv;
         debug_assert!(cache_uv_row_signed >= 0, "cache UV row underflow");
         let cache_uv_row = cache_uv_row_signed as usize;
 
-        // The full-frame fancy upsampler uses 1-UV mode (mirror) for:
-        //   - Y row 0 (always)
-        //   - The last Y row only when height is even (the unpaired remainder)
-        // All other rows use 2-UV mode (fancy interpolation between adjacent chroma rows).
         let use_1uv = img_y_row == 0 || (img_y_row == height - 1 && height % 2 == 0);
 
         if use_1uv {
-            // Edge row: single chroma row (mirrored)
             let uv_start = cache_uv_row * cache_uv_stride;
             fill_1uv_row(
                 rgb_row,
@@ -282,8 +359,6 @@ pub(super) fn convert_cache_rows_to_rgb(
                 bpp,
             );
         } else if img_y_row % 2 == 1 {
-            // Odd Y row: near = UV[y/2], far = UV[y/2 + 1]
-            // Both are forward in the cache, always available.
             let near_start = cache_uv_row * cache_uv_stride;
             let far_start = (cache_uv_row + 1) * cache_uv_stride;
 
@@ -297,17 +372,11 @@ pub(super) fn convert_cache_rows_to_rgb(
                 bpp,
             );
         } else {
-            // Even Y row (>0, not last): near = UV[y/2], far = UV[y/2 - 1]
             let near_start = cache_uv_row * cache_uv_stride;
-
-            // Check if the "far" UV row is before the cache start.
-            // This happens at MB row boundaries where the previous MB row's
-            // last visible UV row has been rotated out.
             let img_far_uv = img_uv_row - 1;
             let cache_far_uv = img_far_uv - first_cache_img_uv;
 
             if cache_far_uv < 0 {
-                // Far UV row is from the previous MB row — use saved boundary data
                 fill_2uv_dispatch(
                     rgb_row,
                     y_row,
@@ -318,7 +387,6 @@ pub(super) fn convert_cache_rows_to_rgb(
                     bpp,
                 );
             } else {
-                // cache_far_uv >= 0 is guaranteed by the if/else above.
                 debug_assert!(cache_far_uv >= 0);
                 let far_start = cache_far_uv as usize * cache_uv_stride;
                 fill_2uv_dispatch(
@@ -332,6 +400,7 @@ pub(super) fn convert_cache_rows_to_rgb(
                 );
             }
         }
+        swizzle_row_inplace(rgb_row, format);
     }
 }
 
@@ -349,9 +418,9 @@ fn fill_2uv_dispatch(
     if bpp == 3 {
         crate::decoder::yuv_fused::fused_row_2uv(rgb_row, y_row, u_near, u_far, v_near, v_far);
     } else {
-        incant!(
+        attuned!(
             fill_2uv_row(rgb_row, y_row, u_near, u_far, v_near, v_far, bpp),
-            [v3, neon, wasm128, scalar]
+            [_v3, _neon, _wasm128, _scalar]
         );
     }
 }
@@ -433,7 +502,7 @@ pub(crate) fn convert_cache_rows_to_strip(
         } else if img_y_row % 2 == 1 {
             let near_start = cache_uv_row * cache_uv_stride;
             let far_start = (cache_uv_row + 1) * cache_uv_stride;
-            incant!(
+            attuned!(
                 fill_2uv_row(
                     rgb_row,
                     y_row,
@@ -443,7 +512,7 @@ pub(crate) fn convert_cache_rows_to_strip(
                     &cache_v[far_start..far_start + chroma_width],
                     bpp,
                 ),
-                [v3, neon, wasm128, scalar]
+                [_v3, _neon, _wasm128, _scalar]
             );
         } else {
             let near_start = cache_uv_row * cache_uv_stride;
@@ -451,7 +520,7 @@ pub(crate) fn convert_cache_rows_to_strip(
             let cache_far_uv = img_far_uv - first_cache_img_uv;
 
             if cache_far_uv < 0 {
-                incant!(
+                attuned!(
                     fill_2uv_row(
                         rgb_row,
                         y_row,
@@ -461,12 +530,12 @@ pub(crate) fn convert_cache_rows_to_strip(
                         &prev_last_v_row[..chroma_width],
                         bpp,
                     ),
-                    [v3, neon, wasm128, scalar]
+                    [_v3, _neon, _wasm128, _scalar]
                 );
             } else {
                 debug_assert!(cache_far_uv >= 0);
                 let far_start = cache_far_uv as usize * cache_uv_stride;
-                incant!(
+                attuned!(
                     fill_2uv_row(
                         rgb_row,
                         y_row,
@@ -476,7 +545,7 @@ pub(crate) fn convert_cache_rows_to_strip(
                         &cache_v[far_start..far_start + chroma_width],
                         bpp,
                     ),
-                    [v3, neon, wasm128, scalar]
+                    [_v3, _neon, _wasm128, _scalar]
                 );
             }
         }
@@ -540,7 +609,7 @@ fn fill_1uv_row(rgb: &mut [u8], y_row: &[u8], u_row: &[u8], v_row: &[u8], bpp: u
 // ============================================================================
 
 /// Scalar: process one Y row using two chroma rows (near + far).
-fn fill_2uv_row_scalar(
+fn fill_2uv_row_scalar_t(
     _token: archmage::ScalarToken,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -610,11 +679,11 @@ pub(crate) fn fill_2uv_row_generic(
 }
 
 // ============================================================================
-// x86_64 V3 (AVX2+FMA)
+// x86_64 V3 (AVX2+FMA) — 256-bit paired-row fancy upsample + direct 5-format store
 // ============================================================================
 
 #[cfg(target_arch = "x86_64")]
-fn fill_2uv_row_v3(
+fn fill_2uv_row_v3_t(
     token: archmage::X64V3Token,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -629,17 +698,197 @@ fn fill_2uv_row_v3(
 
 #[cfg(target_arch = "x86_64")]
 mod x86_impl {
+    use archmage::intrinsics::x86_64 as simd_mem;
     use archmage::prelude::*;
 
-    use archmage::intrinsics::x86_64 as simd_mem;
+    use super::OutputFormat;
+    use crate::decoder::yuv::{get_fancy_chroma_value, yuv_to_b, yuv_to_g, yuv_to_r};
 
-    use super::write_pixel;
-    use crate::decoder::yuv::get_fancy_chroma_value;
+    const FMT_RGB: u8 = 0;
+    const FMT_RGBA: u8 = 1;
+    const FMT_BGR: u8 = 2;
+    const FMT_BGRA: u8 = 3;
+    const FMT_ARGB: u8 = 4;
 
-    /// Fancy upsample 16 chroma samples: produces (diag1, diag2).
-    /// Interleave diag1/diag2 to get 32 luma-aligned chroma values.
-    #[rite(v3, import_intrinsics)]
-    fn fancy_upsample_16(a: __m128i, b: __m128i, c: __m128i, d: __m128i) -> (__m128i, __m128i) {
+    #[inline(always)]
+    const fn fmt_bpp(fmt: u8) -> usize {
+        match fmt {
+            FMT_RGB | FMT_BGR => 3,
+            _ => 4,
+        }
+    }
+
+    #[inline(always)]
+    fn write_pixel_fmt<const FMT: u8>(dst: &mut [u8], y: u8, u: u8, v: u8) {
+        let r = yuv_to_r(y, v);
+        let g = yuv_to_g(y, u, v);
+        let b = yuv_to_b(y, u);
+        match FMT {
+            FMT_RGB => {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+            }
+            FMT_RGBA => {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = 255;
+            }
+            FMT_BGR => {
+                dst[0] = b;
+                dst[1] = g;
+                dst[2] = r;
+            }
+            FMT_BGRA => {
+                dst[0] = b;
+                dst[1] = g;
+                dst[2] = r;
+                dst[3] = 255;
+            }
+            FMT_ARGB => {
+                dst[0] = 255;
+                dst[1] = r;
+                dst[2] = g;
+                dst[3] = b;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// 1-UV edge row (first or last image row), writing directly in `FMT`.
+    #[inline(always)]
+    fn fill_1uv_row_fmt<const FMT: u8>(rgb: &mut [u8], y_row: &[u8], u_row: &[u8], v_row: &[u8]) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_row.len();
+        if width == 0 {
+            return;
+        }
+
+        write_pixel_fmt::<FMT>(&mut rgb[..bpp], y_row[0], u_row[0], v_row[0]);
+
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        while yx + 1 < width && cx + 1 < u_row.len() {
+            let u = get_fancy_chroma_value(u_row[cx], u_row[cx + 1], u_row[cx], u_row[cx + 1]);
+            let v = get_fancy_chroma_value(v_row[cx], v_row[cx + 1], v_row[cx], v_row[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut rgb[yx * bpp..(yx + 1) * bpp], y_row[yx], u, v);
+
+            let u = get_fancy_chroma_value(u_row[cx + 1], u_row[cx], u_row[cx + 1], u_row[cx]);
+            let v = get_fancy_chroma_value(v_row[cx + 1], v_row[cx], v_row[cx + 1], v_row[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut rgb[(yx + 1) * bpp..(yx + 2) * bpp],
+                y_row[yx + 1],
+                u,
+                v,
+            );
+
+            yx += 2;
+            cx += 1;
+        }
+
+        if yx < width {
+            let lc = u_row.len() - 1;
+            write_pixel_fmt::<FMT>(
+                &mut rgb[yx * bpp..(yx + 1) * bpp],
+                y_row[yx],
+                u_row[lc],
+                v_row[lc],
+            );
+        }
+    }
+
+    /// AVX2 256-bit paired fancy upsample: 32 chroma quads → BOTH top-row `(top_d1, top_d2)`
+    /// AND bottom-row `(bot_d1, bot_d2)` in one pass (reuses `m1`, `m2` via exact symmetry).
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn fancy_upsample_32_pair_avx2(
+        a: __m256i,
+        b: __m256i,
+        c: __m256i,
+        d: __m256i,
+    ) -> (__m256i, __m256i, __m256i, __m256i) {
+        let one = _mm256_set1_epi8(1);
+        let s = _mm256_avg_epu8(a, d);
+        let t = _mm256_avg_epu8(b, c);
+        let st = _mm256_xor_si256(s, t);
+        let ad = _mm256_xor_si256(a, d);
+        let bc = _mm256_xor_si256(b, c);
+
+        let k = _mm256_sub_epi8(
+            _mm256_avg_epu8(s, t),
+            _mm256_and_si256(_mm256_or_si256(_mm256_or_si256(ad, bc), st), one),
+        );
+
+        let m1 = _mm256_sub_epi8(
+            _mm256_avg_epu8(k, t),
+            _mm256_and_si256(
+                _mm256_or_si256(_mm256_and_si256(bc, st), _mm256_xor_si256(k, t)),
+                one,
+            ),
+        );
+
+        let m2 = _mm256_sub_epi8(
+            _mm256_avg_epu8(k, s),
+            _mm256_and_si256(
+                _mm256_or_si256(_mm256_and_si256(ad, st), _mm256_xor_si256(k, s)),
+                one,
+            ),
+        );
+
+        let top_d1 = _mm256_avg_epu8(a, m1);
+        let top_d2 = _mm256_avg_epu8(b, m2);
+        let bot_d1 = _mm256_avg_epu8(c, m2);
+        let bot_d2 = _mm256_avg_epu8(d, m1);
+        (top_d1, top_d2, bot_d1, bot_d2)
+    }
+
+    /// AVX2 256-bit single-row fancy upsample: 32 chroma quads → `(diag1, diag2)`.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn fancy_upsample_32_single_avx2(
+        a: __m256i,
+        b: __m256i,
+        c: __m256i,
+        d: __m256i,
+    ) -> (__m256i, __m256i) {
+        let one = _mm256_set1_epi8(1);
+        let s = _mm256_avg_epu8(a, d);
+        let t = _mm256_avg_epu8(b, c);
+        let st = _mm256_xor_si256(s, t);
+        let ad = _mm256_xor_si256(a, d);
+        let bc = _mm256_xor_si256(b, c);
+
+        let k = _mm256_sub_epi8(
+            _mm256_avg_epu8(s, t),
+            _mm256_and_si256(_mm256_or_si256(_mm256_or_si256(ad, bc), st), one),
+        );
+
+        let m1 = _mm256_sub_epi8(
+            _mm256_avg_epu8(k, t),
+            _mm256_and_si256(
+                _mm256_or_si256(_mm256_and_si256(bc, st), _mm256_xor_si256(k, t)),
+                one,
+            ),
+        );
+
+        let m2 = _mm256_sub_epi8(
+            _mm256_avg_epu8(k, s),
+            _mm256_and_si256(
+                _mm256_or_si256(_mm256_and_si256(ad, st), _mm256_xor_si256(k, s)),
+                one,
+            ),
+        );
+
+        (_mm256_avg_epu8(a, m1), _mm256_avg_epu8(b, m2))
+    }
+
+    /// 128-bit paired fancy upsample: 16 chroma quads → top `(t1, t2)` and bottom `(b1, b2)`.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn fancy_upsample_16_pair_sse2(
+        a: __m128i,
+        b: __m128i,
+        c: __m128i,
+        d: __m128i,
+    ) -> (__m128i, __m128i, __m128i, __m128i) {
         let one = _mm_set1_epi8(1);
         let s = _mm_avg_epu8(a, d);
         let t = _mm_avg_epu8(b, c);
@@ -647,344 +896,891 @@ mod x86_impl {
         let ad = _mm_xor_si128(a, d);
         let bc = _mm_xor_si128(b, c);
 
-        let t1 = _mm_or_si128(ad, bc);
-        let t2 = _mm_or_si128(t1, st);
-        let t3 = _mm_and_si128(t2, one);
-        let t4 = _mm_avg_epu8(s, t);
-        let k = _mm_sub_epi8(t4, t3);
+        let k = _mm_sub_epi8(
+            _mm_avg_epu8(s, t),
+            _mm_and_si128(_mm_or_si128(_mm_or_si128(ad, bc), st), one),
+        );
 
-        // m1 = (k + t + 1) / 2 - (((b^c) & (s^t)) | (k^t)) & 1
-        let tmp0 = _mm_avg_epu8(k, t);
-        let tmp1 = _mm_and_si128(bc, st);
-        let tmp2 = _mm_xor_si128(k, t);
-        let tmp3 = _mm_or_si128(tmp1, tmp2);
-        let tmp4 = _mm_and_si128(tmp3, one);
-        let m1 = _mm_sub_epi8(tmp0, tmp4);
+        let m1 = _mm_sub_epi8(
+            _mm_avg_epu8(k, t),
+            _mm_and_si128(
+                _mm_or_si128(_mm_and_si128(bc, st), _mm_xor_si128(k, t)),
+                one,
+            ),
+        );
 
-        // m2 = (k + s + 1) / 2 - (((a^d) & (s^t)) | (k^s)) & 1
-        let tmp0 = _mm_avg_epu8(k, s);
-        let tmp1 = _mm_and_si128(ad, st);
-        let tmp2 = _mm_xor_si128(k, s);
-        let tmp3 = _mm_or_si128(tmp1, tmp2);
-        let tmp4 = _mm_and_si128(tmp3, one);
-        let m2 = _mm_sub_epi8(tmp0, tmp4);
+        let m2 = _mm_sub_epi8(
+            _mm_avg_epu8(k, s),
+            _mm_and_si128(
+                _mm_or_si128(_mm_and_si128(ad, st), _mm_xor_si128(k, s)),
+                one,
+            ),
+        );
 
-        let diag1 = _mm_avg_epu8(a, m1);
-        let diag2 = _mm_avg_epu8(b, m2);
-        (diag1, diag2)
+        (
+            _mm_avg_epu8(a, m1),
+            _mm_avg_epu8(b, m2),
+            _mm_avg_epu8(c, m2),
+            _mm_avg_epu8(d, m1),
+        )
     }
 
-    /// Convert 8 YUV444 pixels to (R, G, B) as signed i16.
-    /// Input values are u8 zero-extended into the high byte of each i16 lane
-    /// (i.e. `_mm_unpacklo_epi8(zero, val)`).
-    #[rite(v3, import_intrinsics)]
-    fn yuv_to_rgb_8(y: __m128i, u: __m128i, v: __m128i) -> (__m128i, __m128i, __m128i) {
-        let k19077 = _mm_set1_epi16(19077);
-        let k26149 = _mm_set1_epi16(26149);
-        let k14234 = _mm_set1_epi16(14234);
-        let k33050 = _mm_set1_epi16(33050u16 as i16);
-        let k17685 = _mm_set1_epi16(17685);
-        let k6419 = _mm_set1_epi16(6419);
-        let k13320 = _mm_set1_epi16(13320);
-        let k8708 = _mm_set1_epi16(8708);
+    /// Convert 16 YUV444 pixels (u8 in high byte of each u16 lane) → (R, G, B) i16x16.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn yuv_to_rgb_16_avx2(y: __m256i, u: __m256i, v: __m256i) -> (__m256i, __m256i, __m256i) {
+        let k19077 = _mm256_set1_epi16(19077);
+        let k26149 = _mm256_set1_epi16(26149);
+        let k14234 = _mm256_set1_epi16(14234);
+        let k33050 = _mm256_set1_epi16(33050u16 as i16);
+        let k17685 = _mm256_set1_epi16(17685);
+        let k6419 = _mm256_set1_epi16(6419);
+        let k13320 = _mm256_set1_epi16(13320);
+        let k8708 = _mm256_set1_epi16(8708);
 
-        let y1 = _mm_mulhi_epu16(y, k19077);
+        let y1 = _mm256_mulhi_epu16(y, k19077);
 
-        // R = (Y1 + V*26149 - 14234) >> 6
-        let r0 = _mm_mulhi_epu16(v, k26149);
-        let r1 = _mm_sub_epi16(y1, k14234);
-        let r2 = _mm_add_epi16(r1, r0);
-        let r = _mm_srai_epi16(r2, 6);
+        let r0 = _mm256_mulhi_epu16(v, k26149);
+        let r1 = _mm256_sub_epi16(y1, k14234);
+        let r2 = _mm256_add_epi16(r1, r0);
+        let r = _mm256_srai_epi16(r2, 6);
 
-        // G = (Y1 - U*6419 - V*13320 + 8708) >> 6
-        let g0 = _mm_mulhi_epu16(u, k6419);
-        let g1 = _mm_mulhi_epu16(v, k13320);
-        let g2 = _mm_add_epi16(y1, k8708);
-        let g3 = _mm_add_epi16(g0, g1);
-        let g4 = _mm_sub_epi16(g2, g3);
-        let g = _mm_srai_epi16(g4, 6);
+        let g0 = _mm256_mulhi_epu16(u, k6419);
+        let g1 = _mm256_mulhi_epu16(v, k13320);
+        let g2 = _mm256_add_epi16(y1, k8708);
+        let g3 = _mm256_add_epi16(g0, g1);
+        let g4 = _mm256_sub_epi16(g2, g3);
+        let g = _mm256_srai_epi16(g4, 6);
 
-        // B = (Y1 + U*33050 - 17685) >> 6
-        // 33050 > 32767 so use unsigned saturating add/sub
-        let b0 = _mm_mulhi_epu16(u, k33050);
-        let b1 = _mm_adds_epu16(b0, y1);
-        let b2 = _mm_subs_epu16(b1, k17685);
-        let b = _mm_srli_epi16(b2, 6);
+        let b0 = _mm256_mulhi_epu16(u, k33050);
+        let b1 = _mm256_adds_epu16(b0, y1);
+        let b2 = _mm256_subs_epu16(b1, k17685);
+        let b = _mm256_srli_epi16(b2, 6);
 
         (r, g, b)
     }
 
-    /// Interleave planar R,G,B → packed 24-bit RGB (libwebp VP8PlanarTo24b).
-    macro_rules! planar_to_24b_step {
-        ($in0:expr, $in1:expr, $in2:expr, $in3:expr, $in4:expr, $in5:expr,
-         $out0:expr, $out1:expr, $out2:expr, $out3:expr, $out4:expr, $out5:expr) => {
-            let v_mask = _mm_set1_epi16(0x00ff);
-            $out0 = _mm_packus_epi16(_mm_and_si128($in0, v_mask), _mm_and_si128($in1, v_mask));
-            $out1 = _mm_packus_epi16(_mm_and_si128($in2, v_mask), _mm_and_si128($in3, v_mask));
-            $out2 = _mm_packus_epi16(_mm_and_si128($in4, v_mask), _mm_and_si128($in5, v_mask));
-            $out3 = _mm_packus_epi16(_mm_srli_epi16($in0, 8), _mm_srli_epi16($in1, 8));
-            $out4 = _mm_packus_epi16(_mm_srli_epi16($in2, 8), _mm_srli_epi16($in3, 8));
-            $out5 = _mm_packus_epi16(_mm_srli_epi16($in4, 8), _mm_srli_epi16($in5, 8));
+    /// Pack 3 channels (16 pixels per 128-bit lane) → 48 bytes per lane via `vpshufb`.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn store_3ch_32_split_avx2(
+        c0: __m256i,
+        c1: __m256i,
+        c2: __m256i,
+        out_lo: &mut [u8; 48],
+        out_hi: &mut [u8; 48],
+    ) {
+        let m0_c0 = _mm256_setr_epi8(
+            0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1, 5, //
+            0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1, 5,
+        );
+        let m0_c1 = _mm256_setr_epi8(
+            -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1, //
+            -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, -1,
+        );
+        let m0_c2 = _mm256_setr_epi8(
+            -1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1, //
+            -1, -1, 0, -1, -1, 1, -1, -1, 2, -1, -1, 3, -1, -1, 4, -1,
+        );
+        let v0 = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(c0, m0_c0),
+                _mm256_shuffle_epi8(c1, m0_c1),
+            ),
+            _mm256_shuffle_epi8(c2, m0_c2),
+        );
+
+        let m1_c0 = _mm256_setr_epi8(
+            -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10, -1, //
+            -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10, -1,
+        );
+        let m1_c1 = _mm256_setr_epi8(
+            5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10, //
+            5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, 10,
+        );
+        let m1_c2 = _mm256_setr_epi8(
+            -1, 5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1, //
+            -1, 5, -1, -1, 6, -1, -1, 7, -1, -1, 8, -1, -1, 9, -1, -1,
+        );
+        let v1 = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(c0, m1_c0),
+                _mm256_shuffle_epi8(c1, m1_c1),
+            ),
+            _mm256_shuffle_epi8(c2, m1_c2),
+        );
+
+        let m2_c0 = _mm256_setr_epi8(
+            -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1, -1, //
+            -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1, -1,
+        );
+        let m2_c1 = _mm256_setr_epi8(
+            -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1, //
+            -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, -1,
+        );
+        let m2_c2 = _mm256_setr_epi8(
+            10, -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15, //
+            10, -1, -1, 11, -1, -1, 12, -1, -1, 13, -1, -1, 14, -1, -1, 15,
+        );
+        let v2 = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(c0, m2_c0),
+                _mm256_shuffle_epi8(c1, m2_c1),
+            ),
+            _mm256_shuffle_epi8(c2, m2_c2),
+        );
+
+        simd_mem::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut out_lo[0..16]).unwrap(),
+            _mm256_castsi256_si128(v0),
+        );
+        simd_mem::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut out_lo[16..32]).unwrap(),
+            _mm256_castsi256_si128(v1),
+        );
+        simd_mem::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut out_lo[32..48]).unwrap(),
+            _mm256_castsi256_si128(v2),
+        );
+
+        simd_mem::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut out_hi[0..16]).unwrap(),
+            _mm256_extracti128_si256::<1>(v0),
+        );
+        simd_mem::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut out_hi[16..32]).unwrap(),
+            _mm256_extracti128_si256::<1>(v1),
+        );
+        simd_mem::_mm_storeu_si128(
+            <&mut [u8; 16]>::try_from(&mut out_hi[32..48]).unwrap(),
+            _mm256_extracti128_si256::<1>(v2),
+        );
+    }
+
+    /// Pack 4 channels (16 pixels per 128-bit lane) → 64 bytes per lane via 256-bit stores.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn store_4ch_32_split_avx2(
+        c0: __m256i,
+        c1: __m256i,
+        c2: __m256i,
+        c3: __m256i,
+        out_lo: &mut [u8; 64],
+        out_hi: &mut [u8; 64],
+    ) {
+        let c01_lo = _mm256_unpacklo_epi8(c0, c1);
+        let c01_hi = _mm256_unpackhi_epi8(c0, c1);
+        let c23_lo = _mm256_unpacklo_epi8(c2, c3);
+        let c23_hi = _mm256_unpackhi_epi8(c2, c3);
+
+        let p0 = _mm256_unpacklo_epi16(c01_lo, c23_lo);
+        let p1 = _mm256_unpackhi_epi16(c01_lo, c23_lo);
+        let p2 = _mm256_unpacklo_epi16(c01_hi, c23_hi);
+        let p3 = _mm256_unpackhi_epi16(c01_hi, c23_hi);
+
+        let lo0 = _mm256_permute2x128_si256::<0x20>(p0, p1);
+        let lo1 = _mm256_permute2x128_si256::<0x20>(p2, p3);
+        let hi0 = _mm256_permute2x128_si256::<0x31>(p0, p1);
+        let hi1 = _mm256_permute2x128_si256::<0x31>(p2, p3);
+
+        simd_mem::_mm256_storeu_si256(<&mut [u8; 32]>::try_from(&mut out_lo[0..32]).unwrap(), lo0);
+        simd_mem::_mm256_storeu_si256(<&mut [u8; 32]>::try_from(&mut out_lo[32..64]).unwrap(), lo1);
+        simd_mem::_mm256_storeu_si256(<&mut [u8; 32]>::try_from(&mut out_hi[0..32]).unwrap(), hi0);
+        simd_mem::_mm256_storeu_si256(<&mut [u8; 32]>::try_from(&mut out_hi[32..64]).unwrap(), hi1);
+    }
+
+    /// Convert 32 YUV444 pixels (16 in lane 0, 16 in lane 1) and store directly in `FMT`.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn convert_and_store_32_split_avx2<const FMT: u8>(
+        y: __m256i,
+        u: __m256i,
+        v: __m256i,
+        out_lo: &mut [u8],
+        out_hi: &mut [u8],
+    ) {
+        let zero = _mm256_setzero_si256();
+        let (r0, g0, b0) = yuv_to_rgb_16_avx2(
+            _mm256_unpacklo_epi8(zero, y),
+            _mm256_unpacklo_epi8(zero, u),
+            _mm256_unpacklo_epi8(zero, v),
+        );
+        let (r1, g1, b1) = yuv_to_rgb_16_avx2(
+            _mm256_unpackhi_epi8(zero, y),
+            _mm256_unpackhi_epi8(zero, u),
+            _mm256_unpackhi_epi8(zero, v),
+        );
+        let r = _mm256_packus_epi16(r0, r1);
+        let g = _mm256_packus_epi16(g0, g1);
+        let b = _mm256_packus_epi16(b0, b1);
+
+        match FMT {
+            FMT_RGB => store_3ch_32_split_avx2(
+                r,
+                g,
+                b,
+                <&mut [u8; 48]>::try_from(out_lo).unwrap(),
+                <&mut [u8; 48]>::try_from(out_hi).unwrap(),
+            ),
+            FMT_BGR => store_3ch_32_split_avx2(
+                b,
+                g,
+                r,
+                <&mut [u8; 48]>::try_from(out_lo).unwrap(),
+                <&mut [u8; 48]>::try_from(out_hi).unwrap(),
+            ),
+            FMT_RGBA => {
+                let alpha = _mm256_set1_epi8(-1i8);
+                store_4ch_32_split_avx2(
+                    r,
+                    g,
+                    b,
+                    alpha,
+                    <&mut [u8; 64]>::try_from(out_lo).unwrap(),
+                    <&mut [u8; 64]>::try_from(out_hi).unwrap(),
+                );
+            }
+            FMT_BGRA => {
+                let alpha = _mm256_set1_epi8(-1i8);
+                store_4ch_32_split_avx2(
+                    b,
+                    g,
+                    r,
+                    alpha,
+                    <&mut [u8; 64]>::try_from(out_lo).unwrap(),
+                    <&mut [u8; 64]>::try_from(out_hi).unwrap(),
+                );
+            }
+            FMT_ARGB => {
+                let alpha = _mm256_set1_epi8(-1i8);
+                store_4ch_32_split_avx2(
+                    alpha,
+                    r,
+                    g,
+                    b,
+                    <&mut [u8; 64]>::try_from(out_lo).unwrap(),
+                    <&mut [u8; 64]>::try_from(out_hi).unwrap(),
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Emit 64 pixels for one row given already-upsampled 256-bit `(u_d1, u_d2, v_d1, v_d2)`.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn emit_64_row_avx2<const FMT: u8>(
+        y: &[u8; 64],
+        u_d1: __m256i,
+        u_d2: __m256i,
+        v_d1: __m256i,
+        v_d2: __m256i,
+        out: &mut [u8],
+    ) {
+        let u_lo = _mm256_unpacklo_epi8(u_d1, u_d2); // lane 0: 0..16, lane 1: 32..48
+        let u_hi = _mm256_unpackhi_epi8(u_d1, u_d2); // lane 0: 16..32, lane 1: 48..64
+        let v_lo = _mm256_unpacklo_epi8(v_d1, v_d2);
+        let v_hi = _mm256_unpackhi_epi8(v_d1, v_d2);
+
+        let y0 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[0..16]).unwrap());
+        let y1 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[16..32]).unwrap());
+        let y2 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[32..48]).unwrap());
+        let y3 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[48..64]).unwrap());
+        let y_lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(y0), y2);
+        let y_hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(y1), y3);
+
+        let q = 16 * fmt_bpp(FMT);
+        let (p0, rest) = out.split_at_mut(q);
+        let (p1, rest) = rest.split_at_mut(q);
+        let (p2, p3) = rest.split_at_mut(q);
+
+        convert_and_store_32_split_avx2::<FMT>(y_lo, u_lo, v_lo, p0, p2);
+        convert_and_store_32_split_avx2::<FMT>(y_hi, u_hi, v_hi, p1, p3);
+    }
+
+    /// Emit 32 pixels for one row given already-upsampled 128-bit `(u_d1, u_d2, v_d1, v_d2)`.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn emit_32_row_avx2<const FMT: u8>(
+        y: &[u8; 32],
+        u_d1: __m128i,
+        u_d2: __m128i,
+        v_d1: __m128i,
+        v_d2: __m128i,
+        out: &mut [u8],
+    ) {
+        let u = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_unpacklo_epi8(u_d1, u_d2)),
+            _mm_unpackhi_epi8(u_d1, u_d2),
+        );
+        let v = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_unpacklo_epi8(v_d1, v_d2)),
+            _mm_unpackhi_epi8(v_d1, v_d2),
+        );
+        let y_vec = simd_mem::_mm256_loadu_si256(y);
+
+        let q = 16 * fmt_bpp(FMT);
+        let (p0, p1) = out.split_at_mut(q);
+        convert_and_store_32_split_avx2::<FMT>(y_vec, u, v, p0, p1);
+    }
+
+    /// Paired-row AVX2 fancy upsample + YUV→`FMT` conversion:
+    /// `dst_top` uses `(near = top, far = bot)`, `dst_bot` uses `(near = bot, far = top)`.
+    #[attune(v3, import_intrinsics, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_2uv_pair_avx2<const FMT: u8>(
+        dst_top: &mut [u8],
+        dst_bot: &mut [u8],
+        y_top: &[u8],
+        y_bot: &[u8],
+        u_top: &[u8],
+        u_bot: &[u8],
+        v_top: &[u8],
+        v_bot: &[u8],
+    ) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_top.len();
+        let chroma_width = u_top.len();
+        if width == 0 {
+            return;
+        }
+
+        // Left edge pixel (x = 0)
+        {
+            let ut = get_fancy_chroma_value(u_top[0], u_top[0], u_bot[0], u_bot[0]);
+            let vt = get_fancy_chroma_value(v_top[0], v_top[0], v_bot[0], v_bot[0]);
+            write_pixel_fmt::<FMT>(&mut dst_top[..bpp], y_top[0], ut, vt);
+
+            let ub = get_fancy_chroma_value(u_bot[0], u_bot[0], u_top[0], u_top[0]);
+            let vb = get_fancy_chroma_value(v_bot[0], v_bot[0], v_top[0], v_top[0]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[..bpp], y_bot[0], ub, vb);
+        }
+
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        let mut off = bpp;
+        let step64 = 64 * bpp;
+        let step32 = 32 * bpp;
+
+        // 64 Y pixels × 2 rows = 128 output pixels per AVX2 iteration!
+        while yx + 64 <= width && cx + 33 <= chroma_width {
+            let ut = <&[u8; 33]>::try_from(&u_top[cx..cx + 33]).unwrap();
+            let ub = <&[u8; 33]>::try_from(&u_bot[cx..cx + 33]).unwrap();
+            let vt = <&[u8; 33]>::try_from(&v_top[cx..cx + 33]).unwrap();
+            let vb = <&[u8; 33]>::try_from(&v_bot[cx..cx + 33]).unwrap();
+
+            let (ut1, ut2, ub1, ub2) = fancy_upsample_32_pair_avx2(
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&ut[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&ut[1..33]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&ub[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&ub[1..33]).unwrap()),
+            );
+            let (vt1, vt2, vb1, vb2) = fancy_upsample_32_pair_avx2(
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vt[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vt[1..33]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vb[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vb[1..33]).unwrap()),
+            );
+
+            emit_64_row_avx2::<FMT>(
+                <&[u8; 64]>::try_from(&y_top[yx..yx + 64]).unwrap(),
+                ut1,
+                ut2,
+                vt1,
+                vt2,
+                &mut dst_top[off..off + step64],
+            );
+            emit_64_row_avx2::<FMT>(
+                <&[u8; 64]>::try_from(&y_bot[yx..yx + 64]).unwrap(),
+                ub1,
+                ub2,
+                vb1,
+                vb2,
+                &mut dst_bot[off..off + step64],
+            );
+
+            yx += 64;
+            cx += 32;
+            off += step64;
+        }
+
+        // 32 Y pixels × 2 rows tail
+        if yx + 32 <= width && cx + 17 <= chroma_width {
+            let ut = <&[u8; 17]>::try_from(&u_top[cx..cx + 17]).unwrap();
+            let ub = <&[u8; 17]>::try_from(&u_bot[cx..cx + 17]).unwrap();
+            let vt = <&[u8; 17]>::try_from(&v_top[cx..cx + 17]).unwrap();
+            let vb = <&[u8; 17]>::try_from(&v_bot[cx..cx + 17]).unwrap();
+
+            let (ut1, ut2, ub1, ub2) = fancy_upsample_16_pair_sse2(
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&ut[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&ut[1..17]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&ub[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&ub[1..17]).unwrap()),
+            );
+            let (vt1, vt2, vb1, vb2) = fancy_upsample_16_pair_sse2(
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vt[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vt[1..17]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vb[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vb[1..17]).unwrap()),
+            );
+
+            emit_32_row_avx2::<FMT>(
+                <&[u8; 32]>::try_from(&y_top[yx..yx + 32]).unwrap(),
+                ut1,
+                ut2,
+                vt1,
+                vt2,
+                &mut dst_top[off..off + step32],
+            );
+            emit_32_row_avx2::<FMT>(
+                <&[u8; 32]>::try_from(&y_bot[yx..yx + 32]).unwrap(),
+                ub1,
+                ub2,
+                vb1,
+                vb2,
+                &mut dst_bot[off..off + step32],
+            );
+
+            yx += 32;
+            cx += 16;
+            off += step32;
+        }
+
+        // Scalar remainder
+        while yx + 1 < width && cx + 1 < chroma_width {
+            let ut0 = get_fancy_chroma_value(u_top[cx], u_top[cx + 1], u_bot[cx], u_bot[cx + 1]);
+            let vt0 = get_fancy_chroma_value(v_top[cx], v_top[cx + 1], v_bot[cx], v_bot[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst_top[off..off + bpp], y_top[yx], ut0, vt0);
+
+            let ut1 = get_fancy_chroma_value(u_top[cx + 1], u_top[cx], u_bot[cx + 1], u_bot[cx]);
+            let vt1 = get_fancy_chroma_value(v_top[cx + 1], v_top[cx], v_bot[cx + 1], v_bot[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst_top[off + bpp..off + 2 * bpp],
+                y_top[yx + 1],
+                ut1,
+                vt1,
+            );
+
+            let ub0 = get_fancy_chroma_value(u_bot[cx], u_bot[cx + 1], u_top[cx], u_top[cx + 1]);
+            let vb0 = get_fancy_chroma_value(v_bot[cx], v_bot[cx + 1], v_top[cx], v_top[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[off..off + bpp], y_bot[yx], ub0, vb0);
+
+            let ub1 = get_fancy_chroma_value(u_bot[cx + 1], u_bot[cx], u_top[cx + 1], u_top[cx]);
+            let vb1 = get_fancy_chroma_value(v_bot[cx + 1], v_bot[cx], v_top[cx + 1], v_top[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst_bot[off + bpp..off + 2 * bpp],
+                y_bot[yx + 1],
+                ub1,
+                vb1,
+            );
+
+            yx += 2;
+            cx += 1;
+            off += 2 * bpp;
+        }
+
+        if yx < width {
+            let lc = chroma_width - 1;
+            let ut = get_fancy_chroma_value(u_top[lc], u_top[lc], u_bot[lc], u_bot[lc]);
+            let vt = get_fancy_chroma_value(v_top[lc], v_top[lc], v_bot[lc], v_bot[lc]);
+            write_pixel_fmt::<FMT>(&mut dst_top[off..off + bpp], y_top[yx], ut, vt);
+
+            let ub = get_fancy_chroma_value(u_bot[lc], u_bot[lc], u_top[lc], u_top[lc]);
+            let vb = get_fancy_chroma_value(v_bot[lc], v_bot[lc], v_top[lc], v_top[lc]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[off..off + bpp], y_bot[yx], ub, vb);
+        }
+    }
+
+    /// Single-row AVX2 fancy upsample + YUV→`FMT` conversion (for unpaired MB boundary rows).
+    #[attune(v3, import_intrinsics, inline(hint))]
+    fn fill_2uv_single_avx2<const FMT: u8>(
+        dst: &mut [u8],
+        y_row: &[u8],
+        u_near: &[u8],
+        u_far: &[u8],
+        v_near: &[u8],
+        v_far: &[u8],
+    ) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_row.len();
+        let chroma_width = u_near.len();
+        if width == 0 {
+            return;
+        }
+
+        {
+            let u = get_fancy_chroma_value(u_near[0], u_near[0], u_far[0], u_far[0]);
+            let v = get_fancy_chroma_value(v_near[0], v_near[0], v_far[0], v_far[0]);
+            write_pixel_fmt::<FMT>(&mut dst[..bpp], y_row[0], u, v);
+        }
+
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        let mut off = bpp;
+        let step64 = 64 * bpp;
+        let step32 = 32 * bpp;
+
+        while yx + 64 <= width && cx + 33 <= chroma_width {
+            let un = <&[u8; 33]>::try_from(&u_near[cx..cx + 33]).unwrap();
+            let uf = <&[u8; 33]>::try_from(&u_far[cx..cx + 33]).unwrap();
+            let vn = <&[u8; 33]>::try_from(&v_near[cx..cx + 33]).unwrap();
+            let vf = <&[u8; 33]>::try_from(&v_far[cx..cx + 33]).unwrap();
+
+            let (ud1, ud2) = fancy_upsample_32_single_avx2(
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&un[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&un[1..33]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&uf[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&uf[1..33]).unwrap()),
+            );
+            let (vd1, vd2) = fancy_upsample_32_single_avx2(
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vn[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vn[1..33]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vf[0..32]).unwrap()),
+                simd_mem::_mm256_loadu_si256(<&[u8; 32]>::try_from(&vf[1..33]).unwrap()),
+            );
+
+            emit_64_row_avx2::<FMT>(
+                <&[u8; 64]>::try_from(&y_row[yx..yx + 64]).unwrap(),
+                ud1,
+                ud2,
+                vd1,
+                vd2,
+                &mut dst[off..off + step64],
+            );
+
+            yx += 64;
+            cx += 32;
+            off += step64;
+        }
+
+        if yx + 32 <= width && cx + 17 <= chroma_width {
+            let un = <&[u8; 17]>::try_from(&u_near[cx..cx + 17]).unwrap();
+            let uf = <&[u8; 17]>::try_from(&u_far[cx..cx + 17]).unwrap();
+            let vn = <&[u8; 17]>::try_from(&v_near[cx..cx + 17]).unwrap();
+            let vf = <&[u8; 17]>::try_from(&v_far[cx..cx + 17]).unwrap();
+
+            let (ud1, ud2, _, _) = fancy_upsample_16_pair_sse2(
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&un[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&un[1..17]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&uf[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&uf[1..17]).unwrap()),
+            );
+            let (vd1, vd2, _, _) = fancy_upsample_16_pair_sse2(
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vn[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vn[1..17]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vf[0..16]).unwrap()),
+                simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&vf[1..17]).unwrap()),
+            );
+
+            emit_32_row_avx2::<FMT>(
+                <&[u8; 32]>::try_from(&y_row[yx..yx + 32]).unwrap(),
+                ud1,
+                ud2,
+                vd1,
+                vd2,
+                &mut dst[off..off + step32],
+            );
+
+            yx += 32;
+            cx += 16;
+            off += step32;
+        }
+
+        while yx + 1 < width && cx + 1 < chroma_width {
+            let u0 = get_fancy_chroma_value(u_near[cx], u_near[cx + 1], u_far[cx], u_far[cx + 1]);
+            let v0 = get_fancy_chroma_value(v_near[cx], v_near[cx + 1], v_far[cx], v_far[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst[off..off + bpp], y_row[yx], u0, v0);
+
+            let u1 = get_fancy_chroma_value(u_near[cx + 1], u_near[cx], u_far[cx + 1], u_far[cx]);
+            let v1 = get_fancy_chroma_value(v_near[cx + 1], v_near[cx], v_far[cx + 1], v_far[cx]);
+            write_pixel_fmt::<FMT>(&mut dst[off + bpp..off + 2 * bpp], y_row[yx + 1], u1, v1);
+
+            yx += 2;
+            cx += 1;
+            off += 2 * bpp;
+        }
+
+        if yx < width {
+            let lc = chroma_width - 1;
+            let u = get_fancy_chroma_value(u_near[lc], u_near[lc], u_far[lc], u_far[lc]);
+            let v = get_fancy_chroma_value(v_near[lc], v_near[lc], v_far[lc], v_far[lc]);
+            write_pixel_fmt::<FMT>(&mut dst[off..off + bpp], y_row[yx], u, v);
+        }
+    }
+
+    #[attune(v3, import_intrinsics, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn convert_cache_rows_fmt<const FMT: u8>(
+        cache_y: &[u8],
+        cache_u: &[u8],
+        cache_v: &[u8],
+        cache_y_stride: usize,
+        cache_uv_stride: usize,
+        extra_y_rows: usize,
+        mby: usize,
+        mbheight: usize,
+        width: usize,
+        height: usize,
+        output: &mut [u8],
+        dst_stride: usize,
+        prev_last_u_row: &[u8],
+        prev_last_v_row: &[u8],
+    ) {
+        let row_bytes = width * fmt_bpp(FMT);
+        let extra_uv_rows = extra_y_rows / 2;
+        let is_first_row = mby == 0;
+        let is_last_row = mby == mbheight - 1;
+
+        let (src_y_start, num_y_rows, dst_img_y_row) = if is_first_row && is_last_row {
+            (extra_y_rows, 16usize, 0usize)
+        } else if is_first_row {
+            (extra_y_rows, 16 - extra_y_rows, 0usize)
+        } else if is_last_row {
+            (0usize, extra_y_rows + 16, mby * 16 - extra_y_rows)
+        } else {
+            (0usize, 16usize, mby * 16 - extra_y_rows)
         };
+
+        let chroma_width = (width + 1) / 2;
+        let num_y_rows = num_y_rows.min(height - dst_img_y_row);
+
+        let first_cache_img_uv = if is_first_row {
+            0isize - extra_uv_rows as isize
+        } else {
+            (mby * 8 - extra_uv_rows) as isize
+        };
+
+        let mut i = 0usize;
+        while i < num_y_rows {
+            let cache_y_row = src_y_start + i;
+            let img_y_row = dst_img_y_row + i;
+            let img_uv_row = (img_y_row / 2) as isize;
+            let cache_uv_row_signed = img_uv_row - first_cache_img_uv;
+            debug_assert!(cache_uv_row_signed >= 0, "cache UV row underflow");
+            let cache_uv_row = cache_uv_row_signed as usize;
+
+            let use_1uv = img_y_row == 0 || (img_y_row == height - 1 && height % 2 == 0);
+            if use_1uv {
+                let y_start = cache_y_row * cache_y_stride;
+                let uv_start = cache_uv_row * cache_uv_stride;
+                let rgb_offset = img_y_row * dst_stride;
+                fill_1uv_row_fmt::<FMT>(
+                    &mut output[rgb_offset..rgb_offset + row_bytes],
+                    &cache_y[y_start..y_start + width],
+                    &cache_u[uv_start..uv_start + chroma_width],
+                    &cache_v[uv_start..uv_start + chroma_width],
+                );
+                i += 1;
+            } else if img_y_row % 2 == 1 {
+                let near_start = cache_uv_row * cache_uv_stride;
+                let far_start = (cache_uv_row + 1) * cache_uv_stride;
+                let u_top = &cache_u[near_start..near_start + chroma_width];
+                let u_bot = &cache_u[far_start..far_start + chroma_width];
+                let v_top = &cache_v[near_start..near_start + chroma_width];
+                let v_bot = &cache_v[far_start..far_start + chroma_width];
+
+                if i + 1 < num_y_rows {
+                    let y0_start = cache_y_row * cache_y_stride;
+                    let y1_start = (cache_y_row + 1) * cache_y_stride;
+                    let rgb0_off = img_y_row * dst_stride;
+                    let pair_out = &mut output[rgb0_off..rgb0_off + dst_stride + row_bytes];
+                    let (r0_full, r1_full) = pair_out.split_at_mut(dst_stride);
+                    fill_2uv_pair_avx2::<FMT>(
+                        &mut r0_full[..row_bytes],
+                        &mut r1_full[..row_bytes],
+                        &cache_y[y0_start..y0_start + width],
+                        &cache_y[y1_start..y1_start + width],
+                        u_top,
+                        u_bot,
+                        v_top,
+                        v_bot,
+                    );
+                    i += 2;
+                } else {
+                    let y_start = cache_y_row * cache_y_stride;
+                    let rgb_offset = img_y_row * dst_stride;
+                    fill_2uv_single_avx2::<FMT>(
+                        &mut output[rgb_offset..rgb_offset + row_bytes],
+                        &cache_y[y_start..y_start + width],
+                        u_top,
+                        u_bot,
+                        v_top,
+                        v_bot,
+                    );
+                    i += 1;
+                }
+            } else {
+                let y_start = cache_y_row * cache_y_stride;
+                let rgb_offset = img_y_row * dst_stride;
+                let near_start = cache_uv_row * cache_uv_stride;
+                let img_far_uv = img_uv_row - 1;
+                let cache_far_uv = img_far_uv - first_cache_img_uv;
+                let (u_far, v_far) = if cache_far_uv < 0 {
+                    (
+                        &prev_last_u_row[..chroma_width],
+                        &prev_last_v_row[..chroma_width],
+                    )
+                } else {
+                    let far_start = cache_far_uv as usize * cache_uv_stride;
+                    (
+                        &cache_u[far_start..far_start + chroma_width],
+                        &cache_v[far_start..far_start + chroma_width],
+                    )
+                };
+                fill_2uv_single_avx2::<FMT>(
+                    &mut output[rgb_offset..rgb_offset + row_bytes],
+                    &cache_y[y_start..y_start + width],
+                    &cache_u[near_start..near_start + chroma_width],
+                    u_far,
+                    &cache_v[near_start..near_start + chroma_width],
+                    v_far,
+                );
+                i += 1;
+            }
+        }
     }
 
-    #[rite(v3, import_intrinsics)]
-    fn planar_to_24b(
-        in0: __m128i,
-        in1: __m128i,
-        in2: __m128i,
-        in3: __m128i,
-        in4: __m128i,
-        in5: __m128i,
-    ) -> (__m128i, __m128i, __m128i, __m128i, __m128i, __m128i) {
-        let (mut t0, mut t1, mut t2, mut t3, mut t4, mut t5);
-        let (mut o0, mut o1, mut o2, mut o3, mut o4, mut o5);
-        planar_to_24b_step!(in0, in1, in2, in3, in4, in5, t0, t1, t2, t3, t4, t5);
-        planar_to_24b_step!(t0, t1, t2, t3, t4, t5, o0, o1, o2, o3, o4, o5);
-        planar_to_24b_step!(o0, o1, o2, o3, o4, o5, t0, t1, t2, t3, t4, t5);
-        planar_to_24b_step!(t0, t1, t2, t3, t4, t5, o0, o1, o2, o3, o4, o5);
-        planar_to_24b_step!(o0, o1, o2, o3, o4, o5, t0, t1, t2, t3, t4, t5);
-        (t0, t1, t2, t3, t4, t5)
-    }
-
-    /// Upsample + convert + store 32 Y pixels (16 chroma pairs) → 96 bytes RGB.
-    #[rite(v3, import_intrinsics)]
-    fn process_32_rgb(
-        y: &[u8; 32],
-        u_near: &[u8; 17],
-        u_far: &[u8; 17],
-        v_near: &[u8; 17],
-        v_far: &[u8; 17],
-        rgb: &mut [u8; 96],
+    #[attune(v3, import_intrinsics, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn yuv420_to_slice_fmt<const FMT: u8>(
+        ybuf: &[u8],
+        ubuf: &[u8],
+        vbuf: &[u8],
+        width: usize,
+        height: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        output: &mut [u8],
+        dst_stride: usize,
     ) {
-        let u_a = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_near[0..16]).unwrap());
-        let u_b = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_near[1..17]).unwrap());
-        let u_c = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_far[0..16]).unwrap());
-        let u_d = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_far[1..17]).unwrap());
-        let v_a = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_near[0..16]).unwrap());
-        let v_b = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_near[1..17]).unwrap());
-        let v_c = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_far[0..16]).unwrap());
-        let v_d = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_far[1..17]).unwrap());
+        let row_bytes = width * fmt_bpp(FMT);
+        let chroma_width = (width + 1) / 2;
 
-        let (u_d1, u_d2) = fancy_upsample_16(u_a, u_b, u_c, u_d);
-        let (v_d1, v_d2) = fancy_upsample_16(v_a, v_b, v_c, v_d);
-
-        let u_lo = _mm_unpacklo_epi8(u_d1, u_d2);
-        let u_hi = _mm_unpackhi_epi8(u_d1, u_d2);
-        let v_lo = _mm_unpacklo_epi8(v_d1, v_d2);
-        let v_hi = _mm_unpackhi_epi8(v_d1, v_d2);
-
-        let y0 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[0..16]).unwrap());
-        let y1 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[16..32]).unwrap());
-        let zero = _mm_setzero_si128();
-
-        let (r0, g0, b0) = yuv_to_rgb_8(
-            _mm_unpacklo_epi8(zero, y0),
-            _mm_unpacklo_epi8(zero, u_lo),
-            _mm_unpacklo_epi8(zero, v_lo),
-        );
-        let (r1, g1, b1) = yuv_to_rgb_8(
-            _mm_unpackhi_epi8(zero, y0),
-            _mm_unpackhi_epi8(zero, u_lo),
-            _mm_unpackhi_epi8(zero, v_lo),
-        );
-        let (r2, g2, b2) = yuv_to_rgb_8(
-            _mm_unpacklo_epi8(zero, y1),
-            _mm_unpacklo_epi8(zero, u_hi),
-            _mm_unpacklo_epi8(zero, v_hi),
-        );
-        let (r3, g3, b3) = yuv_to_rgb_8(
-            _mm_unpackhi_epi8(zero, y1),
-            _mm_unpackhi_epi8(zero, u_hi),
-            _mm_unpackhi_epi8(zero, v_hi),
+        fill_1uv_row_fmt::<FMT>(
+            &mut output[..row_bytes],
+            &ybuf[..width],
+            &ubuf[..chroma_width],
+            &vbuf[..chroma_width],
         );
 
-        let r_0 = _mm_packus_epi16(r0, r1);
-        let r_1 = _mm_packus_epi16(r2, r3);
-        let g_0 = _mm_packus_epi16(g0, g1);
-        let g_1 = _mm_packus_epi16(g2, g3);
-        let b_0 = _mm_packus_epi16(b0, b1);
-        let b_1 = _mm_packus_epi16(b2, b3);
+        let mut y_row_idx = 1usize;
+        let mut uv_row_idx = 0usize;
 
-        let (o0, o1, o2, o3, o4, o5) = planar_to_24b(r_0, r_1, g_0, g_1, b_0, b_1);
+        while y_row_idx + 1 < height {
+            let y0_start = y_row_idx * y_stride;
+            let y1_start = (y_row_idx + 1) * y_stride;
+            let uv0_start = uv_row_idx * uv_stride;
+            let uv1_start = (uv_row_idx + 1) * uv_stride;
+            let rgb0_start = y_row_idx * dst_stride;
 
-        let (s0, rest) = rgb.split_at_mut(16);
-        let (s1, rest) = rest.split_at_mut(16);
-        let (s2, rest) = rest.split_at_mut(16);
-        let (s3, rest) = rest.split_at_mut(16);
-        let (s4, s5) = rest.split_at_mut(16);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s0).unwrap(), o0);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s1).unwrap(), o1);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s2).unwrap(), o2);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s3).unwrap(), o3);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s4).unwrap(), o4);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s5).unwrap(), o5);
-    }
+            let pair_out = &mut output[rgb0_start..rgb0_start + dst_stride + row_bytes];
+            let (r0_full, r1_full) = pair_out.split_at_mut(dst_stride);
+            fill_2uv_pair_avx2::<FMT>(
+                &mut r0_full[..row_bytes],
+                &mut r1_full[..row_bytes],
+                &ybuf[y0_start..y0_start + width],
+                &ybuf[y1_start..y1_start + width],
+                &ubuf[uv0_start..uv0_start + chroma_width],
+                &ubuf[uv1_start..uv1_start + chroma_width],
+                &vbuf[uv0_start..uv0_start + chroma_width],
+                &vbuf[uv1_start..uv1_start + chroma_width],
+            );
 
-    /// Upsample + convert + store 16 Y pixels (8 chroma pairs) → 48 bytes RGB.
-    #[rite(v3, import_intrinsics)]
-    fn process_16_rgb(
-        y: &[u8; 16],
-        u_near: &[u8; 9],
-        u_far: &[u8; 9],
-        v_near: &[u8; 9],
-        v_far: &[u8; 9],
-        rgb: &mut [u8; 48],
-    ) {
-        macro_rules! load_8 {
-            ($arr:expr, $off:expr) => {{
-                let bytes: [u8; 8] = [
-                    $arr[$off],
-                    $arr[$off + 1],
-                    $arr[$off + 2],
-                    $arr[$off + 3],
-                    $arr[$off + 4],
-                    $arr[$off + 5],
-                    $arr[$off + 6],
-                    $arr[$off + 7],
-                ];
-                _mm_cvtsi64_si128(i64::from_le_bytes(bytes))
-            }};
+            y_row_idx += 2;
+            uv_row_idx += 1;
         }
 
-        let (u_d1, u_d2) = fancy_upsample_16(
-            load_8!(u_near, 0),
-            load_8!(u_near, 1),
-            load_8!(u_far, 0),
-            load_8!(u_far, 1),
-        );
-        let (v_d1, v_d2) = fancy_upsample_16(
-            load_8!(v_near, 0),
-            load_8!(v_near, 1),
-            load_8!(v_far, 0),
-            load_8!(v_far, 1),
-        );
-
-        let u_interleaved = _mm_unpacklo_epi8(u_d1, u_d2);
-        let v_interleaved = _mm_unpacklo_epi8(v_d1, v_d2);
-
-        let y_vec = simd_mem::_mm_loadu_si128(y);
-        let zero = _mm_setzero_si128();
-
-        let (r0, g0, b0) = yuv_to_rgb_8(
-            _mm_unpacklo_epi8(zero, y_vec),
-            _mm_unpacklo_epi8(zero, u_interleaved),
-            _mm_unpacklo_epi8(zero, v_interleaved),
-        );
-        let (r1, g1, b1) = yuv_to_rgb_8(
-            _mm_unpackhi_epi8(zero, y_vec),
-            _mm_unpackhi_epi8(zero, u_interleaved),
-            _mm_unpackhi_epi8(zero, v_interleaved),
-        );
-
-        let r8 = _mm_packus_epi16(r0, r1);
-        let g8 = _mm_packus_epi16(g0, g1);
-        let b8 = _mm_packus_epi16(b0, b1);
-
-        let (o0, o1, o2, _, _, _) = planar_to_24b(
-            r8,
-            _mm_setzero_si128(),
-            g8,
-            _mm_setzero_si128(),
-            b8,
-            _mm_setzero_si128(),
-        );
-
-        let (s0, rest) = rgb.split_at_mut(16);
-        let (s1, s2) = rest.split_at_mut(16);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s0).unwrap(), o0);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s1).unwrap(), o1);
-        simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(s2).unwrap(), o2);
-    }
-
-    /// Process 32 Y pixels → 128 bytes RGBA.
-    #[rite(v3, import_intrinsics)]
-    fn process_32_rgba(
-        y: &[u8; 32],
-        u_near: &[u8; 17],
-        u_far: &[u8; 17],
-        v_near: &[u8; 17],
-        v_far: &[u8; 17],
-        rgba: &mut [u8; 128],
-    ) {
-        let u_a = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_near[0..16]).unwrap());
-        let u_b = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_near[1..17]).unwrap());
-        let u_c = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_far[0..16]).unwrap());
-        let u_d = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&u_far[1..17]).unwrap());
-        let v_a = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_near[0..16]).unwrap());
-        let v_b = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_near[1..17]).unwrap());
-        let v_c = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_far[0..16]).unwrap());
-        let v_d = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&v_far[1..17]).unwrap());
-
-        let (u_d1, u_d2) = fancy_upsample_16(u_a, u_b, u_c, u_d);
-        let (v_d1, v_d2) = fancy_upsample_16(v_a, v_b, v_c, v_d);
-
-        let u_lo = _mm_unpacklo_epi8(u_d1, u_d2);
-        let u_hi = _mm_unpackhi_epi8(u_d1, u_d2);
-        let v_lo = _mm_unpacklo_epi8(v_d1, v_d2);
-        let v_hi = _mm_unpackhi_epi8(v_d1, v_d2);
-
-        let y0 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[0..16]).unwrap());
-        let y1 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&y[16..32]).unwrap());
-        let zero = _mm_setzero_si128();
-        let alpha = _mm_set1_epi8(-1i8); // 0xFF
-
-        let (r0, g0, b0) = yuv_to_rgb_8(
-            _mm_unpacklo_epi8(zero, y0),
-            _mm_unpacklo_epi8(zero, u_lo),
-            _mm_unpacklo_epi8(zero, v_lo),
-        );
-        let (r1, g1, b1) = yuv_to_rgb_8(
-            _mm_unpackhi_epi8(zero, y0),
-            _mm_unpackhi_epi8(zero, u_lo),
-            _mm_unpackhi_epi8(zero, v_lo),
-        );
-        let (r2, g2, b2) = yuv_to_rgb_8(
-            _mm_unpacklo_epi8(zero, y1),
-            _mm_unpacklo_epi8(zero, u_hi),
-            _mm_unpacklo_epi8(zero, v_hi),
-        );
-        let (r3, g3, b3) = yuv_to_rgb_8(
-            _mm_unpackhi_epi8(zero, y1),
-            _mm_unpackhi_epi8(zero, u_hi),
-            _mm_unpackhi_epi8(zero, v_hi),
-        );
-
-        let r_0 = _mm_packus_epi16(r0, r1);
-        let r_1 = _mm_packus_epi16(r2, r3);
-        let g_0 = _mm_packus_epi16(g0, g1);
-        let g_1 = _mm_packus_epi16(g2, g3);
-        let b_0 = _mm_packus_epi16(b0, b1);
-        let b_1 = _mm_packus_epi16(b2, b3);
-
-        // Interleave RGBA: for each group of 16 packed u8, interleave R,G,B,A
-        macro_rules! store_rgba_16 {
-            ($r:expr, $g:expr, $b:expr, $out:expr) => {{
-                let rg_lo = _mm_unpacklo_epi8($r, $g);  // R0G0R1G1...R7G7
-                let rg_hi = _mm_unpackhi_epi8($r, $g);  // R8G8R9G9...R15G15
-                let ba_lo = _mm_unpacklo_epi8($b, alpha); // B0A0B1A1...B7A7
-                let ba_hi = _mm_unpackhi_epi8($b, alpha); // B8A8B9A9...B15A15
-                let rgba_0 = _mm_unpacklo_epi16(rg_lo, ba_lo); // R0G0B0A0 R1G1B1A1 R2G2B2A2 R3G3B3A3
-                let rgba_1 = _mm_unpackhi_epi16(rg_lo, ba_lo); // R4G4B4A4 ... R7G7B7A7
-                let rgba_2 = _mm_unpacklo_epi16(rg_hi, ba_hi);
-                let rgba_3 = _mm_unpackhi_epi16(rg_hi, ba_hi);
-                simd_mem::_mm_storeu_si128(
-                    <&mut [u8; 16]>::try_from(&mut $out[0..16]).unwrap(), rgba_0);
-                simd_mem::_mm_storeu_si128(
-                    <&mut [u8; 16]>::try_from(&mut $out[16..32]).unwrap(), rgba_1);
-                simd_mem::_mm_storeu_si128(
-                    <&mut [u8; 16]>::try_from(&mut $out[32..48]).unwrap(), rgba_2);
-                simd_mem::_mm_storeu_si128(
-                    <&mut [u8; 16]>::try_from(&mut $out[48..64]).unwrap(), rgba_3);
-            }};
+        if y_row_idx < height {
+            let y_start = y_row_idx * y_stride;
+            let uv_start = uv_row_idx * uv_stride;
+            let rgb_start = y_row_idx * dst_stride;
+            fill_1uv_row_fmt::<FMT>(
+                &mut output[rgb_start..rgb_start + row_bytes],
+                &ybuf[y_start..y_start + width],
+                &ubuf[uv_start..uv_start + chroma_width],
+                &vbuf[uv_start..uv_start + chroma_width],
+            );
         }
-
-        store_rgba_16!(r_0, g_0, b_0, rgba[0..64]);
-        store_rgba_16!(r_1, g_1, b_1, rgba[64..128]);
     }
 
-    /// Single `#[arcane]` entry point for one interior row.
-    #[arcane]
+    /// Single `#[attune(wrap)]` entry per MB row for streaming cache → strided slice.
+    #[attune(wrap)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn convert_cache_rows_v3(
+        _token: X64V3Token,
+        cache_y: &[u8],
+        cache_u: &[u8],
+        cache_v: &[u8],
+        cache_y_stride: usize,
+        cache_uv_stride: usize,
+        extra_y_rows: usize,
+        mby: usize,
+        mbheight: usize,
+        width: usize,
+        height: usize,
+        output: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+        prev_last_u_row: &[u8],
+        prev_last_v_row: &[u8],
+    ) {
+        macro_rules! go {
+            ($fmt:expr) => {
+                convert_cache_rows_fmt::<{ $fmt }>(
+                    cache_y,
+                    cache_u,
+                    cache_v,
+                    cache_y_stride,
+                    cache_uv_stride,
+                    extra_y_rows,
+                    mby,
+                    mbheight,
+                    width,
+                    height,
+                    output,
+                    dst_stride,
+                    prev_last_u_row,
+                    prev_last_v_row,
+                )
+            };
+        }
+        match format {
+            OutputFormat::Rgb => go!(FMT_RGB),
+            OutputFormat::Rgba => go!(FMT_RGBA),
+            OutputFormat::Bgr => go!(FMT_BGR),
+            OutputFormat::Bgra => go!(FMT_BGRA),
+            OutputFormat::Argb => go!(FMT_ARGB),
+        }
+    }
+
+    /// Single `#[attune(wrap)]` entry for full-frame YUV420 → strided slice.
+    #[attune(wrap)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn yuv420_to_slice_v3(
+        _token: X64V3Token,
+        ybuf: &[u8],
+        ubuf: &[u8],
+        vbuf: &[u8],
+        width: usize,
+        height: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        output: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+    ) {
+        macro_rules! go {
+            ($fmt:expr) => {
+                yuv420_to_slice_fmt::<{ $fmt }>(
+                    ybuf, ubuf, vbuf, width, height, y_stride, uv_stride, output, dst_stride,
+                )
+            };
+        }
+        match format {
+            OutputFormat::Rgb => go!(FMT_RGB),
+            OutputFormat::Rgba => go!(FMT_RGBA),
+            OutputFormat::Bgr => go!(FMT_BGR),
+            OutputFormat::Bgra => go!(FMT_BGRA),
+            OutputFormat::Argb => go!(FMT_ARGB),
+        }
+    }
+
+    /// Single `#[attune(wrap)]` entry point for one interior row (used by unit tests & strip helper).
+    #[attune(wrap)]
     pub(super) fn fill_2uv_row_arcane(
         _token: X64V3Token,
         rgb: &mut [u8],
@@ -995,100 +1791,10 @@ mod x86_impl {
         v_far: &[u8],
         bpp: usize,
     ) {
-        let width = y_row.len();
-        let chroma_width = u_near.len();
-
-        if width == 0 {
-            return;
-        }
-
-        // First pixel (mirror left edge)
-        {
-            let u = get_fancy_chroma_value(u_near[0], u_near[0], u_far[0], u_far[0]);
-            let v = get_fancy_chroma_value(v_near[0], v_near[0], v_far[0], v_far[0]);
-            write_pixel(&mut rgb[..bpp], y_row[0], u, v);
-        }
-
-        let mut yx: usize = 1;
-        let mut cx: usize = 0;
-        let mut rgb_off: usize = bpp;
-
         if bpp == 3 {
-            // 32 Y pixels (16 chroma) per SIMD iteration
-            while yx + 32 <= width && cx + 17 <= chroma_width {
-                let ya: &[u8; 32] = y_row[yx..yx + 32].try_into().unwrap();
-                let un: &[u8; 17] = u_near[cx..cx + 17].try_into().unwrap();
-                let uf: &[u8; 17] = u_far[cx..cx + 17].try_into().unwrap();
-                let vn: &[u8; 17] = v_near[cx..cx + 17].try_into().unwrap();
-                let vf: &[u8; 17] = v_far[cx..cx + 17].try_into().unwrap();
-                let out: &mut [u8; 96] = (&mut rgb[rgb_off..rgb_off + 96]).try_into().unwrap();
-                process_32_rgb(ya, un, uf, vn, vf, out);
-                yx += 32;
-                cx += 16;
-                rgb_off += 96;
-            }
-
-            // 16 Y pixels (8 chroma) per SIMD iteration
-            while yx + 16 <= width && cx + 9 <= chroma_width {
-                let ya: &[u8; 16] = y_row[yx..yx + 16].try_into().unwrap();
-                let un: &[u8; 9] = u_near[cx..cx + 9].try_into().unwrap();
-                let uf: &[u8; 9] = u_far[cx..cx + 9].try_into().unwrap();
-                let vn: &[u8; 9] = v_near[cx..cx + 9].try_into().unwrap();
-                let vf: &[u8; 9] = v_far[cx..cx + 9].try_into().unwrap();
-                let out: &mut [u8; 48] = (&mut rgb[rgb_off..rgb_off + 48]).try_into().unwrap();
-                process_16_rgb(ya, un, uf, vn, vf, out);
-                yx += 16;
-                cx += 8;
-                rgb_off += 48;
-            }
+            fill_2uv_single_avx2::<FMT_RGB>(rgb, y_row, u_near, u_far, v_near, v_far);
         } else {
-            // 32 Y pixels → 128 bytes RGBA
-            while yx + 32 <= width && cx + 17 <= chroma_width {
-                let ya: &[u8; 32] = y_row[yx..yx + 32].try_into().unwrap();
-                let un: &[u8; 17] = u_near[cx..cx + 17].try_into().unwrap();
-                let uf: &[u8; 17] = u_far[cx..cx + 17].try_into().unwrap();
-                let vn: &[u8; 17] = v_near[cx..cx + 17].try_into().unwrap();
-                let vf: &[u8; 17] = v_far[cx..cx + 17].try_into().unwrap();
-                let out: &mut [u8; 128] = (&mut rgb[rgb_off..rgb_off + 128]).try_into().unwrap();
-                process_32_rgba(ya, un, uf, vn, vf, out);
-                yx += 32;
-                cx += 16;
-                rgb_off += 128;
-            }
-        }
-
-        // Scalar remainder: pairs
-        while yx + 1 < width && cx + 1 < chroma_width {
-            {
-                let u =
-                    get_fancy_chroma_value(u_near[cx], u_near[cx + 1], u_far[cx], u_far[cx + 1]);
-                let v =
-                    get_fancy_chroma_value(v_near[cx], v_near[cx + 1], v_far[cx], v_far[cx + 1]);
-                write_pixel(&mut rgb[rgb_off..rgb_off + bpp], y_row[yx], u, v);
-            }
-            {
-                let u =
-                    get_fancy_chroma_value(u_near[cx + 1], u_near[cx], u_far[cx + 1], u_far[cx]);
-                let v =
-                    get_fancy_chroma_value(v_near[cx + 1], v_near[cx], v_far[cx + 1], v_far[cx]);
-                write_pixel(
-                    &mut rgb[rgb_off + bpp..rgb_off + 2 * bpp],
-                    y_row[yx + 1],
-                    u,
-                    v,
-                );
-            }
-            yx += 2;
-            cx += 1;
-            rgb_off += 2 * bpp;
-        }
-
-        // Last pixel (mirror right edge)
-        if yx < width {
-            let lc = chroma_width - 1;
-            let u = get_fancy_chroma_value(u_near[lc], u_near[lc], u_far[lc], u_far[lc]);
-            let v = get_fancy_chroma_value(v_near[lc], v_near[lc], v_far[lc], v_far[lc]);
-            write_pixel(&mut rgb[rgb_off..rgb_off + bpp], y_row[yx], u, v);
+            fill_2uv_single_avx2::<FMT_RGBA>(rgb, y_row, u_near, u_far, v_near, v_far);
         }
     }
 }
@@ -1098,7 +1804,7 @@ mod x86_impl {
 // ============================================================================
 
 #[cfg(target_arch = "aarch64")]
-fn fill_2uv_row_neon(
+fn fill_2uv_row_neon_t(
     token: archmage::NeonToken,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -1134,7 +1840,7 @@ mod neon_impl {
     /// Matches libwebp UPSAMPLE_16PIXELS macro (NEON variant).
     /// Input: 8-element halves (near[cx..cx+8], near[cx+1..cx+9], far[..], far[..+1])
     /// Output: 16-element interleaved result.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn upsample_16pixels_neon(
         _token: NeonToken,
         a: uint8x8_t,
@@ -1181,7 +1887,7 @@ mod neon_impl {
 
     /// Convert 16 YUV444 pixels to interleaved RGB and store 48 bytes.
     /// Uses vst3q_u8 for hardware-accelerated RGB interleaving.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn convert_and_store_rgb16_neon(
         _token: NeonToken,
         y_vals: uint8x16_t,
@@ -1197,7 +1903,7 @@ mod neon_impl {
 
     /// Convert 16 YUV444 pixels to interleaved RGBA and store 64 bytes.
     /// Uses vst4q_u8 for hardware-accelerated RGBA interleaving.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn convert_and_store_rgba16_neon(
         _token: NeonToken,
         y_vals: uint8x16_t,
@@ -1214,7 +1920,7 @@ mod neon_impl {
 
     /// Core YUV→RGB conversion for 16 pixels. Returns (R, G, B) as uint8x16_t.
     /// Math matches libwebp upsampling_neon.c exactly.
-    #[rite]
+    #[attune(neon, inline(hint))]
     fn yuv_to_rgb_16_neon(
         _token: NeonToken,
         y_vals: uint8x16_t,
@@ -1291,9 +1997,9 @@ mod neon_impl {
         (r, g, b)
     }
 
-    /// Single `#[arcane]` entry point for one interior row.
+    /// Single `#[attune(wrap)]` entry point for one interior row.
     /// Handles both RGB (bpp=3) and RGBA (bpp=4).
-    #[arcane]
+    #[attune(wrap)]
     pub(super) fn fill_2uv_row_arcane(
         _token: NeonToken,
         rgb: &mut [u8],
@@ -1484,7 +2190,7 @@ mod neon_impl {
 // ============================================================================
 
 #[cfg(target_arch = "wasm32")]
-fn fill_2uv_row_wasm128(
+fn fill_2uv_row_wasm128_t(
     _token: archmage::Wasm128Token,
     rgb: &mut [u8],
     y_row: &[u8],
@@ -1518,7 +2224,7 @@ mod tests {
     use crate::{DecodeConfig, DecodeRequest, EncodeRequest, EncoderConfig, PixelLayout};
     #[allow(unused_imports)]
     use alloc::{vec, vec::Vec};
-    use archmage::incant;
+    use archmage::attuned;
 
     fn encode_lossy(rgb: &[u8], w: usize, h: usize, quality: f32) -> alloc::vec::Vec<u8> {
         let config = EncoderConfig::new_lossy()
@@ -1832,9 +2538,9 @@ mod tests {
 
             let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
                 let mut output = vec![0u8; width * bpp];
-                incant!(
+                attuned!(
                     super::fill_2uv_row(&mut output, &y_row, &u_near, &u_far, &v_near, &v_far, bpp,),
-                    [v3, neon, wasm128, scalar]
+                    [_v3, _neon, _wasm128, _scalar]
                 );
 
                 assert_eq!(
@@ -1875,7 +2581,7 @@ mod tests {
 
                 let report = for_each_token_permutation(CompileTimePolicy::Warn, |perm| {
                     let mut output = vec![0u8; width * bpp];
-                    incant!(
+                    attuned!(
                         super::fill_2uv_row(
                             &mut output,
                             &y_row,
@@ -1885,7 +2591,7 @@ mod tests {
                             &v_far,
                             bpp,
                         ),
-                        [v3, neon, wasm128, scalar]
+                        [_v3, _neon, _wasm128, _scalar]
                     );
 
                     assert_eq!(
@@ -1897,6 +2603,124 @@ mod tests {
                 if width == 128 {
                     std::eprintln!("w={width} bpp={bpp}: {report}");
                 }
+            }
+        }
+    }
+
+    /// Verify all 5 OutputFormats (RGB, RGBA, BGR, BGRA, ARGB) and paired-row
+    /// AVX2 paths produce 0-bit exact parity with scalar across odd/even widths
+    /// (covering 64px, 32px, and scalar tails), odd/even heights, and padded
+    /// destination strides.
+    #[test]
+    fn all_formats_and_paired_rows_match_scalar() {
+        use super::OutputFormat;
+
+        let formats = [
+            OutputFormat::Rgb,
+            OutputFormat::Rgba,
+            OutputFormat::Bgr,
+            OutputFormat::Bgra,
+            OutputFormat::Argb,
+        ];
+
+        for &(w, h) in &[
+            (1usize, 1usize),
+            (3, 3),
+            (17, 9),
+            (63, 16),
+            (64, 17),
+            (129, 32),
+            (195, 33),
+        ] {
+            let mbw = w.div_ceil(16);
+            let mbh = h.div_ceil(16);
+            let y_stride = mbw * 16;
+            let uv_stride = mbw * 8;
+            let ybuf: Vec<u8> = (0..mbh * 16 * y_stride)
+                .map(|i| ((i * 37 + 13) & 0xFF) as u8)
+                .collect();
+            let ubuf: Vec<u8> = (0..(mbh * 8 + 1) * uv_stride)
+                .map(|i| ((i * 53 + 71) & 0xFF) as u8)
+                .collect();
+            let vbuf: Vec<u8> = (0..(mbh * 8 + 1) * uv_stride)
+                .map(|i| ((i * 97 + 19) & 0xFF) as u8)
+                .collect();
+
+            for format in formats {
+                let bpp = format.bpp();
+                let dst_stride = w * bpp + 7; // non-tight stride
+                let mut actual = vec![0xA5u8; h * dst_stride];
+                super::yuv420_to_slice_exact(
+                    &ybuf,
+                    &ubuf,
+                    &vbuf,
+                    w,
+                    h,
+                    y_stride,
+                    uv_stride,
+                    &mut actual,
+                    dst_stride,
+                    format,
+                );
+
+                // Compute pure-scalar reference row by row
+                let mut expected = vec![0xA5u8; h * dst_stride];
+                let row_bytes = w * bpp;
+                let chroma_width = (w + 1) / 2;
+                super::fill_1uv_row(
+                    &mut expected[..row_bytes],
+                    &ybuf[..w],
+                    &ubuf[..chroma_width],
+                    &vbuf[..chroma_width],
+                    bpp,
+                );
+                super::swizzle_row_inplace(&mut expected[..row_bytes], format);
+                let mut y_idx = 1usize;
+                let mut uv_idx = 0usize;
+                while y_idx + 1 < h {
+                    let r0 = &mut expected[y_idx * dst_stride..y_idx * dst_stride + row_bytes];
+                    super::fill_2uv_row_generic(
+                        r0,
+                        &ybuf[y_idx * y_stride..][..w],
+                        &ubuf[uv_idx * uv_stride..][..chroma_width],
+                        &ubuf[(uv_idx + 1) * uv_stride..][..chroma_width],
+                        &vbuf[uv_idx * uv_stride..][..chroma_width],
+                        &vbuf[(uv_idx + 1) * uv_stride..][..chroma_width],
+                        bpp,
+                    );
+                    super::swizzle_row_inplace(r0, format);
+
+                    let r1 = &mut expected
+                        [(y_idx + 1) * dst_stride..(y_idx + 1) * dst_stride + row_bytes];
+                    super::fill_2uv_row_generic(
+                        r1,
+                        &ybuf[(y_idx + 1) * y_stride..][..w],
+                        &ubuf[(uv_idx + 1) * uv_stride..][..chroma_width],
+                        &ubuf[uv_idx * uv_stride..][..chroma_width],
+                        &vbuf[(uv_idx + 1) * uv_stride..][..chroma_width],
+                        &vbuf[uv_idx * uv_stride..][..chroma_width],
+                        bpp,
+                    );
+                    super::swizzle_row_inplace(r1, format);
+                    y_idx += 2;
+                    uv_idx += 1;
+                }
+                if y_idx < h {
+                    let r = &mut expected[y_idx * dst_stride..y_idx * dst_stride + row_bytes];
+                    super::fill_1uv_row(
+                        r,
+                        &ybuf[y_idx * y_stride..][..w],
+                        &ubuf[uv_idx * uv_stride..][..chroma_width],
+                        &vbuf[uv_idx * uv_stride..][..chroma_width],
+                        bpp,
+                    );
+                    super::swizzle_row_inplace(r, format);
+                }
+
+                assert_eq!(
+                    actual, expected,
+                    "yuv420_to_slice_exact {w}x{h} {format:?} mismatch vs scalar"
+                );
             }
         }
     }

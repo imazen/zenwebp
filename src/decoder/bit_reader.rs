@@ -1,12 +1,14 @@
 // VP8 Boolean Arithmetic Decoder
 //
-// Two reader types:
-// - VP8HeaderBitReader: Owns its data, used for header/mode parsing.
-// - ActivePartitionReader: Borrows data + state, used for coefficient decoding.
-//   Copies state fields into local storage for register-friendly access,
-//   writes back on drop.
+// Reader types:
+// - VP8SliceBitReader<'a>: Zero-copy borrowed reader for partition 0 (header/modes).
+// - VP8HeaderBitReader: Owned-buffer variant for streaming decoders.
+// - VP8BorrowedPartitions<'a> / VP8Partitions: Token partition holders.
+// - ActivePartitionReader<'a>: Borrows one token partition for a macroblock row.
+// - LocalBitReader<'a>: Stack-local by-value copy pinned in CPU registers inside
+//   hot coefficient-decoding loops; committed back on exit.
 //
-// Both use the VP8GetBitAlt algorithm:
+// All use split-normalize VP8GetBitAlt:
 // - 56-bit buffer on 64-bit platforms (7 bytes at a time)
 // - Stores range-1 internally (127-254 range)
 // - leading_zeros() for normalization (single CPU instruction)
@@ -61,22 +63,95 @@ impl VP8HeaderBitReader {
         }
     }
 
-    /// Initialize the reader with data
-    pub fn init(&mut self, data: Vec<u8>) -> Result<(), whereat::At<DecodeError>> {
+    /// Initialize from owned data and an already-advanced reader state.
+    pub(crate) fn init_with_state(&mut self, data: Vec<u8>, state: VP8BitReaderState) {
+        self.data = data.into_boxed_slice();
+        self.pos = state.pos;
+        self.value = state.value;
+        self.range = state.range;
+        self.bits = state.bits;
+        self.eof = state.eof;
+    }
+
+    /// Borrow the owned buffer and current state as a zero-copy slice reader.
+    #[inline]
+    pub(crate) fn as_slice_reader(&self) -> VP8SliceBitReader<'_> {
+        VP8SliceBitReader {
+            data: &self.data,
+            pos: self.pos,
+            value: self.value,
+            range: self.range,
+            bits: self.bits,
+            eof: self.eof,
+        }
+    }
+
+    /// Save updated state back from a [`VP8SliceBitReader`].
+    #[inline]
+    pub(crate) fn save_state(&mut self, state: VP8BitReaderState) {
+        self.pos = state.pos;
+        self.value = state.value;
+        self.range = state.range;
+        self.bits = state.bits;
+        self.eof = state.eof;
+    }
+}
+
+impl Default for VP8HeaderBitReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Zero-copy VP8 Boolean Arithmetic Decoder borrowing its partition 0 slice.
+pub(crate) struct VP8SliceBitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    value: u64,
+    range: u32,
+    bits: i32,
+    eof: bool,
+}
+
+impl<'a> VP8SliceBitReader<'a> {
+    /// Create and bootstrap a slice reader from partition 0 bytes.
+    #[inline]
+    pub fn new(data: &'a [u8]) -> Result<Self, whereat::At<DecodeError>> {
         if data.is_empty() {
             return Err(at!(DecodeError::NotEnoughInitData));
         }
-        self.data = data.into_boxed_slice();
-        self.pos = 0;
-        self.value = 0;
-        self.range = 255 - 1;
-        self.bits = -8;
-        self.eof = false;
-        self.load_new_bytes();
-        Ok(())
+        let mut r = Self {
+            data,
+            pos: 0,
+            value: 0,
+            range: 255 - 1,
+            bits: -8,
+            eof: false,
+        };
+        r.load_new_bytes();
+        Ok(r)
+    }
+
+    /// Underlying partition 0 byte slice.
+    #[inline]
+    pub(crate) fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Snapshot current state (for persisting into `VP8HeaderBitReader`).
+    #[inline]
+    pub fn into_state(self) -> VP8BitReaderState {
+        VP8BitReaderState {
+            value: self.value,
+            range: self.range,
+            bits: self.bits,
+            pos: self.pos,
+            eof: self.eof,
+        }
     }
 
     #[cold]
+    #[inline(never)]
     fn load_final_bytes(&mut self) {
         if self.pos < self.data.len() {
             self.bits += 8;
@@ -93,35 +168,43 @@ impl VP8HeaderBitReader {
 
     #[inline(always)]
     fn load_new_bytes(&mut self) {
-        let remaining = self.data.len() - self.pos;
-        if remaining >= BYTES_PER_LOAD {
-            let bits: u64;
-
+        let tail = &self.data[self.pos..];
+        if tail.len() >= 8 {
             #[cfg(target_pointer_width = "64")]
             {
-                if remaining >= 8 {
-                    let in_bits_full =
-                        u64::from_be_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
-                    bits = in_bits_full >> 8;
-                } else {
-                    let mut in_bits: u64 = 0;
-                    for &byte in self.data[self.pos..].iter().take(7) {
-                        in_bits = (in_bits << 8) | u64::from(byte);
-                    }
-                    bits = in_bits;
-                }
+                let chunk: [u8; 8] = tail[..8].try_into().unwrap();
+                let bits = u64::from_be_bytes(chunk) >> 8;
+                self.value = bits | (self.value << BITS);
+                self.bits += BITS;
+                self.pos += BYTES_PER_LOAD;
             }
-
             #[cfg(not(target_pointer_width = "64"))]
             {
                 let mut in_bits: u64 = 0;
                 for i in 0..3 {
-                    in_bits = (in_bits << 8) | u64::from(self.data[self.pos + i]);
+                    in_bits = (in_bits << 8) | u64::from(tail[i]);
                 }
-                bits = in_bits;
+                self.value = in_bits | (self.value << BITS);
+                self.bits += BITS;
+                self.pos += BYTES_PER_LOAD;
             }
-
-            self.value = bits | (self.value << BITS);
+        } else if tail.len() >= BYTES_PER_LOAD {
+            #[cfg(target_pointer_width = "64")]
+            {
+                let mut in_bits: u64 = 0;
+                for &byte in tail.iter().take(7) {
+                    in_bits = (in_bits << 8) | u64::from(byte);
+                }
+                self.value = in_bits | (self.value << BITS);
+            }
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                let mut in_bits: u64 = 0;
+                for i in 0..3 {
+                    in_bits = (in_bits << 8) | u64::from(tail[i]);
+                }
+                self.value = in_bits | (self.value << BITS);
+            }
             self.bits += BITS;
             self.pos += BYTES_PER_LOAD;
         } else {
@@ -130,9 +213,11 @@ impl VP8HeaderBitReader {
     }
 
     /// Read a bit with given probability (0-255).
+    /// Split normalization per branch enables single-branch jump-threading
+    /// into callers (`if !b.read_bool(...)`).
     #[inline(always)]
     pub fn read_bool(&mut self, prob: u8) -> bool {
-        let mut range = self.range;
+        let range = self.range;
         if self.bits < 0 {
             self.load_new_bytes();
         }
@@ -140,21 +225,20 @@ impl VP8HeaderBitReader {
         let pos = self.bits;
         let split = (range.wrapping_mul(u32::from(prob))) >> 8;
         let value = (self.value >> pos) as u32;
-        let bit = value > split;
-
-        if bit {
-            range -= split;
+        if value > split {
+            let r = range - split;
             self.value = self.value.wrapping_sub((u64::from(split) + 1) << pos);
+            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            self.bits = pos - shift;
+            self.range = (r << shift).wrapping_sub(1);
+            true
         } else {
-            range = split + 1;
+            let r = split + 1;
+            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            self.bits = pos - shift;
+            self.range = (r << shift).wrapping_sub(1);
+            false
         }
-
-        let shift = 7 ^ (31 ^ range.leading_zeros() as i32);
-        range <<= shift;
-        self.bits -= shift;
-        self.range = range.wrapping_sub(1);
-
-        bit
     }
 
     /// Read a bit with probability 128 (50/50).
@@ -163,7 +247,7 @@ impl VP8HeaderBitReader {
         self.read_bool(128)
     }
 
-    /// Read n bits as an unsigned value (MSB first)
+    /// Read n bits as an unsigned value (MSB first).
     #[inline(always)]
     pub fn read_literal(&mut self, n: u8) -> u8 {
         let mut v = 0u8;
@@ -173,7 +257,7 @@ impl VP8HeaderBitReader {
         v
     }
 
-    /// Read optional signed value (flag + magnitude + sign)
+    /// Read optional signed value (flag + magnitude + sign).
     #[inline]
     pub fn read_optional_signed_value(&mut self, n: u8) -> i32 {
         if !self.read_flag() {
@@ -187,14 +271,7 @@ impl VP8HeaderBitReader {
         }
     }
 
-    /// Check if we've read past the end
-    #[inline]
-    #[allow(dead_code)]
-    pub fn is_eof(&self) -> bool {
-        self.eof
-    }
-
-    /// Check that reads were valid, returning an error if EOF was hit
+    /// Check that reads were valid, returning an error if EOF was hit.
     #[inline]
     pub fn check<T>(&self, value: T) -> Result<T, InternalDecodeError> {
         if self.eof {
@@ -205,9 +282,37 @@ impl VP8HeaderBitReader {
     }
 }
 
-impl Default for VP8HeaderBitReader {
-    fn default() -> Self {
-        Self::new()
+/// Zero-copy borrowed storage for multiple token partitions.
+pub(crate) struct VP8BorrowedPartitions<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) boundaries: [(usize, usize); 8],
+    pub(crate) states: [VP8BitReaderState; 8],
+    pub(crate) num_partitions: usize,
+}
+
+impl<'a> VP8BorrowedPartitions<'a> {
+    /// Initialize partition states directly over a borrowed bitstream slice.
+    pub fn init_from_slice(data: &'a [u8], boundaries: &[(usize, usize)]) -> Self {
+        let num_partitions = boundaries.len().min(8);
+        let mut bounds = [(0, 0); 8];
+        let mut states = [VP8BitReaderState::default(); 8];
+        for (i, &(start, len)) in boundaries.iter().take(8).enumerate() {
+            bounds[i] = (start, len);
+            states[i] = VP8BitReaderState::init_from_slice(&data[start..start + len]);
+        }
+        Self {
+            data,
+            boundaries: bounds,
+            states,
+            num_partitions,
+        }
+    }
+
+    /// Get an active reader for partition `p`.
+    #[inline]
+    pub fn active_reader(&mut self, p: usize) -> ActivePartitionReader<'_> {
+        let (start, len) = self.boundaries[p];
+        ActivePartitionReader::new(&self.data[start..start + len], &mut self.states[p])
     }
 }
 
@@ -319,6 +424,23 @@ impl VP8Partitions {
         }
     }
 
+    /// Borrow owned partition data as a [`VP8BorrowedPartitions`].
+    #[inline]
+    pub(crate) fn as_borrowed(&self) -> VP8BorrowedPartitions<'_> {
+        VP8BorrowedPartitions {
+            data: &self.data,
+            boundaries: self.boundaries,
+            states: self.states,
+            num_partitions: self.num_partitions,
+        }
+    }
+
+    /// Save updated partition states back from a [`VP8BorrowedPartitions`].
+    #[inline]
+    pub(crate) fn save_states(&mut self, states: &[VP8BitReaderState; 8]) {
+        self.states = *states;
+    }
+
     /// Get an active reader for partition p.
     /// Copies state fields into local storage for register-friendly access,
     /// writes back on drop.
@@ -380,124 +502,37 @@ impl<'a> ActivePartitionReader<'a> {
         }
     }
 
-    #[cold]
-    fn load_final_bytes(&mut self) {
-        if self.pos < self.data.len() {
-            self.bits += 8;
-            self.value = u64::from(self.data[self.pos]) | (self.value << 8);
-            self.pos += 1;
-        } else if !self.eof {
-            self.value <<= 8;
-            self.bits += 8;
-            self.eof = true;
-        } else {
-            self.bits = 0;
-        }
-    }
-
-    /// Load 7 bytes (56 bits) into the value buffer.
-    ///
-    /// Takes a sub-slice `tail = &data[pos..]` first (single bounds check on pos),
-    /// then checks `tail.len() >= 8`. LLVM can prove the 8-byte read is in bounds.
-    #[inline(always)]
-    fn load_new_bytes(&mut self) {
-        let tail = &self.data[self.pos..];
-        if tail.len() >= 8 {
-            #[cfg(target_pointer_width = "64")]
-            {
-                let chunk: [u8; 8] = tail[..8].try_into().unwrap();
-                let bits = u64::from_be_bytes(chunk) >> 8;
-                self.value = bits | (self.value << BITS);
-                self.bits += BITS;
-                self.pos += BYTES_PER_LOAD;
-            }
-
-            #[cfg(not(target_pointer_width = "64"))]
-            {
-                let mut in_bits: u64 = 0;
-                for i in 0..3 {
-                    in_bits = (in_bits << 8) | u64::from(tail[i]);
-                }
-                self.value = in_bits | (self.value << BITS);
-                self.bits += BITS;
-                self.pos += BYTES_PER_LOAD;
-            }
-        } else if tail.len() >= BYTES_PER_LOAD {
-            // Exactly 7 bytes remaining (rare, only happens once at partition end).
-            #[cfg(target_pointer_width = "64")]
-            {
-                let mut in_bits: u64 = 0;
-                for &byte in tail.iter().take(7) {
-                    in_bits = (in_bits << 8) | u64::from(byte);
-                }
-                self.value = in_bits | (self.value << BITS);
-            }
-
-            #[cfg(not(target_pointer_width = "64"))]
-            {
-                let mut in_bits: u64 = 0;
-                for i in 0..3 {
-                    in_bits = (in_bits << 8) | u64::from(tail[i]);
-                }
-                self.value = in_bits | (self.value << BITS);
-            }
-
-            self.bits += BITS;
-            self.pos += BYTES_PER_LOAD;
-        } else {
-            self.load_final_bytes();
-        }
-    }
-
+    #[cfg(test)]
     #[inline(always)]
     pub fn get_bit(&mut self, prob: u8) -> i32 {
-        let mut range = self.range;
-        if self.bits < 0 {
-            self.load_new_bytes();
-        }
-
-        let pos = self.bits;
-        let split = (range.wrapping_mul(u32::from(prob))) >> 8;
-        let value = (self.value >> pos) as u32;
-        let bit = if value > split { 1 } else { 0 };
-
-        if bit != 0 {
-            range -= split;
-            self.value = self.value.wrapping_sub((u64::from(split) + 1) << pos);
-        } else {
-            range = split + 1;
-        }
-
-        let shift = 7 ^ (31 ^ range.leading_zeros() as i32);
-        range <<= shift;
-        self.bits -= shift;
-        self.range = range.wrapping_sub(1);
-
+        let mut local = self.copy_local();
+        let bit = i32::from(local.get_bit_bool(prob));
+        self.commit_local(&local);
         bit
     }
 
-    /// VP8GetSigned - optimized branchless sign bit reading with prob=128.
-    /// Returns +v or -v based on the next bit.
+    /// Create a stack-local by-value copy of hot reader state so LLVM pins
+    /// `(value, range, bits, pos)` in CPU registers inside `read_coefficients`.
     #[inline(always)]
-    pub fn get_signed(&mut self, v: i32) -> i32 {
-        if self.bits < 0 {
-            self.load_new_bytes();
+    pub(crate) fn copy_local(&self) -> LocalBitReader<'a> {
+        LocalBitReader {
+            data: self.data,
+            value: self.value,
+            range: self.range,
+            bits: self.bits,
+            pos: self.pos,
+            eof: self.eof,
         }
+    }
 
-        let pos = self.bits;
-        let split = self.range >> 1;
-        let value = (self.value >> pos) as u32;
-        // mask = -1 if value > split, else 0
-        let mask = (split.wrapping_sub(value) as i32) >> 31;
-
-        self.bits -= 1;
-        self.range = self.range.wrapping_add(mask as u32);
-        self.range |= 1;
-
-        let term = (u64::from(split) + 1) & (mask as u32 as u64);
-        self.value = self.value.wrapping_sub(term << pos);
-
-        (v ^ mask) - mask
+    /// Commit state back from a [`LocalBitReader`].
+    #[inline(always)]
+    pub(crate) fn commit_local(&mut self, local: &LocalBitReader<'a>) {
+        self.value = local.value;
+        self.range = local.range;
+        self.bits = local.bits;
+        self.pos = local.pos;
+        self.eof = local.eof;
     }
 
     #[inline(always)]
@@ -514,6 +549,170 @@ impl Drop for ActivePartitionReader<'_> {
         self.save_to.bits = self.bits;
         self.save_to.pos = self.pos;
         self.save_to.eof = self.eof;
+    }
+}
+
+/// Cold tail refill for the last <8 bytes of a partition.
+///
+/// Takes and returns fields by value so callers (`LocalBitReader`) never have
+/// their address taken, letting LLVM keep `(value, range, bits, pos)` in CPU
+/// registers with zero per-bit stack spills.
+#[cold]
+#[inline(never)]
+fn load_tail_slow(
+    data: &[u8],
+    mut pos: usize,
+    mut value: u64,
+    mut bits: i32,
+    mut eof: bool,
+) -> (usize, u64, i32, bool) {
+    let tail = &data[pos..];
+    if tail.len() >= BYTES_PER_LOAD {
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut in_bits: u64 = 0;
+            for &byte in tail.iter().take(7) {
+                in_bits = (in_bits << 8) | u64::from(byte);
+            }
+            value = in_bits | (value << BITS);
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let mut in_bits: u64 = 0;
+            for i in 0..3 {
+                in_bits = (in_bits << 8) | u64::from(tail[i]);
+            }
+            value = in_bits | (value << BITS);
+        }
+        bits += BITS;
+        pos += BYTES_PER_LOAD;
+    } else if pos < data.len() {
+        bits += 8;
+        value = u64::from(data[pos]) | (value << 8);
+        pos += 1;
+    } else if !eof {
+        value <<= 8;
+        bits += 8;
+        eof = true;
+    } else {
+        bits = 0;
+    }
+    (pos, value, bits, eof)
+}
+
+/// Register-resident by-value bit reader used inside `read_coefficients`.
+///
+/// Keeping fields in a local value whose address never escapes allows LLVM SROA
+/// to pin `(value, range, bits, pos)` in CPU registers with zero stack spills.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalBitReader<'a> {
+    data: &'a [u8],
+    value: u64,
+    range: u32,
+    bits: i32,
+    pos: usize,
+    eof: bool,
+}
+
+impl<'a> LocalBitReader<'a> {
+    #[inline(always)]
+    fn load_new_bytes(&mut self) {
+        if let Some(tail) = self.data.get(self.pos..)
+            && tail.len() >= 8
+        {
+            #[cfg(target_pointer_width = "64")]
+            {
+                let chunk: [u8; 8] = tail[..8].try_into().unwrap();
+                let bits = u64::from_be_bytes(chunk) >> 8;
+                self.value = bits | (self.value << BITS);
+                self.bits += BITS;
+                self.pos += BYTES_PER_LOAD;
+            }
+            #[cfg(not(target_pointer_width = "64"))]
+            {
+                let mut in_bits: u64 = 0;
+                for i in 0..3 {
+                    in_bits = (in_bits << 8) | u64::from(tail[i]);
+                }
+                self.value = in_bits | (self.value << BITS);
+                self.bits += BITS;
+                self.pos += BYTES_PER_LOAD;
+            }
+        } else {
+            let (pos, value, bits, eof) =
+                load_tail_slow(self.data, self.pos, self.value, self.bits, self.eof);
+            self.pos = pos;
+            self.value = value;
+            self.bits = bits;
+            self.eof = eof;
+        }
+    }
+
+    /// Single-branch boolean read.
+    #[inline(always)]
+    pub(crate) fn get_bit_bool(&mut self, prob: u8) -> bool {
+        let range = self.range;
+        if self.bits < 0 {
+            self.load_new_bytes();
+        }
+        let pos = self.bits;
+        let split = (range.wrapping_mul(u32::from(prob))) >> 8;
+        let value = (self.value >> pos) as u32;
+        if value > split {
+            let r = range - split;
+            self.value = self.value.wrapping_sub((u64::from(split) + 1) << pos);
+            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            self.bits = pos - shift;
+            self.range = (r << shift).wrapping_sub(1);
+            true
+        } else {
+            let r = split + 1;
+            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            self.bits = pos - shift;
+            self.range = (r << shift).wrapping_sub(1);
+            false
+        }
+    }
+
+    /// Branchless bit read returning `0` or `1`.
+    #[inline(always)]
+    pub(crate) fn get_bit_val(&mut self, prob: u8) -> i32 {
+        let range = self.range;
+        if self.bits < 0 {
+            self.load_new_bytes();
+        }
+        let pos = self.bits;
+        let split = (range.wrapping_mul(u32::from(prob))) >> 8;
+        let value = (self.value >> pos) as u32;
+        let bit = value > split;
+        let bigsplit = (u64::from(split) + 1) << pos;
+        let r = if bit { range - split } else { split + 1 };
+        let new_val = self.value.wrapping_sub(bigsplit);
+        self.value = if bit { new_val } else { self.value };
+        let shift = ((r | 1).leading_zeros() as i32) - 24;
+        self.bits = pos - shift;
+        self.range = (r << shift).wrapping_sub(1);
+        i32::from(bit)
+    }
+
+    /// Branchless VP8GetSigned.
+    #[inline(always)]
+    pub(crate) fn get_signed(&mut self, v: i32) -> i32 {
+        if self.bits < 0 {
+            self.load_new_bytes();
+        }
+        let pos = self.bits;
+        let split = self.range >> 1;
+        let value = (self.value >> pos) as u32;
+        let mask = (split.wrapping_sub(value) as i32) >> 31;
+
+        self.bits = pos - 1;
+        self.range = self.range.wrapping_add(mask as u32) | 1;
+
+        let term = (u64::from(split) + 1) & (mask as u32 as u64);
+        self.value = self.value.wrapping_sub(term << pos);
+
+        (v ^ mask) - mask
     }
 }
 

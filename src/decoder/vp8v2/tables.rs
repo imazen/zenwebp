@@ -120,7 +120,7 @@ impl FrameTables {
         Self {
             dequant: [[DequantPair::default(); 3]; MAX_SEGMENTS],
             filter: [[PrecomputedFilterParams::default(); 2]; MAX_SEGMENTS],
-            probs_by_pos: Box::new([[[[0u8; 11]; 3]; 17]; 4]),
+            probs_by_pos: bytemuck::allocation::zeroed_box(),
             filter_type: false,
             filter_level: 0,
             sharpness_level: 0,
