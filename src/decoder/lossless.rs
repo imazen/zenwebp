@@ -71,7 +71,7 @@ pub(crate) fn emit_rgb_rows(
     if width == 0 || num_rows == 0 {
         return;
     }
-    let res = garb::bytes::bgra_to_rgb_strided(
+    let res = crate::packed_pixels::bgra_to_rgb_strided(
         bytemuck::cast_slice(src),
         dst,
         width,
@@ -112,7 +112,7 @@ pub(crate) fn emit_rgba_rows(
     if width == 0 || num_rows == 0 {
         return;
     }
-    let res = garb::bytes::bgra_to_rgba_strided(
+    let res = crate::packed_pixels::bgra_to_rgba_strided(
         bytemuck::cast_slice(src),
         dst,
         width,
@@ -197,7 +197,7 @@ pub(crate) fn emit_bgr_rows(
     if width == 0 || num_rows == 0 {
         return;
     }
-    let res = garb::bytes::bgra_to_bgr_strided(
+    let res = crate::packed_pixels::bgra_to_bgr_strided(
         bytemuck::cast_slice(src),
         dst,
         width,
@@ -238,7 +238,7 @@ pub(crate) fn emit_argb_rows(
     if width == 0 || num_rows == 0 {
         return;
     }
-    let res = garb::bytes::bgra_to_argb_strided(
+    let res = crate::packed_pixels::bgra_to_argb_strided(
         bytemuck::cast_slice(src),
         dst,
         width,

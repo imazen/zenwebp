@@ -19,10 +19,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use enough::Unstoppable;
 use rayon::prelude::*;
-use zenpixels_convert::PixelBufferConvertTypedExt;
-use zenpng::PngDecodeConfig;
 
 // 20 log-spaced sizes covering tiny → large.
 const SIZES: &[u32] = &[
@@ -50,20 +47,31 @@ fn parse_args() -> (PathBuf, PathBuf) {
 
 fn load_png_rgb8(path: &PathBuf) -> Option<(Vec<u8>, u32, u32)> {
     let bytes = fs::read(path).ok()?;
-    let output = zenpng::decode(&bytes, &PngDecodeConfig::default(), &Unstoppable).ok()?;
-    let w = output.info.width;
-    let h = output.info.height;
-    let rgb_buf = output.pixels.to_rgb8();
-    let slice = rgb_buf.as_slice();
-    if let Some(contiguous) = slice.as_contiguous_bytes() {
-        return Some((contiguous.to_vec(), w, h));
-    }
-    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for y in 0..h {
-        let row = slice.row(y);
-        out.extend_from_slice(&row[..(w as usize) * 3]);
-    }
-    Some((out, w, h))
+    let mut dec = png::Decoder::new(std::io::Cursor::new(&bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let (w, h) = (info.width, info.height);
+    let rgb = match info.color_type {
+        png::ColorType::Rgb => raw.to_vec(),
+        png::ColorType::Rgba => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect(),
+        png::ColorType::Grayscale => raw.iter().flat_map(|&g| [g, g, g]).collect(),
+        png::ColorType::GrayscaleAlpha => raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0]])
+            .collect(),
+        _ => return None,
+    };
+    Some((rgb, w, h))
 }
 
 fn resize_to(rgb: &[u8], w: u32, h: u32, target_max: u32) -> Option<(Vec<u8>, u32, u32)> {
@@ -76,7 +84,7 @@ fn resize_to(rgb: &[u8], w: u32, h: u32, target_max: u32) -> Option<(Vec<u8>, u3
     let new_w = ((w as f32 * scale).round() as u32).max(1);
     let new_h = ((h as f32 * scale).round() as u32).max(1);
     let cfg = zenresize::ResizeConfig::builder(w, h, new_w, new_h)
-        .format(zenresize::PixelDescriptor::RGB8_SRGB)
+        .format(zenresize::PixelFormat::RGB8_SRGB)
         .filter(zenresize::Filter::Mitchell)
         .srgb()
         .build();

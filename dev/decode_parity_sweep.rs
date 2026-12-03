@@ -247,17 +247,31 @@ fn check_file(name: &str, data: &[u8]) -> (Vec<Row>, Vec<(&'static str, String)>
 // ---------------------------------------------------------------------------
 
 fn load_png_rgba8(path: &Path) -> Option<(Vec<u8>, u32, u32, bool)> {
-    use zenpixels_convert::PixelBufferConvertTypedExt;
-    use zenpng::PngDecodeConfig;
     let bytes = std::fs::read(path).ok()?;
-    let output = zenpng::decode(&bytes, &PngDecodeConfig::default(), &zenwebp::Unstoppable).ok()?;
-    let (w, h) = (output.info.width, output.info.height);
-    let buf = output.pixels.to_rgba8();
-    let slice = buf.as_slice();
-    let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    for y in 0..h {
-        out.extend_from_slice(&slice.row(y)[..(w as usize) * 4]);
-    }
+    let mut dec = png::Decoder::new(std::io::Cursor::new(&bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let (w, h) = (info.width, info.height);
+    let out: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => raw.to_vec(),
+        png::ColorType::Rgb => raw
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
+        png::ColorType::Grayscale => raw.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
+        _ => return None,
+    };
     let has_alpha = out.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
     Some((out, w, h, has_alpha))
 }

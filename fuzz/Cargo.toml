@@ -15,15 +15,11 @@ path = ".."
 features = ["inventory"]
 
 [dependencies.zencodec]
-version = ">=0.2.0, <0.3.0"
+version = ">=0.3.0, <0.5.0"
 
-# The zencodec 0.2 family revision the root Cargo.toml patches; swap both for the
-# released zencodec before releasing.
+# Runtime pins from the root integration cohort (zencodec PR #215).
 [patch.crates-io]
-# Merged pixel-context bridge; keep root, fuzz and recompress on one revision.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "10b5e7612002a3780056380a57301c7cef532089" }
 
 # Prevent this from interfering with workspaces
 [workspace]

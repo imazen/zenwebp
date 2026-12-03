@@ -65,8 +65,9 @@ checksum = "ab90f361db038ba3135da12c938c328fb43a012992101879e3d6ebccb4d7eba8"
 
 [[package]]
 name = "zenpixels"
-version = "0.3.1"
-source = "git+https://github.com/imazen/zenpixels?rev=bfb13e72db869f9609ba8d7f5bb3bdf41b124bdd#bfb13e72db869f9609ba8d7f5bb3bdf41b124bdd"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5805966a788263fabc9324acc8512472b281959206770bb739b3f8da2426590"
 dependencies = [
  "bytemuck",
  "whereat",
@@ -76,5 +77,6 @@ dependencies = [
 name = "zenwebp-byte-stride-check"
 version = "0.0.0"
 dependencies = [
+ "whereat",
  "zenpixels",
 ]

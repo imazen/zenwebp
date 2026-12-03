@@ -70,10 +70,10 @@ fn swizzle_row_inplace(row: &mut [u8], format: OutputFormat) {
             }
         }
         OutputFormat::Bgra => {
-            let _ = garb::bytes::rgba_to_bgra_inplace(row);
+            let _ = crate::packed_pixels::rgba_to_bgra_inplace(row);
         }
         OutputFormat::Argb => {
-            let _ = garb::bytes::rgba_to_argb_inplace(row);
+            let _ = crate::packed_pixels::rgba_to_argb_inplace(row);
         }
     }
 }

@@ -141,9 +141,6 @@ impl DecoderContext {
         stop: Option<&dyn enough::Stop>,
         pulse: Option<&dyn how_far::Pulse>,
     ) -> Result<(u16, u16), whereat::At<DecodeError>> {
-        if let Some(stop) = stop {
-            stop.check().map_err(|e| at!(DecodeError::from(e)))?;
-        }
         let format = match bpp {
             3 => OutputFormat::Rgb,
             4 => OutputFormat::Rgba,
@@ -153,6 +150,22 @@ impl DecoderContext {
                 ))));
             }
         };
+        self.decode_to_format_with_stop(data, output, format, stop, pulse)
+    }
+
+    /// Decode a VP8 frame into `output` in any supported [`OutputFormat`].
+    pub(crate) fn decode_to_format_with_stop(
+        &mut self,
+        data: &[u8],
+        output: &mut Vec<u8>,
+        format: OutputFormat,
+        stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> Result<(u16, u16), whereat::At<DecodeError>> {
+        if let Some(stop) = stop {
+            stop.check().map_err(|e| at!(DecodeError::from(e)))?;
+        }
+        let bpp = format.bpp();
 
         let (mut hdr, mut parts) = self.parse_header_borrowed(data)?;
         let w = self.tables.width;
