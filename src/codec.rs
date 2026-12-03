@@ -10,8 +10,9 @@
 //! | zencodec | zenwebp adapter |
 //! |----------------|-----------------|
 //! | `EncoderConfig` | [`WebpEncoderConfig`] |
-//! | `EncodeJob<'a>` | [`WebpEncodeJob`] |
+//! | `EncodeJob` | [`WebpEncodeJob`] |
 //! | `Encoder` | [`WebpEncoder`] |
+//! | `RowEncoder` | [`WebpRowEncoder`] |
 //! | `AnimationFrameEncoder` | [`WebpAnimationFrameEncoder`] |
 //! | `DecoderConfig` | [`WebpDecoderConfig`] |
 //! | `DecodeJob<'a>` | [`WebpDecodeJob`] |
@@ -40,7 +41,7 @@ use crate::encoder::config::EncoderConfig;
 use crate::mux::{AnimationConfig, AnimationDecoder, AnimationEncoder, MuxError};
 use crate::{DecodeConfig, DecodeError, DecodeRequest, EncodeError, EncodeRequest, PixelLayout};
 
-/// Convert the public [`zencodec::AllocPreference`] into the decoder-internal
+/// Convert the public [`zencodec::resources::AllocPreference`] into the decoder-internal
 /// [`crate::decoder::alloc_util::AllocPreference`] mirror.
 ///
 /// This is the single boundary where the optional `zencodec` policy crosses
@@ -48,12 +49,12 @@ use crate::{DecodeConfig, DecodeError, DecodeRequest, EncodeError, EncodeRequest
 /// so it always sees [`CodecDefault`](crate::decoder::alloc_util::AllocPreference::CodecDefault).
 #[inline]
 fn alloc_pref_from_zencodec(
-    pref: zencodec::AllocPreference,
+    pref: zencodec::resources::AllocPreference,
 ) -> crate::decoder::alloc_util::AllocPreference {
     use crate::decoder::alloc_util::AllocPreference as Internal;
     match pref {
-        zencodec::AllocPreference::Fallible => Internal::Fallible,
-        zencodec::AllocPreference::Infallible => Internal::Infallible,
+        zencodec::resources::AllocPreference::Fallible => Internal::Fallible,
+        zencodec::resources::AllocPreference::Infallible => Internal::Infallible,
         // CodecDefault and any future #[non_exhaustive] variant → defer to the
         // per-site default.
         _ => Internal::CodecDefault,
@@ -298,15 +299,20 @@ impl WebpEncoderConfig {
         &mut self.inner
     }
 
-    /// Set calibrated quality (inherent convenience, delegates to trait).
+    /// Set calibrated quality (0.0–100.0, libjpeg-turbo SSIMULACRA2 scale).
     #[must_use]
-    pub fn with_calibrated_quality(self, quality: f32) -> Self {
-        <Self as zencodec::encode::EncoderConfig>::with_generic_quality(self, quality)
+    pub fn with_calibrated_quality(mut self, quality: f32) -> Self {
+        let clamped = quality.clamp(0.0, 100.0);
+        self.trait_quality = Some(clamped);
+        let native = calibrated_webp_quality(clamped);
+        self.inner = self.inner.with_quality(native);
+        self
     }
 
-    /// Get calibrated quality (inherent convenience, delegates to trait).
+    /// Get calibrated quality, if set via [`with_calibrated_quality`](Self::with_calibrated_quality)
+    /// or [`with_fidelity`](zencodec::encode::EncoderConfig::with_fidelity).
     pub fn calibrated_quality(&self) -> Option<f32> {
-        <Self as zencodec::encode::EncoderConfig>::generic_quality(self)
+        self.trait_quality
     }
 
     /// Set effort (inherent convenience, delegates to trait).
@@ -452,27 +458,6 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
         self.trait_effort
     }
 
-    fn with_generic_quality(mut self, quality: f32) -> Self {
-        let clamped = quality.clamp(0.0, 100.0);
-        self.trait_quality = Some(clamped);
-        let native = calibrated_webp_quality(clamped);
-        self.inner = self.inner.with_quality(native);
-        self
-    }
-
-    fn generic_quality(&self) -> Option<f32> {
-        self.trait_quality
-    }
-
-    fn with_lossless(mut self, lossless: bool) -> Self {
-        self.inner = self.inner.with_lossless(lossless);
-        self
-    }
-
-    fn is_lossless(&self) -> Option<bool> {
-        Some(matches!(self.inner, EncoderConfig::Lossless(_)))
-    }
-
     /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively as
     /// WebP allows.
     ///
@@ -491,7 +476,7 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
     /// pass-through over-shot (quality 70 lands near SSIM2 81, not 70). See
     /// `benchmarks/codec_metric_to_q_2026-06-23.md`.
     ///
-    /// The lossy arms switch to VP8 first (`with_lossless(false)`, which
+    /// The lossy arms switch to VP8 first (`with_lossless_mode(false)`, which
     /// preserves quality/method) so the request is honored and
     /// `resolved_target_fidelity` reports it correctly even from a
     /// lossless-configured start.
@@ -537,22 +522,22 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
         ];
 
         match fidelity {
-            Fidelity::Lossless => self.with_lossless(true),
+            Fidelity::Lossless => self.with_lossless_mode(true),
             Fidelity::Lossy(LossyTarget::CodecSpecificQuality(q)) => {
-                self.with_lossless(false).with_generic_quality(q)
+                self.with_lossless_mode(false).with_calibrated_quality(q)
             }
             Fidelity::Lossy(LossyTarget::ApproxSsim2(s)) => {
                 let q = interp_quality(SSIM2_TO_Q, s).clamp(0.0, 100.0);
-                set_native_quality(self.with_lossless(false), q)
+                set_native_quality(self.with_lossless_mode(false), q)
             }
             Fidelity::Lossy(LossyTarget::ApproxButteraugli(d)) => {
                 let q = interp_quality(BUTTER_MAX_TO_Q, d).clamp(0.0, 100.0);
-                set_native_quality(self.with_lossless(false), q)
+                set_native_quality(self.with_lossless_mode(false), q)
             }
             // Unsupported metric targets keep the selected quality. Report
             // that actual fallback rather than claiming the metric or None.
             _ => {
-                let mut config = self.with_lossless(false);
+                let mut config = self.with_lossless_mode(false);
                 config
                     .trait_quality
                     .get_or_insert(config.inner.get_quality());
@@ -563,10 +548,10 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
 
     fn resolved_target_fidelity(&self) -> Option<zencodec::encode::Fidelity> {
         use zencodec::encode::Fidelity;
-        if self.is_lossless() == Some(true) {
+        if matches!(self.inner, EncoderConfig::Lossless(_)) {
             Some(Fidelity::Lossless)
         } else {
-            self.generic_quality().map(Fidelity::codec_quality)
+            self.calibrated_quality().map(Fidelity::codec_quality)
         }
     }
 
@@ -640,8 +625,97 @@ pub struct WebpEncodeJob {
     policy: Option<zencodec::encode::EncodePolicy>,
 }
 
+fn minimal_orientation_exif(orientation: Orientation) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(26);
+    buf.extend_from_slice(b"II"); // little-endian TIFF
+    buf.extend_from_slice(&42u16.to_le_bytes()); // classic TIFF magic
+    buf.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+    buf.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD0 entry
+    buf.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+    buf.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+    buf.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+    buf.extend_from_slice(&u16::from(orientation.to_exif()).to_le_bytes()); // inline value
+    buf.extend_from_slice(&0u16.to_le_bytes()); // inline pad
+    buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD offset = 0
+    buf
+}
+
+fn upsert_classic_tiff_orientation(data: &[u8], orientation: Orientation) -> Option<Vec<u8>> {
+    use zencodec::exif::{ByteOrder, ClassicTiff};
+
+    const TAG_ORIENTATION: u16 = 0x0112;
+    const MAX_IFD_ENTRIES: u16 = 1000;
+
+    let tiff = ClassicTiff::parse(data)?;
+    let count = tiff.order.read_u16(tiff.tiff, tiff.ifd0_offset)?;
+    if count > MAX_IFD_ENTRIES {
+        return None;
+    }
+    let entries_start = tiff.ifd0_offset.checked_add(2)?;
+    let entries_end = entries_start.checked_add(usize::from(count).checked_mul(12)?)?;
+    let next_ifd_end = entries_end.checked_add(4)?;
+    let next_ifd = tiff.tiff.get(entries_end..next_ifd_end)?;
+
+    let w16 = |dst: &mut [u8], v: u16| match tiff.order {
+        ByteOrder::Little => dst.copy_from_slice(&v.to_le_bytes()),
+        ByteOrder::Big => dst.copy_from_slice(&v.to_be_bytes()),
+    };
+    let w32 = |dst: &mut [u8], v: u32| match tiff.order {
+        ByteOrder::Little => dst.copy_from_slice(&v.to_le_bytes()),
+        ByteOrder::Big => dst.copy_from_slice(&v.to_be_bytes()),
+    };
+
+    let mut orient_entry = [0u8; 12];
+    w16(&mut orient_entry[0..2], TAG_ORIENTATION);
+    w16(&mut orient_entry[2..4], 3); // SHORT
+    w32(&mut orient_entry[4..8], 1); // count = 1
+    w16(&mut orient_entry[8..10], u16::from(orientation.to_exif()));
+
+    let mut rebuilt = Vec::with_capacity(usize::from(count) + 1);
+    let mut inserted = false;
+    for i in 0..usize::from(count) {
+        let off = entries_start + i * 12;
+        let entry = &tiff.tiff[off..off + 12];
+        let tag = tiff.order.read_u16(tiff.tiff, off)?;
+        if tag == TAG_ORIENTATION {
+            continue;
+        }
+        if !inserted && tag > TAG_ORIENTATION {
+            rebuilt.push(orient_entry);
+            inserted = true;
+        }
+        let mut copy = [0u8; 12];
+        copy.copy_from_slice(entry);
+        rebuilt.push(copy);
+    }
+    if !inserted {
+        rebuilt.push(orient_entry);
+    }
+    let new_count = u16::try_from(rebuilt.len()).ok()?;
+
+    let extra = 1 + 2 + rebuilt.len() * 12 + 4;
+    let mut out = Vec::with_capacity(data.len().checked_add(extra)?);
+    out.extend_from_slice(data);
+    if !(out.len() - tiff.prefix_len).is_multiple_of(2) {
+        out.push(0);
+    }
+    let new_ifd0_off = u32::try_from(out.len() - tiff.prefix_len).ok()?;
+    w32(
+        &mut out[tiff.prefix_len + 4..tiff.prefix_len + 8],
+        new_ifd0_off,
+    );
+
+    let mut count_bytes = [0u8; 2];
+    w16(&mut count_bytes, new_count);
+    out.extend_from_slice(&count_bytes);
+    for entry in rebuilt {
+        out.extend_from_slice(&entry);
+    }
+    out.extend_from_slice(next_ifd);
+    Some(out)
+}
+
 impl WebpEncodeJob {
-    #[allow(deprecated)] // Retained shared serializer; no local TIFF writer.
     fn prepared_exif(&self) -> Result<Option<Arc<[u8]>>, At<zencodec::CodecError>> {
         let original = self.exif.as_deref();
         let tagged = original.and_then(zencodec::helpers::parse_exif_orientation);
@@ -650,19 +724,20 @@ impl WebpEncodeJob {
         {
             return Ok(self.exif.clone());
         }
-        let mut exif = match original {
-            Some(bytes) => zencodec::exif::Exif::parse(bytes).ok_or_else(|| {
-                at!(zencodec::CodecError::new(
-                    Some("zenwebp"),
-                    zencodec::ErrorCategory::Request(zencodec::RequestError::Invalid(
-                        zencodec::InvalidKind::Parameters
+        let bytes = match original {
+            Some(bytes) => zencodec::helpers::set_exif_orientation(bytes, self.orientation)
+                .or_else(|| upsert_classic_tiff_orientation(bytes, self.orientation))
+                .ok_or_else(|| {
+                    at!(zencodec::CodecError::new(
+                        Some("zenwebp"),
+                        zencodec::ErrorCategory::Request(zencodec::errors::RequestError::Invalid(
+                            zencodec::errors::InvalidKind::Parameters
+                        ))
                     ))
-                ))
-            })?,
-            None => zencodec::exif::Exif::default(),
+                })?,
+            None => minimal_orientation_exif(self.orientation),
         };
-        exif.set_orientation(self.orientation);
-        Ok(Some(Arc::from(exif.to_bytes())))
+        Ok(Some(Arc::from(bytes)))
     }
 
     fn build_inner_config(&self) -> EncoderConfig {
@@ -717,6 +792,7 @@ impl WebpEncodeJob {
 impl zencodec::encode::EncodeJob for WebpEncodeJob {
     type Error = At<zencodec::CodecError>;
     type Enc = WebpEncoder;
+    type RowEnc = WebpRowEncoder;
     type AnimationFrameEnc = WebpAnimationFrameEncoder;
 
     /// Cancellation and progress. A still encode declares 100 units and
@@ -761,6 +837,10 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
         self
     }
 
+    fn resource_limits(&self) -> Option<ResourceLimits> {
+        Some(self.limits)
+    }
+
     fn with_canvas_size(mut self, width: u32, height: u32) -> Self {
         self.canvas_size = Some((width, height));
         self
@@ -776,10 +856,9 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
         let inner_config = self.build_inner_config();
         let policy = self.policy.unwrap_or_default();
         // Metadata retention is no longer gated here with a coarse all-or-nothing
-        // `resolve_icc/exif/xmp` switch. The blessed path is
-        // `EncodeJob::with_metadata_policy`, whose provided default filters via
-        // `Metadata::filtered` (sub-field EXIF retention, ICC drop rules, and
-        // orientation-tag reconciliation) *before* the bytes reach this job — so
+        // `resolve_icc/exif/xmp` switch. Callers filter metadata upfront (e.g., via
+        // `zenmeta::metadata::filter` for sub-field EXIF retention, ICC drop rules,
+        // and orientation-tag reconciliation) *before* the bytes reach this job — so
         // by the time we get here, `self.icc/exif/xmp` already reflect the
         // caller's retention choice. Pass them through verbatim.
         //
@@ -794,9 +873,55 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
             cicp: self.cicp,
             color_policy: policy.resolve_color(zencodec::ColorEmitPolicy::Balanced),
             limits: self.limits,
-            canvas_size: self.canvas_size,
+        })
+    }
+
+    fn row_encoder(
+        self,
+        declaration: &zencodec::encode::EncodeDeclaration,
+    ) -> Result<WebpRowEncoder, At<zencodec::CodecError>> {
+        use zencodec::encode::{EncodePlan, InputRetention, OutputTiming, RowEncoder};
+
+        if let Some(pulse) = self.pulse.as_ref() {
+            enough::Stop::check(pulse)
+                .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+        }
+        let (width, height) = (declaration.width, declaration.height);
+        if width == 0 || height == 0 || width > 16384 || height > 16384 {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidDimensions
+            )));
+        }
+        if let Some(canvas) = self.canvas_size
+            && canvas != (width, height)
+        {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize(
+                    "declared row-encode dimensions do not match canvas_size".into()
+                )
+            )));
+        }
+        if declaration.validate_format().is_err()
+            || !supports_still_input(&declaration.pixel_format)
+        {
+            return Err(WebpRowEncoder::reject(UnsupportedOperation::RowLevelEncode));
+        }
+        declaration.validate_exact_depth().map_err(|e| {
+            zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(alloc::format!("{e}"))))
+        })?;
+        self.limits.check_dimensions(width, height).map_err(|e| {
+            zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                e.kind(),
+                alloc::format!("{e}")
+            )))
+        })?;
+        let encoder = self.encoder()?;
+        Ok(WebpRowEncoder {
+            encoder,
+            declaration: declaration.clone(),
+            plan: EncodePlan::rows(OutputTiming::AT_FINISH)
+                .with_retention(InputRetention::FullFrame),
             stream: None,
-            declaration: None,
         })
     }
 
@@ -881,9 +1006,19 @@ pub struct WebpEncoder {
     /// to `ColorEmitPolicy::Balanced`).
     color_policy: zencodec::ColorEmitPolicy,
     limits: ResourceLimits,
-    canvas_size: Option<(u32, u32)>,
+}
+
+/// Started row-level WebP encoder.
+///
+/// Buffers pushed strips in the encoder's native input layout and encodes on
+/// [`RowEncoder::finish_output`](zencodec::encode::RowEncoder::finish_output),
+/// reporting [`OutputTiming::AT_FINISH`](zencodec::encode::OutputTiming::AT_FINISH)
+/// and [`InputRetention::FullFrame`](zencodec::encode::InputRetention::FullFrame).
+pub struct WebpRowEncoder {
+    encoder: WebpEncoder,
+    declaration: zencodec::encode::EncodeDeclaration,
+    plan: zencodec::encode::EncodePlan,
     stream: Option<StreamAccum>,
-    declaration: Option<(u32, u32, PixelFormat)>,
 }
 
 impl WebpEncoder {
@@ -1079,60 +1214,32 @@ impl zencodec::encode::Encoder for WebpEncoder {
         EncodeError::from(op).into()
     }
 
-    fn preferred_strip_height(&self) -> u32 {
-        match &self.inner_config {
-            // Row pair for chroma subsampling (YUV420 processes 2 rows at a time)
-            EncoderConfig::Lossy(_) => 2,
-            // Lossless has no row-level preference
-            EncoderConfig::Lossless(_) => 1,
-        }
-    }
-
     fn encode(self, pixels: PixelView<'_>) -> Result<EncodeOutput, At<zencodec::CodecError>> {
-        if self.declaration.is_some() || self.stream.is_some() {
-            return Err(zencodec::CodecError::of(at!(
-                EncodeError::InvalidBufferSize("one-shot encode after row encoding started".into())
-            )));
-        }
         let (buf, layout, w, h, stride) =
             pixels_to_webp_input(&pixels).map_err(zencodec::CodecError::of)?;
         self.do_encode(&buf, layout, w, h, stride, pixels.format())
             .map_err(zencodec::CodecError::of)
     }
+}
 
-    fn begin(
-        &mut self,
-        width: u32,
-        height: u32,
-        descriptor: PixelFormat,
-    ) -> Result<zencodec::encode::OutputTiming, Self::Error> {
-        if self.declaration.is_some() || self.stream.is_some() {
-            return Err(zencodec::CodecError::of(at!(
-                EncodeError::InvalidBufferSize("row encoding already started".into())
-            )));
+impl zencodec::encode::RowEncoder for WebpRowEncoder {
+    type Error = At<zencodec::CodecError>;
+
+    fn reject(op: UnsupportedOperation) -> At<zencodec::CodecError> {
+        EncodeError::from(op).into()
+    }
+
+    fn plan(&self) -> &zencodec::encode::EncodePlan {
+        &self.plan
+    }
+
+    fn preferred_strip_height(&self) -> u32 {
+        match &self.encoder.inner_config {
+            // Row pair for chroma subsampling (YUV420 processes 2 rows at a time)
+            EncoderConfig::Lossy(_) => 2,
+            // Lossless has no row-level preference
+            EncoderConfig::Lossless(_) => 1,
         }
-        if width == 0 || height == 0 || width > 16384 || height > 16384 {
-            return Err(zencodec::CodecError::of(at!(
-                EncodeError::InvalidDimensions
-            )));
-        }
-        if descriptor.validate().is_err() || !supports_still_input(&descriptor) {
-            return Err(Self::reject(UnsupportedOperation::RowLevelEncode));
-        }
-        self.limits.check_dimensions(width, height).map_err(|e| {
-            zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
-                e.kind(),
-                alloc::format!("{e}")
-            )))
-        })?;
-        if let Some(pulse) = self.pulse.as_ref() {
-            enough::Stop::check(pulse)
-                .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
-        }
-        // Admission is allocation-free and refusal leaves the owner unchanged.
-        self.declaration = Some((width, height, descriptor));
-        self.canvas_size = Some((width, height));
-        Ok(zencodec::encode::OutputTiming::AT_FINISH)
     }
 
     fn push_rows(&mut self, rows: PixelView<'_>) -> Result<(), At<zencodec::CodecError>> {
@@ -1142,7 +1249,7 @@ impl zencodec::encode::Encoder for WebpEncoder {
             )))
         };
         let strip_h = rows.height();
-        if let Some(pulse) = self.pulse.as_ref() {
+        if let Some(pulse) = self.encoder.pulse.as_ref() {
             enough::Stop::check(pulse)
                 .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
         }
@@ -1161,29 +1268,30 @@ impl zencodec::encode::Encoder for WebpEncoder {
             None => 0,
         };
         let total = previous.checked_add(strip_h).ok_or_else(bad_rows)?;
-        if rows.width() == 0 || rows.width() > 16384 || total > 16384 {
-            return Err(zencodec::CodecError::of(at!(
-                EncodeError::InvalidDimensions
-            )));
-        }
-        if let Some((width, height)) = self.canvas_size
-            && (width != rows.width() || total > height)
+        if rows.width() != self.declaration.width
+            || total > self.declaration.height
+            || &self.declaration.pixel_format != rows.format()
         {
             return Err(bad_rows());
         }
-        if let Some((_, _, descriptor)) = &self.declaration
-            && descriptor != rows.format()
-        {
-            return Err(bad_rows());
+        if let Some(exact) = self.declaration.exact_depth {
+            for y in 0..strip_h {
+                let row_view = rows.sub_rows(y, 1).map_err(|_| bad_rows())?;
+                let holds = exact.holds_for(&row_view).map_err(|e| {
+                    zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(alloc::format!(
+                        "{e}"
+                    ))))
+                })?;
+                if !holds {
+                    return Err(zencodec::CodecError::of(at!(
+                        EncodeError::InvalidBufferSize(alloc::format!(
+                            "row {} contradicted declared exact depth {exact:?}",
+                            previous + y
+                        ))
+                    )));
+                }
+            }
         }
-        self.limits
-            .check_dimensions(rows.width(), total)
-            .map_err(|e| {
-                zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
-                    e.kind(),
-                    alloc::format!("{e}")
-                )))
-            })?;
         if strip_h == 0 {
             return Ok(());
         }
@@ -1193,7 +1301,8 @@ impl zencodec::encode::Encoder for WebpEncoder {
         let append_bytes = row_bytes
             .checked_mul(strip_h as usize)
             .ok_or_else(bad_rows)?;
-        self.limits
+        self.encoder
+            .limits
             .check_memory(row_bytes as u64 * total as u64)
             .map_err(|e| {
                 zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
@@ -1212,7 +1321,7 @@ impl zencodec::encode::Encoder for WebpEncoder {
         });
         pixels.try_reserve(append_bytes).map_err(|_| {
             zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
-                zencodec::LimitKind::Memory,
+                zencodec::errors::LimitKind::Memory,
                 "row accumulation allocation failed".into()
             )))
         })?;
@@ -1226,7 +1335,9 @@ impl zencodec::encode::Encoder for WebpEncoder {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<EncodeOutput, At<zencodec::CodecError>> {
+    fn finish_output(
+        mut self,
+    ) -> Result<zencodec::output_patch::OutputFinish<EncodeOutput>, At<zencodec::CodecError>> {
         let stream = self.stream.take().ok_or_else(|| {
             zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize("no rows pushed".into())))
         })?;
@@ -1239,22 +1350,23 @@ impl zencodec::encode::Encoder for WebpEncoder {
                 total_rows,
                 descriptor,
             } => {
-                if let Some((_, height)) = self.canvas_size
-                    && height != total_rows
-                {
+                if total_rows != self.declaration.height {
                     return Err(zencodec::CodecError::of(at!(
                         EncodeError::InvalidBufferSize("incomplete declared canvas".into())
                     )));
                 }
-                self.do_encode(
-                    &pixels,
-                    layout,
-                    width,
-                    total_rows,
-                    width as usize,
-                    &descriptor,
-                )
-                .map_err(zencodec::CodecError::of)
+                let output = self
+                    .encoder
+                    .do_encode(
+                        &pixels,
+                        layout,
+                        width,
+                        total_rows,
+                        width as usize,
+                        &descriptor,
+                    )
+                    .map_err(zencodec::CodecError::of)?;
+                Ok(zencodec::output_patch::OutputFinish::forward(output))
             }
         }
     }
@@ -1336,50 +1448,14 @@ impl WebpAnimationFrameEncoder {
         }
         Ok(())
     }
-}
 
-impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
-    type Error = At<zencodec::CodecError>;
-
-    fn reject(op: UnsupportedOperation) -> At<zencodec::CodecError> {
-        EncodeError::from(op).into()
-    }
-
-    fn push_frame_timed(
-        &mut self,
-        pixels: PixelView<'_>,
-        duration: zencodec::animation::FrameDuration,
-        pulse: Option<&dyn zencodec::Pulse>,
-    ) -> Result<zencodec::animation::FrameDuration, Self::Error> {
-        let mut timing = self.timing.clone();
-        let encoded = timing
-            .quantize(duration)
-            .map_err(|_| Self::reject(UnsupportedOperation::AnimationTiming))?;
-        self.push_frame_exact(pixels, encoded, pulse)?;
-        self.timing = timing;
-        Ok(encoded)
-    }
-
-    fn push_frame_exact(
-        &mut self,
-        pixels: PixelView<'_>,
-        duration: zencodec::animation::FrameDuration,
-        pulse: Option<&dyn zencodec::Pulse>,
-    ) -> Result<(), Self::Error> {
-        let ticks = duration
-            .ticks_at(1000)
-            .ok()
-            .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| Self::reject(UnsupportedOperation::AnimationTiming))?;
-        self.push_frame(pixels, ticks, pulse)
-    }
-
-    fn push_frame(
+    fn push_frame_ms(
         &mut self,
         pixels: PixelView<'_>,
         duration_ms: u32,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<(), At<zencodec::CodecError>> {
+        use zencodec::encode::AnimationFrameEncoder;
         if self.failed {
             return Err(zencodec::CodecError::of(at!(
                 EncodeError::InvalidBufferSize("animation encoder has failed".into())
@@ -1529,6 +1605,43 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
             how_far::Report::advance(pulse, 1);
         }
         Ok(())
+    }
+}
+
+impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
+    type Error = At<zencodec::CodecError>;
+
+    fn reject(op: UnsupportedOperation) -> At<zencodec::CodecError> {
+        EncodeError::from(op).into()
+    }
+
+    fn push_frame(
+        &mut self,
+        pixels: PixelView<'_>,
+        duration: zencodec::animation::FrameDuration,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<zencodec::animation::FrameDuration, Self::Error> {
+        let mut timing = self.timing.clone();
+        let encoded = timing
+            .quantize(duration)
+            .map_err(|_| Self::reject(UnsupportedOperation::AnimationTiming))?;
+        self.push_frame_exact(pixels, encoded, pulse)?;
+        self.timing = timing;
+        Ok(encoded)
+    }
+
+    fn push_frame_exact(
+        &mut self,
+        pixels: PixelView<'_>,
+        duration: zencodec::animation::FrameDuration,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<(), Self::Error> {
+        let ticks = duration
+            .ticks_at(1000)
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| Self::reject(UnsupportedOperation::AnimationTiming))?;
+        self.push_frame_ms(pixels, ticks, pulse)
     }
 
     fn finish(
@@ -2110,7 +2223,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         if let Some(max) = self.effective_input_size_limit()
             && data.len() as u64 > max
         {
-            use zencodec::CategorizedError;
+            use zencodec::errors::CategorizedError;
             let error = zencodec::LimitExceeded::InputSize {
                 actual: data.len() as u64,
                 max,
@@ -2156,7 +2269,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         crate::inventory::walk(data, &mut check, &job).map_err(|e| match e {
             crate::inventory::WalkError::Decode(e) => zencodec::CodecError::of(at!(e)),
             crate::inventory::WalkError::Parts(e) => {
-                use zencodec::CategorizedError;
+                use zencodec::errors::CategorizedError;
                 at!(zencodec::CodecError::from_parts(
                     Some("zenwebp"),
                     e.category(),
@@ -2234,7 +2347,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         use zencodec::decode::Decode;
         let info = self.probe(&data)?;
         self.limits.check_image_info(&info).map_err(|error| {
-            use zencodec::CategorizedError;
+            use zencodec::errors::CategorizedError;
             at!(zencodec::CodecError::from_parts(
                 Some("zenwebp"),
                 error.category(),
@@ -2257,6 +2370,10 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         }
         let output = self.decoder(data, preferred)?.decode()?;
         Ok(WebpStreamingDecoder::from_output(output))
+    }
+
+    fn wrap_sink_error(err: SinkError) -> Self::Error {
+        wrap_sink_to_codec(err)
     }
 
     fn push_decoder(
@@ -2304,7 +2421,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         if native_info.as_ref().is_some_and(|info| !info.has_animation) {
             use zencodec::decode::Decode;
             self.limits.check_frames(1).map_err(|error| {
-                use zencodec::CategorizedError;
+                use zencodec::errors::CategorizedError;
                 at!(zencodec::CodecError::from_parts(
                     Some("zenwebp"),
                     error.category(),
@@ -3577,7 +3694,7 @@ fn to_image_info(native: &crate::ImageInfo, loop_count: Option<Option<u32>>) -> 
         // relying on `ColorAuthority`'s default.
         info = info
             .with_icc_profile(icc.clone())
-            .with_color_authority(zencodec::ColorAuthority::Icc);
+            .with_color_authority(zencodec::color::ColorAuthority::Icc);
     }
     if let Some(ref exif) = native.exif {
         // Extract orientation from EXIF before storing the raw blob.
@@ -3728,7 +3845,7 @@ fn active_icc(color: &ColorSpace) -> Option<&Arc<[u8]>> {
 fn encode_buffer_error(error: At<zenpixels::BufferError>) -> At<EncodeError> {
     match error.error() {
         zenpixels::BufferError::AllocationFailed => at!(EncodeError::LimitExceeded(
-            zencodec::LimitKind::Memory,
+            zencodec::errors::LimitKind::Memory,
             "pixel row packing allocation failed".into(),
         )),
         _ => at!(EncodeError::InvalidBufferSize(alloc::format!("{error}"))),
@@ -3801,11 +3918,11 @@ fn resolve_webp_icc<'a>(
         };
         source = source
             .with_icc_profile(icc.clone())
-            .with_color_authority(zencodec::ColorAuthority::Icc);
+            .with_color_authority(zencodec::color::ColorAuthority::Icc);
     } else if let Some(c) = cicp {
         source = source
             .with_cicp(c)
-            .with_color_authority(zencodec::ColorAuthority::Cicp);
+            .with_color_authority(zencodec::color::ColorAuthority::Cicp);
         if current == ColorSpace::SRGB.with_alpha(alpha) {
             if c.matrix_coefficients != 0 || !c.full_range {
                 return Err(at!(EncodeError::IccSynthesisUnavailable(
@@ -3821,7 +3938,7 @@ fn resolve_webp_icc<'a>(
         }
     }
 
-    let plan = zencodec::resolve_color_emit(&source, &current, &ENCODE_CAPABILITIES, policy)
+    let plan = zencodec::color::resolve_color_emit(&source, &current, &ENCODE_CAPABILITIES, policy)
         .map_err(|error| {
             let message = if matches!(
                 current,
@@ -3837,11 +3954,11 @@ fn resolve_webp_icc<'a>(
             at!(EncodeError::IccSynthesisUnavailable(message))
         })?;
     match plan.icc {
-        zencodec::IccDisposition::KeepSource => {
+        zencodec::color::IccDisposition::KeepSource => {
             Ok(icc.map(|profile| Cow::Borrowed(profile.as_ref())))
         }
-        zencodec::IccDisposition::Drop => Ok(None),
-        zencodec::IccDisposition::SynthesizeFrom(cicp) => {
+        zencodec::color::IccDisposition::Drop => Ok(None),
+        zencodec::color::IccDisposition::SynthesizeFrom(cicp) => {
             use zenpixels_convert::icc_profiles::SynthesizedIcc;
             match SynthesizedIcc::for_cicp(cicp) {
                 SynthesizedIcc::Profile(bytes) => Ok(Some(bytes)),
@@ -3859,7 +3976,7 @@ fn resolve_webp_icc<'a>(
                 )))),
             }
         }
-        zencodec::IccDisposition::SynthesizeGrayFrom(_) => {
+        zencodec::color::IccDisposition::SynthesizeGrayFrom(_) => {
             Err(at!(EncodeError::IccSynthesisUnavailable(
                 "gray inputs expand to RGB before WebP ICC export".into()
             )))
@@ -3879,7 +3996,7 @@ mod tests {
     /// removed row-pair YUV accumulator did not use).
     #[test]
     fn push_rows_matches_one_shot_bytes() {
-        use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
+        use zencodec::encode::{EncodeDeclaration, EncodeJob, Encoder, EncoderConfig, RowEncoder};
         for (w, h) in [(1u32, 1u32), (2, 2), (3, 5), (17, 9), (67, 45)] {
             for desc in [PixelFormat::RGB8_SRGB, PixelFormat::RGBA8_SRGB] {
                 let bpp = desc.layout().bytes_per_pixel();
@@ -3906,8 +4023,9 @@ mod tests {
                         .encode(whole())
                         .unwrap()
                         .into_vec();
+                    let decl = EncodeDeclaration::new(w, h, desc.clone());
                     for strip in [1u32, 2, 3, 7, h] {
-                        let mut enc = cfg.clone().job().encoder().unwrap();
+                        let mut enc = cfg.clone().job().row_encoder(&decl).unwrap();
                         let mut y = 0;
                         while y < h {
                             let n = strip.min(h - y);
@@ -4066,16 +4184,10 @@ mod tests {
 
         assert_eq!(config.calibrated_quality(), Some(75.0));
         assert_eq!(config.effort(), Some(5));
-        assert_eq!(
-            <WebpEncoderConfig as EncoderConfig>::is_lossless(&config),
-            Some(false)
-        );
+        assert!(!config.inner().is_lossless());
 
         let lossless = WebpEncoderConfig::lossless();
-        assert_eq!(
-            <WebpEncoderConfig as EncoderConfig>::is_lossless(&lossless),
-            Some(true)
-        );
+        assert!(lossless.inner().is_lossless());
     }
 
     #[test]
@@ -4085,15 +4197,15 @@ mod tests {
         // Lossless wins, even from a lossy-configured start.
         let ll = WebpEncoderConfig::lossy().with_fidelity(Fidelity::Lossless);
         assert_eq!(ll.resolved_target_fidelity(), Some(Fidelity::Lossless));
-        assert_eq!(ZEncoderConfig::is_lossless(&ll), Some(true));
+        assert!(ll.inner().is_lossless());
 
-        // Lossy quality even from a lossless start (the with_lossless(false) switch).
+        // Lossy quality even from a lossless start (the with_lossless_mode(false) switch).
         let cq = WebpEncoderConfig::lossless().with_fidelity(Fidelity::codec_quality(70.0));
         assert_eq!(
             cq.resolved_target_fidelity(),
             Some(Fidelity::codec_quality(70.0))
         );
-        assert_eq!(ZEncoderConfig::is_lossless(&cq), Some(false));
+        assert!(!cq.inner().is_lossless());
 
         // SSIM2 + butteraugli map through the measured inverse tables (omni
         // fleet sweep 2026-06-23), reported as codec_quality. Check the clamped
@@ -4172,7 +4284,7 @@ mod tests {
     /// check must reject up front with `LimitKind::Memory`.
     #[test]
     fn encode_memory_preflight_rejects_calibrated_peak_over_budget() {
-        use zencodec::{ErrorCategory, LimitKind, ResourceError};
+        use zencodec::errors::{ErrorCategory, LimitKind, ResourceError};
 
         let cap: u64 = 8 * 1024 * 1024;
         let (w, h) = (1024u32, 1024u32);
@@ -4277,7 +4389,8 @@ mod tests {
     #[test]
     fn envelope_category_survives_dyn_erasure() {
         use zencodec::decode::DynDecoderConfig;
-        use zencodec::{CodecError, CodecErrorExt, ErrorCategory, ImageError};
+        use zencodec::errors::ImageError;
+        use zencodec::{CodecError, CodecErrorExt, ErrorCategory};
 
         let cfg = WebpDecoderConfig::new();
         let dyn_cfg: &dyn DynDecoderConfig = &cfg;
@@ -4304,7 +4417,8 @@ mod tests {
     #[test]
     fn envelope_on_typed_decode_path() {
         use zencodec::decode::{DecodeJob, DecoderConfig};
-        use zencodec::{CodecError, CodecErrorExt, ErrorCategory, ImageError};
+        use zencodec::errors::ImageError;
+        use zencodec::{CodecError, CodecErrorExt, ErrorCategory};
 
         let err = <WebpDecoderConfig as DecoderConfig>::job(WebpDecoderConfig::new())
             .probe(b"not a valid webp file")
@@ -4367,7 +4481,6 @@ mod tests {
         assert!(!caps.cicp());
         assert!(!caps.hdr());
         assert!(!caps.native_16bit());
-        assert!(!caps.encode_from());
     }
 
     #[test]
@@ -4386,12 +4499,12 @@ mod tests {
         assert!(!caps.cicp());
         assert!(!caps.hdr());
         assert!(!caps.native_16bit());
-        assert!(!caps.decode_into());
         assert!(caps.streaming());
     }
 
     #[test]
     fn animation_roundtrip_lazy_decode() {
+        use zencodec::animation::FrameDuration;
         use zencodec::decode::AnimationFrameDecoder;
         use zencodec::encode::AnimationFrameEncoder;
 
@@ -4401,9 +4514,12 @@ mod tests {
         let frame3 = make_rgba8_pixels(16, 16);
         let enc_config = WebpEncoderConfig::lossy().with_quality(90.0);
         let mut enc = enc_config.job().animation_frame_encoder().unwrap();
-        enc.push_frame(frame1.as_view(), 100, None).unwrap();
-        enc.push_frame(frame2.as_view(), 100, None).unwrap();
-        enc.push_frame(frame3.as_view(), 100, None).unwrap();
+        enc.push_frame(frame1.as_view(), FrameDuration::from_millis(100), None)
+            .unwrap();
+        enc.push_frame(frame2.as_view(), FrameDuration::from_millis(100), None)
+            .unwrap();
+        enc.push_frame(frame3.as_view(), FrameDuration::from_millis(100), None)
+            .unwrap();
         let output = enc.finish(None).unwrap();
         assert!(!output.is_empty());
 
@@ -4419,10 +4535,7 @@ mod tests {
         // Each render_next_frame decodes one frame lazily.
         let f1 = dec.render_next_frame(None).unwrap().expect("frame 1");
         assert_eq!(f1.frame_index(), 0);
-        assert_eq!(
-            f1.duration(),
-            zencodec::animation::FrameDuration::from_millis(100)
-        );
+        assert_eq!(f1.duration(), FrameDuration::from_millis(100));
 
         let f2 = dec.render_next_frame_owned(None).unwrap().expect("frame 2");
         assert_eq!(f2.frame_index(), 1);
@@ -4436,6 +4549,7 @@ mod tests {
 
     #[test]
     fn animation_lazy_decode_with_start_frame() {
+        use zencodec::animation::FrameDuration;
         use zencodec::decode::AnimationFrameDecoder;
         use zencodec::encode::AnimationFrameEncoder;
 
@@ -4444,7 +4558,8 @@ mod tests {
         let mut enc = enc_config.job().animation_frame_encoder().unwrap();
         for _ in 0..4 {
             let frame = make_rgba8_pixels(8, 8);
-            enc.push_frame(frame.as_view(), 50, None).unwrap();
+            enc.push_frame(frame.as_view(), FrameDuration::from_millis(50), None)
+                .unwrap();
         }
         let output = enc.finish(None).unwrap();
 
@@ -4468,10 +4583,16 @@ mod tests {
 
     #[test]
     fn streaming_encode_lossy_rgb8() {
+        use zencodec::encode::{EncodeDeclaration, RowEncoder};
         // Push rows in strips of 2, verify output decodes correctly.
         let buf = make_rgb8_pixels(64, 64);
         let config = WebpEncoderConfig::lossy().with_quality(90.0);
-        let mut encoder = config.job().with_canvas_size(64, 64).encoder().unwrap();
+        let decl = EncodeDeclaration::new(64, 64, PixelFormat::RGB8_SRGB);
+        let mut encoder = config
+            .job()
+            .with_canvas_size(64, 64)
+            .row_encoder(&decl)
+            .unwrap();
         assert_eq!(encoder.preferred_strip_height(), 2);
 
         // Push 32 strips of 2 rows each
@@ -4503,10 +4624,16 @@ mod tests {
 
     #[test]
     fn streaming_encode_lossy_rgb8_odd_height() {
+        use zencodec::encode::{EncodeDeclaration, RowEncoder};
         // Image with odd height: tests the pending row chroma handling.
         let buf = make_rgb8_pixels(32, 33);
         let config = WebpEncoderConfig::lossy().with_quality(80.0);
-        let mut encoder = config.job().with_canvas_size(32, 33).encoder().unwrap();
+        let decl = EncodeDeclaration::new(32, 33, PixelFormat::RGB8_SRGB);
+        let mut encoder = config
+            .job()
+            .with_canvas_size(32, 33)
+            .row_encoder(&decl)
+            .unwrap();
 
         // Push one row at a time: 16 pairs + 1 leftover
         let raw = buf.as_view().to_contiguous_bytes().unwrap();
@@ -4533,10 +4660,16 @@ mod tests {
 
     #[test]
     fn streaming_encode_lossless_rgba8() {
+        use zencodec::encode::{EncodeDeclaration, RowEncoder};
         // Lossless RGBA: uses the Raw accumulation path.
         let buf = make_rgba8_pixels(16, 16);
         let config = WebpEncoderConfig::lossless();
-        let mut encoder = config.job().with_canvas_size(16, 16).encoder().unwrap();
+        let decl = EncodeDeclaration::new(16, 16, PixelFormat::RGBA8_SRGB);
+        let mut encoder = config
+            .job()
+            .with_canvas_size(16, 16)
+            .row_encoder(&decl)
+            .unwrap();
         assert_eq!(encoder.preferred_strip_height(), 1);
 
         let raw = buf.as_view().to_contiguous_bytes().unwrap();
@@ -4565,6 +4698,7 @@ mod tests {
 
     #[test]
     fn streaming_encode_matches_oneshot() {
+        use zencodec::encode::{EncodeDeclaration, RowEncoder};
         // Verify streaming produces output of similar size to one-shot.
         let buf = make_rgb8_pixels(64, 64);
         let config = WebpEncoderConfig::lossy().with_quality(75.0);
@@ -4579,7 +4713,12 @@ mod tests {
             .unwrap();
 
         // Streaming (full image in one push)
-        let mut encoder = config.job().with_canvas_size(64, 64).encoder().unwrap();
+        let decl = EncodeDeclaration::new(64, 64, PixelFormat::RGB8_SRGB);
+        let mut encoder = config
+            .job()
+            .with_canvas_size(64, 64)
+            .row_encoder(&decl)
+            .unwrap();
         encoder.push_rows(buf.as_view()).unwrap();
         let stream_output = encoder.finish().unwrap();
 
@@ -4602,6 +4741,7 @@ mod tests {
 
     #[test]
     fn last_frame_duration_preserved() {
+        use zencodec::animation::FrameDuration;
         use zencodec::decode::AnimationFrameDecoder;
         use zencodec::encode::AnimationFrameEncoder;
 
@@ -4609,9 +4749,12 @@ mod tests {
         let enc_config = WebpEncoderConfig::lossy().with_quality(90.0);
         let mut enc = enc_config.job().animation_frame_encoder().unwrap();
         let frame = make_rgba8_pixels(16, 16);
-        enc.push_frame(frame.as_view(), 200, None).unwrap();
-        enc.push_frame(frame.as_view(), 50, None).unwrap();
-        enc.push_frame(frame.as_view(), 300, None).unwrap();
+        enc.push_frame(frame.as_view(), FrameDuration::from_millis(200), None)
+            .unwrap();
+        enc.push_frame(frame.as_view(), FrameDuration::from_millis(50), None)
+            .unwrap();
+        enc.push_frame(frame.as_view(), FrameDuration::from_millis(300), None)
+            .unwrap();
         let output = enc.finish(None).unwrap();
 
         // Decode and verify each frame's duration.
@@ -4884,12 +5027,12 @@ mod tests {
         fn provide_next_buffer(
             &mut self,
             strip: zencodec::decode::RowStrip,
-            descriptor: PixelFormat,
+            descriptor: &PixelFormat,
         ) -> Result<zenpixels::PixelViewMut<'_>, SinkError> {
             assert!(self.began, "provide_next_buffer before begin");
             assert!(!self.finished, "provide_next_buffer after finish");
             assert_eq!(strip.width, self.width);
-            assert_eq!(Some(&descriptor), self.descriptor.as_ref());
+            assert_eq!(Some(descriptor), self.descriptor.as_ref());
             let bpp = descriptor.layout().bytes_per_pixel();
             let row_bytes = (strip.width as usize) * bpp;
             let start = (strip.y as usize) * row_bytes;
@@ -4943,11 +5086,11 @@ mod tests {
         (buf.into_vec::<u8>().unwrap(), width, height, desc)
     }
 
-    /// Decode `data` under the given [`AllocPreference`] (via the zencodec
-    /// `ResourceLimits` boundary) and return the raw decoded bytes.
+    /// Decode `data` under the given [`AllocPreference`](zencodec::resources::AllocPreference)
+    /// (via the zencodec `ResourceLimits` boundary) and return the raw decoded bytes.
     fn decode_with_alloc_pref(
         data: &[u8],
-        pref: Option<zencodec::AllocPreference>,
+        pref: Option<zencodec::resources::AllocPreference>,
     ) -> alloc::vec::Vec<u8> {
         use zencodec::ResourceLimits;
         use zencodec::decode::DecodeJob;
@@ -4973,11 +5116,11 @@ mod tests {
     /// *what* is decoded.
     #[test]
     fn fallible_alloc_decode_matches_default() {
+        use zencodec::resources::AllocPreference;
         let assert_all_modes_agree = |data: &[u8], label: &str| {
             let default = decode_with_alloc_pref(data, None);
-            let fallible = decode_with_alloc_pref(data, Some(zencodec::AllocPreference::Fallible));
-            let infallible =
-                decode_with_alloc_pref(data, Some(zencodec::AllocPreference::Infallible));
+            let fallible = decode_with_alloc_pref(data, Some(AllocPreference::Fallible));
+            let infallible = decode_with_alloc_pref(data, Some(AllocPreference::Infallible));
             assert!(!default.is_empty(), "{label}: decode produced no bytes");
             assert_eq!(
                 default, fallible,
@@ -5256,11 +5399,7 @@ mod tests {
             }
             let output = WebpEncoderConfig::lossless()
                 .job()
-                .with_unfiltered_metadata(
-                    Metadata::none()
-                        .with_cicp(Cicp::DISPLAY_P3)
-                        .filtered(&zencodec::MetadataPolicy::PreserveExact),
-                )
+                .with_unfiltered_metadata(Metadata::none().with_cicp(Cicp::DISPLAY_P3))
                 .encoder()
                 .unwrap()
                 .encode(buffer.as_view())
@@ -5294,7 +5433,7 @@ mod tests {
         let meta = Metadata::none().with_cicp(Cicp::SRGB);
         let out = WebpEncoderConfig::lossless()
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(meta)
             .encoder()
             .unwrap()
             .encode(buf.as_view())
@@ -5321,7 +5460,7 @@ mod tests {
         let meta = Metadata::none().with_icc(src_icc.clone());
         let out = WebpEncoderConfig::lossless()
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(meta)
             .encoder()
             .unwrap()
             .encode(buf.as_view())
@@ -5348,7 +5487,7 @@ mod tests {
         let meta = Metadata::none().with_icc(src_icc);
         let out = WebpEncoderConfig::lossless()
             .job()
-            .with_unfiltered_metadata(meta.filtered(&zencodec::MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(meta)
             .encoder()
             .unwrap()
             .encode(buf.as_view())
@@ -5358,7 +5497,7 @@ mod tests {
         let info = to_image_info(&native, None);
         assert_eq!(
             info.source_color.color_authority,
-            zencodec::ColorAuthority::Icc,
+            zencodec::color::ColorAuthority::Icc,
             "an ICCP profile must mark ICC as the authoritative color carrier"
         );
     }
@@ -5371,18 +5510,24 @@ mod tests {
     #[test]
     fn fallible_alloc_animation_decode_matches_default() {
         use zencodec::ResourceLimits;
+        use zencodec::animation::FrameDuration;
         use zencodec::decode::AnimationFrameDecoder;
         use zencodec::encode::AnimationFrameEncoder;
+        use zencodec::resources::AllocPreference;
 
         let enc_config = WebpEncoderConfig::lossy().with_quality(90.0);
         let mut enc = enc_config.job().animation_frame_encoder().unwrap();
         for _ in 0..3 {
-            enc.push_frame(make_rgba8_pixels(24, 20).as_view(), 100, None)
-                .unwrap();
+            enc.push_frame(
+                make_rgba8_pixels(24, 20).as_view(),
+                FrameDuration::from_millis(100),
+                None,
+            )
+            .unwrap();
         }
         let data = enc.finish(None).unwrap().data().to_vec();
 
-        let frames = |pref: Option<zencodec::AllocPreference>| -> Vec<alloc::vec::Vec<u8>> {
+        let frames = |pref: Option<AllocPreference>| -> Vec<alloc::vec::Vec<u8>> {
             let job = WebpDecoderConfig::new().job();
             let job = match pref {
                 Some(p) => {
@@ -5404,8 +5549,8 @@ mod tests {
         let default = frames(None);
         assert_eq!(default.len(), 3);
         assert!(default.iter().all(|f| !f.is_empty()));
-        assert_eq!(default, frames(Some(zencodec::AllocPreference::Fallible)));
-        assert_eq!(default, frames(Some(zencodec::AllocPreference::Infallible)));
+        assert_eq!(default, frames(Some(AllocPreference::Fallible)));
+        assert_eq!(default, frames(Some(AllocPreference::Infallible)));
     }
 
     /// `ResourceLimits::prefer_fallible_allocations` must reach the ENCODER's
@@ -5416,13 +5561,11 @@ mod tests {
     fn encode_job_lowers_alloc_preference_into_encoder_params() {
         use crate::decoder::alloc_util::AllocPreference as Internal;
         use zencodec::encode::{EncodeJob, EncoderConfig as _};
+        use zencodec::resources::AllocPreference;
         for (pref, expect) in [
-            (zencodec::AllocPreference::Fallible, Internal::Fallible),
-            (zencodec::AllocPreference::Infallible, Internal::Infallible),
-            (
-                zencodec::AllocPreference::CodecDefault,
-                Internal::CodecDefault,
-            ),
+            (AllocPreference::Fallible, Internal::Fallible),
+            (AllocPreference::Infallible, Internal::Infallible),
+            (AllocPreference::CodecDefault, Internal::CodecDefault),
         ] {
             for cfg in [WebpEncoderConfig::lossy(), WebpEncoderConfig::lossless()] {
                 let job = cfg
@@ -5437,6 +5580,80 @@ mod tests {
         assert_eq!(
             job.build_inner_config().to_params().alloc_pref,
             Internal::CodecDefault
+        );
+    }
+
+    /// Verify `WebpEncodeJob::prepared_exif` synthesizes, patches in place,
+    /// inserts into existing orientation-free TIFFs (preserving existing tags),
+    /// and rejects malformed EXIF blobs.
+    #[test]
+    fn prepared_exif_reconciles_orientation_across_all_shapes() {
+        use zencodec::exif::ClassicTiff;
+        use zencodec::helpers::parse_exif_orientation;
+
+        // 1. No source EXIF + non-identity orientation -> minimal 26-byte TIFF.
+        let job = WebpEncoderConfig::lossless()
+            .job()
+            .with_unfiltered_metadata(Metadata::none().with_orientation(Orientation::Rotate90));
+        let synth = job.prepared_exif().unwrap().expect("synthesized EXIF");
+        assert_eq!(synth.len(), 26);
+        assert_eq!(parse_exif_orientation(&synth), Some(Orientation::Rotate90));
+
+        // 2. Existing EXIF with a different orientation -> patched in place (same len).
+        let job = WebpEncoderConfig::lossless()
+            .job()
+            .with_unfiltered_metadata(
+                Metadata::none()
+                    .with_exif(synth.clone())
+                    .with_orientation(Orientation::Rotate270),
+            );
+        let patched = job.prepared_exif().unwrap().expect("patched EXIF");
+        assert_eq!(patched.len(), synth.len());
+        assert_eq!(
+            parse_exif_orientation(&patched),
+            Some(Orientation::Rotate270)
+        );
+
+        // 3. Existing valid TIFF without tag 0x0112 (e.g. Make tag 0x010F only) ->
+        //    orientation inserted while preserving existing entry value.
+        let mut no_orient = b"II".to_vec();
+        no_orient.extend_from_slice(&42u16.to_le_bytes());
+        no_orient.extend_from_slice(&8u32.to_le_bytes());
+        no_orient.extend_from_slice(&1u16.to_le_bytes());
+        no_orient.extend_from_slice(&0x010Fu16.to_le_bytes()); // Make
+        no_orient.extend_from_slice(&2u16.to_le_bytes()); // ASCII
+        no_orient.extend_from_slice(&4u32.to_le_bytes());
+        no_orient.extend_from_slice(b"Cam\0");
+        no_orient.extend_from_slice(&0u32.to_le_bytes());
+        let job = WebpEncoderConfig::lossless()
+            .job()
+            .with_unfiltered_metadata(
+                Metadata::none()
+                    .with_exif(no_orient)
+                    .with_orientation(Orientation::FlipH),
+            );
+        let upserted = job.prepared_exif().unwrap().expect("upserted EXIF");
+        assert_eq!(parse_exif_orientation(&upserted), Some(Orientation::FlipH));
+        let tiff = ClassicTiff::parse(&upserted).expect("valid classic TIFF");
+        let make = tiff
+            .find_entry(tiff.ifd0_offset, 0x010F)
+            .expect("Make tag preserved");
+        assert_eq!(make.value, b"Cam\0");
+
+        // 4. Malformed EXIF + non-identity orientation -> Parameter error.
+        let job = WebpEncoderConfig::lossless()
+            .job()
+            .with_unfiltered_metadata(
+                Metadata::none()
+                    .with_exif(b"not a tiff".as_slice())
+                    .with_orientation(Orientation::Rotate180),
+            );
+        let err = job.prepared_exif().unwrap_err();
+        assert_eq!(
+            err.error().category(),
+            zencodec::ErrorCategory::Request(zencodec::errors::RequestError::Invalid(
+                zencodec::errors::InvalidKind::Parameters
+            ))
         );
     }
 }

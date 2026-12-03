@@ -144,22 +144,20 @@ impl From<enough::StopReason> for DecodeError {
 // reshape). Maps every `DecodeError` variant to exactly one coarse
 // `ErrorCategory` so consumers can route on the category (HTTP status, retry
 // policy, logging) without naming this enum.
-impl zencodec::CategorizedError for DecodeError {
+impl zencodec::errors::CategorizedError for DecodeError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("zenwebp")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
-        use zencodec::ErrorCategory as C;
-        use zencodec::LimitKind as L;
-        use zencodec::{
-            ImageError as IE, InvalidKind as IK, RequestError as RE, ResourceError as ReE,
-            UnsupportedImageKind as UIK,
+        use zencodec::errors::{
+            ErrorCategory as C, ImageError as IE, InvalidKind as IK, LimitKind as L,
+            RequestError as RE, ResourceError as ReE, UnsupportedImageKind as UIK,
         };
         match self {
             // === I/O ===
             #[cfg(feature = "std")]
-            DecodeError::IoError(_) => C::Io(zencodec::CodecIoKind::opaque()),
+            DecodeError::IoError(_) => C::Io(zencodec::errors::CodecIoKind::opaque()),
 
             // === Malformed / corrupt bitstream content ===
             DecodeError::RiffSignatureInvalid(_)
@@ -3312,7 +3310,7 @@ mod tests {
 #[cfg(test)]
 mod decode_category_tests {
     use super::DecodeError;
-    use zencodec::{
+    use zencodec::errors::{
         CategorizedError, ErrorCategory as C, ImageError as IE, InvalidKind as IK, LimitKind as L,
         RequestError as RE, ResourceError as ReE, UnsupportedImageKind as UIK,
         UnsupportedOperation as UO,
@@ -3404,7 +3402,7 @@ mod decode_category_tests {
     fn decode_io_error_is_io() {
         assert_eq!(
             DecodeError::IoError(std::io::Error::other("boom")).category(),
-            C::Io(zencodec::CodecIoKind::opaque())
+            C::Io(zencodec::errors::CodecIoKind::opaque())
         );
     }
 }

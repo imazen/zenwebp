@@ -3,8 +3,10 @@ mod icc;
 
 use std::sync::Arc;
 
-use zencodec::encode::{AnimationFrameEncoder, EncodeJob, Encoder, EncoderConfig};
-use zencodec::{CodecErrorExt, ErrorCategory, Metadata, MetadataPolicy, RequestError};
+use zencodec::animation::FrameDuration;
+use zencodec::encode::{AnimationFrameEncoder, EncodeJob, Encoder, EncoderConfig, RowEncodeStart};
+use zencodec::errors::RequestError;
+use zencodec::{CodecErrorExt, ErrorCategory, Metadata};
 use zenpixels::{
     AlphaMode, ColorSpace, FormatCow, PixelFormat, PixelView, RenderingIntent, SampleLayout,
 };
@@ -44,7 +46,7 @@ fn p3_carrier_is_available_in_the_isolated_consumer() {
     assert_eq!(webpx::decode_rgb(out.data()).unwrap().0, FIRST);
 }
 
-fn encode_rows_to_vec<E: Encoder>(
+fn encode_rows_to_vec<E: RowEncodeStart>(
     enc: E,
     pixels: PixelView<'_>,
     bytes: &mut Vec<u8>,
@@ -64,7 +66,7 @@ fn encode_rows_to_vec<E: Encoder>(
 
 #[test]
 fn pq_still_uses_the_production_database_feature() {
-    let enc = WebpEncoderConfig::lossless().job().encoder().unwrap();
+    let enc = WebpEncoderConfig::lossless().job();
     let mut bytes = Vec::new();
     let result = encode_rows_to_vec(enc, rgb(&FIRST, ColorSpace::BT2100_PQ), &mut bytes);
     if cfg!(feature = "cms") {
@@ -82,7 +84,7 @@ fn pq_still_uses_the_production_database_feature() {
 #[test]
 fn hlg_requires_rendering_and_preserves_an_explicit_rendered_profile() {
     let mut bytes = Vec::new();
-    let enc = WebpEncoderConfig::lossless().job().encoder().unwrap();
+    let enc = WebpEncoderConfig::lossless().job();
     let scene = rgb(&FIRST, ColorSpace::BT2100_HLG_SCENE);
     let err = encode_rows_to_vec(enc, scene, &mut bytes)
         .expect_err("bare scene HLG must refuse still authoring");
@@ -94,7 +96,11 @@ fn hlg_requires_rendering_and_preserves_an_explicit_rendered_profile() {
         .animation_frame_encoder()
         .unwrap();
     let err = anim
-        .push_frame(rgb(&FIRST, ColorSpace::BT2100_HLG_SCENE), 17, None)
+        .push_frame(
+            rgb(&FIRST, ColorSpace::BT2100_HLG_SCENE),
+            FrameDuration::from_millis(17),
+            None,
+        )
         .unwrap_err();
     cms_required(&err);
     assert_eq!(
@@ -129,14 +135,9 @@ fn hlg_requires_rendering_and_preserves_an_explicit_rendered_profile() {
     let job = || {
         WebpEncoderConfig::lossless()
             .job()
-            .with_unfiltered_metadata(
-                Metadata::none()
-                    .with_icc(profile.clone())
-                    .filtered(&MetadataPolicy::PreserveExact),
-            )
+            .with_unfiltered_metadata(Metadata::none().with_icc(profile.clone()))
     };
-    let enc = job().encoder().unwrap();
-    encode_rows_to_vec(enc, rgb(&FIRST, rendered.clone()), &mut bytes).unwrap();
+    encode_rows_to_vec(job(), rgb(&FIRST, rendered.clone()), &mut bytes).unwrap();
     assert_eq!(webpx::decode_rgb(&bytes).unwrap().0, FIRST);
     assert_eq!(
         webpx::get_icc_profile(&bytes).unwrap().as_deref(),
@@ -145,9 +146,14 @@ fn hlg_requires_rendering_and_preserves_an_explicit_rendered_profile() {
 
     bytes.clear();
     let mut anim = job().animation_frame_encoder().unwrap();
-    anim.push_frame(rgb(&FIRST, rendered.clone()), 17, None)
+    anim.push_frame(
+        rgb(&FIRST, rendered.clone()),
+        FrameDuration::from_millis(17),
+        None,
+    )
+    .unwrap();
+    anim.push_frame(rgb(&SECOND, rendered), FrameDuration::from_millis(29), None)
         .unwrap();
-    anim.push_frame(rgb(&SECOND, rendered), 29, None).unwrap();
     assert_eq!(
         zencodec_io::write_pending_animation(&mut anim, &mut bytes).unwrap(),
         0

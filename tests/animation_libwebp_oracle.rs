@@ -48,14 +48,14 @@ fn encode(durations: &[u32], plays: u32, metadata: zencodec::Metadata) -> (Vec<u
     let mut enc = WebpEncoderConfig::lossless()
         .job()
         .with_loop_count(Some(plays))
-        .with_unfiltered_metadata(metadata.filtered(&zencodec::MetadataPolicy::PreserveExact))
+        .with_unfiltered_metadata(metadata)
         .animation_frame_encoder()
         .unwrap();
     let mut sources = Vec::new();
     for (i, &ms) in durations.iter().enumerate() {
         let f = frame(i as u8 * 40 + 1);
         sources.push(f.as_view().as_strided_bytes().to_vec());
-        enc.push_frame_timed(f.as_view(), FrameDuration::from_millis(ms), None)
+        enc.push_frame(f.as_view(), FrameDuration::from_millis(ms), None)
             .unwrap();
     }
     (enc.finish(None).unwrap().data().to_vec(), sources)
@@ -102,7 +102,7 @@ fn single_frame_animation_encodes_as_still() {
     let (data, sources) = encode(&[250], 2, metadata());
     let still = WebpEncoderConfig::lossless()
         .job()
-        .with_unfiltered_metadata(metadata().filtered(&zencodec::MetadataPolicy::PreserveExact))
+        .with_unfiltered_metadata(metadata())
         .encoder()
         .unwrap()
         .encode(frame(1).as_view())

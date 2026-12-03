@@ -218,7 +218,7 @@ pub enum ValidationError {
 // Codec-agnostic error taxonomy (zencodec PR #103/#116, origin-first two-level
 // reshape) so consumers can route on the coarse category without naming this
 // enum.
-impl zencodec::CategorizedError for ValidationError {
+impl zencodec::errors::CategorizedError for ValidationError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("zenwebp")
     }
@@ -229,7 +229,7 @@ impl zencodec::CategorizedError for ValidationError {
         // type's entire contract is "invalid configuration", so the whole type
         // maps to `Request(Invalid(Parameters))` (future variants are validation
         // failures by construction and share this mapping).
-        use zencodec::{InvalidKind, RequestError};
+        use zencodec::errors::{InvalidKind, RequestError};
         zencodec::ErrorCategory::Request(RequestError::Invalid(InvalidKind::Parameters))
     }
 }
@@ -340,7 +340,9 @@ pub(super) fn check_target_psnr(p: f32) -> Result<(), ValidationError> {
 #[cfg(test)]
 mod validation_category_tests {
     use super::ValidationError;
-    use zencodec::{CategorizedError, ErrorCategory as C, InvalidKind as IK, RequestError as RE};
+    use zencodec::errors::{
+        CategorizedError, ErrorCategory as C, InvalidKind as IK, RequestError as RE,
+    };
 
     #[test]
     fn validation_error_category_is_invalid_parameters() {

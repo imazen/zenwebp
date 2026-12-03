@@ -3,8 +3,8 @@
 #[path = "support/icc.rs"]
 mod icc;
 
+use zencodec::Metadata;
 use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
-use zencodec::{Metadata, MetadataPolicy};
 use zenpixels::{Cicp, ColorSpace, PixelFormat, PixelView};
 use zenwebp::zencodec::WebpEncoderConfig;
 
@@ -21,7 +21,7 @@ fn still_p3_carrier_matches_colorants_and_trc_and_preserves_authored_icc() {
         let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, ColorSpace::DISPLAY_P3).unwrap();
         let out = WebpEncoderConfig::lossless()
             .job()
-            .with_unfiltered_metadata(metadata.filtered(&MetadataPolicy::PreserveExact))
+            .with_unfiltered_metadata(metadata)
             .encoder()
             .unwrap()
             .encode(PixelView::from_bytes(&codes, 2, 1, &spec).unwrap())

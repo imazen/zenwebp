@@ -98,14 +98,15 @@ pub enum MuxError {
 // `ErrorCategory` so consumers can route on the category (HTTP status, retry
 // policy, logging) without naming this enum. The wrapped
 // `EncodeError`/`DecodeError` arms delegate to their own mappings.
-impl zencodec::CategorizedError for MuxError {
+impl zencodec::errors::CategorizedError for MuxError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("zenwebp")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
-        use zencodec::ErrorCategory as C;
-        use zencodec::{ImageError as IE, InvalidKind as IK, RequestError as RE};
+        use zencodec::errors::{
+            ErrorCategory as C, ImageError as IE, InvalidKind as IK, RequestError as RE,
+        };
         match self {
             // Demux/parse failure: the bytes are not a valid WebP container.
             MuxError::InvalidFormat(_) => C::Image(IE::Malformed),
@@ -135,7 +136,7 @@ mod mux_category_tests {
     use super::MuxError;
     use crate::decoder::DecodeError;
     use crate::encoder::EncodeError;
-    use zencodec::{
+    use zencodec::errors::{
         CategorizedError, ErrorCategory as C, ImageError as IE, InvalidKind as IK,
         RequestError as RE,
     };

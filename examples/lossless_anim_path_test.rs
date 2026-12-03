@@ -33,7 +33,13 @@ fn main() {
         &zenpixels::formats::RGBA8_SRGB,
     )
     .unwrap();
-    frame_enc.push_frame(ps_a, 100, None).unwrap();
+    frame_enc
+        .push_frame(
+            ps_a,
+            zencodec::animation::FrameDuration::from_millis(100),
+            None,
+        )
+        .unwrap();
     let out_a = frame_enc.finish(None).unwrap();
     fs::write("/tmp/zenwebp_via_anim_path.webp", out_a.data()).unwrap();
     dump_chunks("animation path", out_a.data());

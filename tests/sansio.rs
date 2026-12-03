@@ -53,7 +53,7 @@ fn assert_parity(data: &[u8]) {
         (Ok(expected), Ok((info, _))) => {
             let pixels = expected.into_buffer();
             assert_eq!((info.width, info.height), (pixels.width(), pixels.height()));
-            assert_eq!(sink.descriptor(), Some(pixels.format().clone()));
+            assert_eq!(sink.pixel_format(), Some(pixels.format().clone()));
             assert_eq!(sink.bytes(), pixels.into_vec::<u8>().unwrap());
             assert!(sink.finished());
         }
@@ -114,7 +114,7 @@ fn every_fixture_and_truncation_matches_one_shot() {
             )
             .unwrap();
         assert!(matches!(event.event, Event::Metadata(_)));
-        assert_eq!(sink.descriptor(), None, "rows before complete input");
+        assert_eq!(sink.pixel_format(), None, "rows before complete input");
     }
     eprintln!("verified {} WebP fixtures", paths.len());
 }
@@ -138,7 +138,7 @@ fn input_limit_rejects_known_length_before_requesting_file() {
             max: 32
         })
     );
-    assert!(sink.descriptor().is_none());
+    assert!(sink.pixel_format().is_none());
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn known_length_limit_is_independent_of_the_offered_offset() {
             max: 32,
         })
     );
-    assert!(sink.descriptor().is_none());
+    assert!(sink.pixel_format().is_none());
     assert!(matches!(
         inc.step(Input::empty(), &mut sink, None),
         Err(StepError::Finished)
@@ -224,7 +224,7 @@ fn header_limits_fail_before_the_body_is_requested() {
         inc.step(Input::new(0, &data[..header]), &mut sink, None),
         Err(StepError::Codec(_))
     ));
-    assert!(sink.descriptor().is_none());
+    assert!(sink.pixel_format().is_none());
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn exact_input_cap_allows_eof_without_early_rows() {
         let p = inc.step(Input::new(0, data), &mut sink, None).unwrap();
         assert!(matches!(p.event, Event::Metadata(_) | Event::Need));
         assert_eq!(p.consumed, 0);
-        assert!(sink.descriptor().is_none());
+        assert!(sink.pixel_format().is_none());
     }
     let p = inc
         .step(
@@ -338,7 +338,7 @@ fn assert_other_decode_paths(data: &[u8]) {
         )
         .unwrap();
         assert!(stats.reads > 0);
-        assert_eq!(sink.descriptor(), Some(reference.format().clone()));
+        assert_eq!(sink.pixel_format(), Some(reference.format().clone()));
         assert_eq!(sink.bytes(), reference.into_vec::<u8>().unwrap());
     }
 }
@@ -372,20 +372,16 @@ fn complete_animation_limits_are_checked_after_early_header() {
             max: 1
         })
     );
-    assert!(sink.descriptor().is_none());
+    assert!(sink.pixel_format().is_none());
 }
 
 #[test]
 fn structured_orientation_uses_exif_without_rotating_encoded_pixels() {
-    use zencodec::{Metadata, MetadataPolicy, Orientation};
+    use zencodec::{Metadata, Orientation};
     let image = tk::TestImage::rgb8_gradient(19, 11);
     let bytes = E::lossless()
         .job()
-        .with_unfiltered_metadata(
-            Metadata::none()
-                .with_orientation(Orientation::Rotate90)
-                .filtered(&MetadataPolicy::Web),
-        )
+        .with_unfiltered_metadata(Metadata::none().with_orientation(Orientation::Rotate90))
         .encode(image.as_slice())
         .unwrap();
     let info = D::new().job().probe(bytes.data()).unwrap();

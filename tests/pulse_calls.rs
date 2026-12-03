@@ -120,15 +120,17 @@ type Call = fn(
 fn call_and_job_pulses_each_stop_the_animation_encoder() {
     let px = PixelBuf::from_bytes(pattern(32, 24, 9), 32, 24, PixelFormat::RGBA8_SRGB).unwrap();
     let calls: [(&str, Call); 3] = [
-        ("push_frame", |e, px, p| {
-            e.push_frame(px.as_view(), 20, p).map_err(category)
+        ("push_frame_millis", |e, px, p| {
+            e.push_frame(px.as_view(), FrameDuration::from_millis(20), p)
+                .map(drop)
+                .map_err(category)
         }),
         ("push_frame_exact", |e, px, p| {
             e.push_frame_exact(px.as_view(), FrameDuration::new(30, 1000).unwrap(), p)
                 .map_err(category)
         }),
-        ("push_frame_timed", |e, px, p| {
-            e.push_frame_timed(px.as_view(), FrameDuration::new(1, 30).unwrap(), p)
+        ("push_frame_rational", |e, px, p| {
+            e.push_frame(px.as_view(), FrameDuration::new(1, 30).unwrap(), p)
                 .map(drop)
                 .map_err(category)
         }),
@@ -159,7 +161,9 @@ fn call_and_job_pulses_each_stop_the_animation_encoder() {
                 call.set(false);
             }
             let mut encoder = new();
-            encoder.push_frame(px.as_view(), 20, None).unwrap();
+            encoder
+                .push_frame(px.as_view(), FrameDuration::from_millis(20), None)
+                .unwrap();
             job.set(job_on);
             call.set(call_on == Some(true));
             assert_eq!(
@@ -181,7 +185,7 @@ impl DecodeRowSink for Rows {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        descriptor: PixelFormat,
+        descriptor: &PixelFormat,
     ) -> Result<PixelViewMut<'_>, zencodec::decode::SinkError> {
         let stride = strip.width as usize * descriptor.layout().bytes_per_pixel();
         self.buf.resize(strip.height as usize * stride, 0);
@@ -191,7 +195,7 @@ impl DecodeRowSink for Rows {
             strip.width,
             strip.height,
             stride,
-            zenpixels::FormatCow::from_owned(descriptor),
+            zenpixels::FormatCow::from_owned(descriptor.clone()),
         )
         .unwrap())
     }
@@ -279,7 +283,7 @@ fn incremental_calls_keep_retained_cancellation_with_optional_control() {
             });
             assert_eq!(outcome, expected(reason));
             if reason.is_some() {
-                assert!(sink.descriptor().is_none());
+                assert!(sink.pixel_format().is_none());
                 assert!(sink.bytes().is_empty());
             } else {
                 assert!(sink.finished());

@@ -43,7 +43,12 @@ fn shared_encode(frames: &[PixelBuf], lossy: bool) -> usize {
     };
     let mut enc = cfg.job().animation_frame_encoder().unwrap();
     for frame in frames {
-        enc.push_frame(frame.as_view(), 20, None).unwrap();
+        enc.push_frame(
+            frame.as_view(),
+            zencodec::animation::FrameDuration::from_millis(20),
+            None,
+        )
+        .unwrap();
     }
     enc.finish(None).unwrap().len()
 }

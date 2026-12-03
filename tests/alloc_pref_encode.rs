@@ -16,8 +16,9 @@
 
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
+use zencodec::ResourceLimits;
 use zencodec::encode::{EncodeJob, Encoder, EncoderConfig as _};
-use zencodec::{AllocPreference, ResourceLimits};
+use zencodec::resources::AllocPreference;
 use zenpixels::{PixelFormat, PixelView};
 use zenwebp::zencodec::WebpEncoderConfig;
 

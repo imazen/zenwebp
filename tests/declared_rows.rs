@@ -1,5 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
-use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
+use zencodec::encode::{
+    EncodeDeclaration, EncodeJob, Encoder, EncoderConfig, InputRetention, OutputTiming, RowEncoder,
+};
 use zenpixels::{PixelFormat, PixelView};
 use zenwebp::zencodec::WebpEncoderConfig;
 
@@ -55,34 +57,28 @@ fn declared_rows_preserve_strided_pixels_and_protocol() {
                     .into_vec(),
                 expected
             );
-            for declared in [false, true] {
-                let mut enc = cfg.clone().job().encoder().unwrap();
-                if declared {
-                    assert!(enc.begin(0, h, desc.clone()).is_err());
-                    assert_eq!(
-                        enc.begin(w, h, desc.clone()).unwrap(),
-                        zencodec::encode::OutputTiming::AT_FINISH
-                    );
-                    assert!(enc.begin(w, h, desc.clone()).is_err());
-                }
-                for y in [0, 2] {
-                    enc.push_rows(
-                        PixelView::new(&bytes[y * stride..], w, 2, stride, &desc).unwrap(),
-                    )
+            let decl = EncodeDeclaration::new(w, h, desc.clone());
+            assert!(
+                cfg.clone()
+                    .job()
+                    .row_encoder(&EncodeDeclaration::new(0, h, desc.clone()))
+                    .is_err()
+            );
+            let mut enc = cfg.clone().job().row_encoder(&decl).unwrap();
+            assert_eq!(enc.plan().timing, OutputTiming::AT_FINISH);
+            assert_eq!(enc.plan().retention, InputRetention::FullFrame);
+            for y in [0, 2] {
+                enc.push_rows(PixelView::new(&bytes[y * stride..], w, 2, stride, &desc).unwrap())
                     .unwrap();
-                }
-                assert_eq!(enc.finish().unwrap().into_vec(), expected);
             }
-            let mut enc = cfg.clone().job().encoder().unwrap();
-            enc.begin(w, h, desc.clone()).unwrap();
-            assert!(enc.encode(image()).is_err());
-            let mut enc = cfg.clone().job().encoder().unwrap();
-            enc.begin(w, h, desc.clone()).unwrap();
+            assert_eq!(enc.finish().unwrap().into_vec(), expected);
+
+            let mut enc = cfg.clone().job().row_encoder(&decl).unwrap();
             enc.push_rows(PixelView::new(&bytes, w, 2, stride, &desc).unwrap())
                 .unwrap();
             assert!(enc.finish().is_err());
-            let mut enc = cfg.clone().job().encoder().unwrap();
-            enc.begin(w, h, desc.clone()).unwrap();
+
+            let mut enc = cfg.clone().job().row_encoder(&decl).unwrap();
             assert!(
                 enc.push_rows(PixelView::new(&bytes, w - 1, 1, stride, &desc).unwrap())
                     .is_err()
@@ -110,16 +106,18 @@ fn shared_streaming_conformance_exercises_declared_webp_rows() {
 }
 
 #[test]
-fn begin_accepts_a_supported_webp_canvas() {
-    let mut encoder = WebpEncoderConfig::lossless().job().encoder().unwrap();
-    assert_eq!(
-        encoder.begin(5, 4, PixelFormat::RGB8_SRGB).unwrap(),
-        zencodec::encode::OutputTiming::AT_FINISH,
-    );
+fn row_encoder_accepts_a_supported_webp_canvas() {
+    let decl = EncodeDeclaration::new(5, 4, PixelFormat::RGB8_SRGB);
+    let encoder = WebpEncoderConfig::lossless()
+        .job()
+        .row_encoder(&decl)
+        .unwrap();
+    assert_eq!(encoder.plan().timing, OutputTiming::AT_FINISH);
+    assert_eq!(encoder.plan().retention, InputRetention::FullFrame);
 }
 
 #[test]
-fn legacy_rows_do_not_encode_padding_as_samples() {
+fn row_encoder_does_not_encode_padding_as_samples() {
     let desc = PixelFormat::RGB8_SRGB;
     let packed: Vec<u8> = (0..60).map(|i| (i * 3) as u8).collect();
     let mut padded = vec![199; 96];
@@ -135,7 +133,8 @@ fn legacy_rows_do_not_encode_padding_as_samples() {
         .encode(PixelView::new(&packed, 5, 4, 15, &desc).unwrap())
         .unwrap()
         .into_vec();
-    let mut encoder = cfg.job().encoder().unwrap();
+    let decl = EncodeDeclaration::new(5, 4, desc.clone());
+    let mut encoder = cfg.job().row_encoder(&decl).unwrap();
     encoder
         .push_rows(PixelView::new(&padded, 5, 4, 24, &desc).unwrap())
         .unwrap();

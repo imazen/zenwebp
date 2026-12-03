@@ -186,7 +186,7 @@ impl DecodeRowSink for Rows {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        descriptor: PixelFormat,
+        descriptor: &PixelFormat,
     ) -> Result<PixelViewMut<'_>, zencodec::decode::SinkError> {
         let stride = strip.width as usize * descriptor.layout().bytes_per_pixel();
         self.buf.resize(strip.height as usize * stride, 0);
@@ -195,7 +195,7 @@ impl DecodeRowSink for Rows {
             strip.width,
             strip.height,
             stride,
-            zenpixels::FormatCow::from_owned(descriptor),
+            zenpixels::FormatCow::from_owned(descriptor.clone()),
         )
         .unwrap())
     }
@@ -238,13 +238,13 @@ fn render_all(job: WebpDecodeJob, data: &[u8], render: Render) -> Result<(), Err
 fn animate(job: WebpEncodeJob, px: &PixelBuf) -> Result<(), ErrorCategory> {
     let mut encoder = job.animation_frame_encoder().map_err(category)?;
     encoder
-        .push_frame(px.as_view(), 20, None)
+        .push_frame(px.as_view(), FrameDuration::from_millis(20), None)
         .map_err(category)?;
     encoder
         .push_frame_exact(px.as_view(), FrameDuration::new(30, 1000).unwrap(), None)
         .map_err(category)?;
     encoder
-        .push_frame_timed(px.as_view(), FrameDuration::new(1, 30).unwrap(), None)
+        .push_frame(px.as_view(), FrameDuration::new(1, 30).unwrap(), None)
         .map_err(category)?;
     encoder.finish(None).map(drop).map_err(category)
 }

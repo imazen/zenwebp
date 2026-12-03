@@ -45,7 +45,7 @@ fn policy_and_inventory_contracts() {
         .metadata();
     for (policy, accepted) in [
         (EncodePolicy::none(), true),
-        (EncodePolicy::strip_all(), false),
+        (EncodePolicy::none().with_strict(true), false),
     ] {
         tk::check_encode_policy_admission(
             enc.clone(),

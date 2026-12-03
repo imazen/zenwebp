@@ -47,12 +47,12 @@ pub enum EncodeError {
 
     /// A resource limit was exceeded (dimensions, memory, output size, etc.).
     ///
-    /// Carries the actual [`zencodec::LimitKind`] that was exceeded (dimensions
+    /// Carries the actual [`zencodec::errors::LimitKind`] that was exceeded (dimensions
     /// checks report `Width`/`Height`/`Pixels`, memory checks report `Memory`,
     /// output-size checks report `OutputSize`) alongside the formatted detail
     /// message from the underlying `zencodec::LimitExceeded` cause.
     #[error("Limit exceeded ({0:?}): {1}")]
-    LimitExceeded(zencodec::LimitKind, String),
+    LimitExceeded(zencodec::errors::LimitKind, String),
 
     /// The color-emit plan needs an ICC profile synthesized from the source
     /// CICP and this build can't produce one. WebP has no CICP carrier, so
@@ -113,21 +113,20 @@ impl From<enough::StopReason> for EncodeError {
 // reshape). Maps every `EncodeError` variant to exactly one coarse
 // `ErrorCategory` so consumers can route on the category (HTTP status, retry
 // policy, logging) without naming this enum.
-impl zencodec::CategorizedError for EncodeError {
+impl zencodec::errors::CategorizedError for EncodeError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("zenwebp")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
-        use zencodec::ErrorCategory as C;
-        use zencodec::LimitKind as L;
-        use zencodec::{
-            InvalidKind as IK, RequestError as RE, ResourceError as ReE, UnsupportedOperation as UO,
+        use zencodec::errors::{
+            ErrorCategory as C, InvalidKind as IK, LimitKind as L, RequestError as RE,
+            ResourceError as ReE, UnsupportedOperation as UO,
         };
         match self {
             // === I/O ===
             #[cfg(feature = "std")]
-            EncodeError::IoError(_) => C::Io(zencodec::CodecIoKind::opaque()),
+            EncodeError::IoError(_) => C::Io(zencodec::errors::CodecIoKind::opaque()),
 
             // === Caller-supplied configuration / parameters invalid ===
             EncodeError::InvalidDimensions => C::Request(RE::Invalid(IK::Parameters)),
@@ -412,7 +411,7 @@ pub(crate) fn alloc_failed_error(
     _: crate::decoder::alloc_util::AllocFailed,
 ) -> whereat::At<EncodeError> {
     at!(EncodeError::LimitExceeded(
-        zencodec::LimitKind::Memory,
+        zencodec::errors::LimitKind::Memory,
         "allocation failed (prefer_fallible_allocations = Fallible)".into(),
     ))
 }
@@ -2746,7 +2745,7 @@ mod tests {
 #[cfg(test)]
 mod encode_category_tests {
     use super::{EncodeError, PixelLayout};
-    use zencodec::{
+    use zencodec::errors::{
         CategorizedError, ErrorCategory as C, InvalidKind as IK, LimitKind as L,
         RequestError as RE, ResourceError as ReE, UnsupportedOperation as UO,
     };
@@ -2830,7 +2829,7 @@ mod encode_category_tests {
     fn encode_io_error_is_io() {
         assert_eq!(
             EncodeError::IoError(std::io::Error::other("boom")).category(),
-            C::Io(zencodec::CodecIoKind::opaque())
+            C::Io(zencodec::errors::CodecIoKind::opaque())
         );
     }
 }
