@@ -37,7 +37,7 @@ use common::{LibSpec, Out, digest, kind, modes, pack_planes, zen_decode};
 use rayon::prelude::*;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use zenwebp::mux::{
     AnimationConfig, AnimationDecoder, AnimationEncoder, BlendMethod, DisposeMethod,
@@ -726,12 +726,18 @@ fn main() {
             std::fs::write(d.join(name), data).ok();
         }
         if hash_out.is_some() {
-            let mut h = hashes.lock().unwrap();
-            for (mode, dg) in ds {
-                h.push(format!("{name}\t{mode}\t{dg}"));
-            }
+            let digests: Vec<_> = ds
+                .into_iter()
+                .map(|(mode, digest)| format!("{name}\t{mode}\t{digest}"))
+                .collect();
+            hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(digests);
         }
-        rows.lock().unwrap().extend(rs);
+        rows.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(rs);
     };
 
     // Phase 1: existing files.
@@ -804,11 +810,11 @@ fn main() {
     });
 
     if let Some(p) = &hash_out {
-        let mut h = hashes.into_inner().unwrap();
+        let mut h = hashes.into_inner().unwrap_or_else(PoisonError::into_inner);
         h.sort();
         std::fs::write(p, h.join("\n") + "\n").unwrap();
     }
-    let mut rows = rows.into_inner().unwrap();
+    let mut rows = rows.into_inner().unwrap_or_else(PoisonError::into_inner);
     rows.sort_by(|a, b| (&a.file, a.mode).cmp(&(&b.file, b.mode)));
     let mut tsv = String::from("file\tmode\tstatus\tmax_diff\tdiff_bytes\ttotal_bytes\tnote\n");
     for r in &rows {

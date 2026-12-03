@@ -33,7 +33,7 @@
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
 use std::path::PathBuf;
-use std::sync::Once;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use archmage::testing::{CompileTimePolicy, for_each_token_permutation};
@@ -418,8 +418,8 @@ fn lossless_methods() -> &'static [u8] {
 // ---------------------------------------------------------------------------
 
 fn print_budget_once(label: &str, n_baselines: usize) {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
         eprintln!(
             "[simd_tier_parity] {} subsystem will run {} baselines × N tier permutations",
             label, n_baselines
