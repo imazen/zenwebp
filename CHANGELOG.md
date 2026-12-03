@@ -1,5 +1,7 @@
 # Changelog
 
+[![commits since latest release](https://img.shields.io/github/commits-since/imazen/zenwebp/latest?style=flat-square)](https://github.com/imazen/zenwebp/releases)
+
 All notable changes to zenwebp are documented here. (Started 2026-06-10;
 earlier history lives in git log and LOG.md.)
 
