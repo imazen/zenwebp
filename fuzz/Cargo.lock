@@ -110,9 +110,11 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 [[package]]
 name = "garb"
 version = "0.2.9"
-source = "git+https://github.com/imazen/garb?rev=457ff8b9153e9d675a39dc098052b2ffeb6206fa#457ff8b9153e9d675a39dc098052b2ffeb6206fa"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0734bf365f566a14a7a4898f9907c3292030fa0c6bbc68ec85c57f9d2eddee5"
 dependencies = [
  "archmage",
+ "pastey",
 ]
 
 [[package]]
@@ -178,11 +180,11 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "linear-srgb"
-version = "0.6.13"
-source = "git+https://github.com/imazen/linear-srgb?rev=2782cc6a2dbd4efaed95b6650f5f04a677be509e#2782cc6a2dbd4efaed95b6650f5f04a677be509e"
+version = "0.6.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4ffe3af448af69d23b698e29a3dbdff509161a13916b6c95a4c1d3cee308a0b"
 dependencies = [
  "archmage",
- "bytemuck",
  "magemath",
  "magetypes",
  "num-traits",
@@ -354,7 +356,7 @@ checksum = "d107c80dd656e1a2c254dfb1d57ece73b7f515b8a8684c270c23cab68f4a440d"
 [[package]]
 name = "zencodec"
 version = "0.3.0"
-source = "git+https://github.com/imazen/zencodec?rev=5d4f6c473404c09c95f404543f8a16a1e3cb8477#5d4f6c473404c09c95f404543f8a16a1e3cb8477"
+source = "git+https://github.com/imazen/zencodec?rev=10b5e7612002a3780056380a57301c7cef532089#10b5e7612002a3780056380a57301c7cef532089"
 dependencies = [
  "almost-enough",
  "bytemuck",
@@ -369,7 +371,8 @@ dependencies = [
 [[package]]
 name = "zenpixels"
 version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=7fa068834f8074c2630a352b25f355f7c90751f8#7fa068834f8074c2630a352b25f355f7c90751f8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5805966a788263fabc9324acc8512472b281959206770bb739b3f8da2426590"
 dependencies = [
  "bytemuck",
  "whereat",
@@ -378,18 +381,19 @@ dependencies = [
 [[package]]
 name = "zenpixels-convert"
 version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=7fa068834f8074c2630a352b25f355f7c90751f8#7fa068834f8074c2630a352b25f355f7c90751f8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "304315f1682ef6523add82edec938c582f0076b74a8a7e2fb1e781c95a39808c"
 dependencies = [
  "archmage",
  "bytemuck",
  "enough",
  "garb",
+ "how-far",
  "libm",
  "linear-srgb",
  "magemath",
  "magetypes",
  "once_cell",
- "pastey",
  "whereat",
  "zenpixels",
 ]

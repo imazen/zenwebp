@@ -12,7 +12,7 @@ mod tests {
     #[test]
     fn native_rows_match_visible_samples_and_keep_representable_views_borrowed() {
         for desc in [D::RGB8_SRGB, D::RGBA8_SRGB, D::GRAY8_SRGB, D::GRAYA8_SRGB] {
-            let row = 2 * desc.layout.bytes_per_pixel();
+            let row = 2 * desc.layout().bytes_per_pixel();
             for padding in [0, 1, 2, 3, 4, 7] {
                 let stride = row + padding;
                 let mut data = vec![0xee; 2 * stride + row];
@@ -24,10 +24,10 @@ mod tests {
                 let view = PixelView::new(&data, 2, 3, stride, &desc).unwrap();
                 let (bytes, pixel_stride) = whole_pixel_rows(&view).unwrap();
                 for y in 0..3 {
-                    let start = y * pixel_stride * desc.layout.bytes_per_pixel();
+                    let start = y * pixel_stride * desc.layout().bytes_per_pixel();
                     assert_eq!(&bytes[start..start + row], view.row(y as u32));
                 }
-                if stride.is_multiple_of(desc.layout.bytes_per_pixel()) {
+                if stride.is_multiple_of(desc.layout().bytes_per_pixel()) {
                     assert!(matches!(bytes, Cow::Borrowed(_)));
                     assert_eq!(bytes.as_ptr(), data.as_ptr());
                 } else {

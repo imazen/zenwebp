@@ -23,7 +23,7 @@ fn rgb(bytes: &[u8], color: ColorSpace) -> PixelView<'_> {
         3,
         2,
         9,
-        FormatCow::from_owned(PixelFormat::new(SampleLayout::RGB8, color)),
+        FormatCow::from_owned(PixelFormat::new(SampleLayout::RGB8, color).unwrap()),
     )
     .unwrap()
 }

@@ -66,7 +66,8 @@ checksum = "ab90f361db038ba3135da12c938c328fb43a012992101879e3d6ebccb4d7eba8"
 [[package]]
 name = "zenpixels"
 version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=7fa068834f8074c2630a352b25f355f7c90751f8#7fa068834f8074c2630a352b25f355f7c90751f8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5805966a788263fabc9324acc8512472b281959206770bb739b3f8da2426590"
 dependencies = [
  "bytemuck",
  "whereat",

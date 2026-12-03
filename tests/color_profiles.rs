@@ -18,7 +18,7 @@ fn still_p3_carrier_matches_colorants_and_trc_and_preserves_authored_icc() {
         } else {
             Metadata::none().with_cicp(Cicp::DISPLAY_P3)
         };
-        let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, ColorSpace::DISPLAY_P3);
+        let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, ColorSpace::DISPLAY_P3).unwrap();
         let out = WebpEncoderConfig::lossless()
             .job()
             .with_unfiltered_metadata(metadata.filtered(&MetadataPolicy::PreserveExact))
@@ -37,9 +37,9 @@ fn still_p3_carrier_matches_colorants_and_trc_and_preserves_authored_icc() {
 
 #[test]
 fn unified_dev_graph_encodes_pq_labeled_samples_with_bundled_database() {
-    // zenpng enables icc-db in this graph, even when zenwebp's cms is off.
+    // Dev-dependencies enable icc-db in this graph, even when zenwebp's cms is off.
     let codes = [0, 64, 255, 192, 128, 8];
-    let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, ColorSpace::BT2100_PQ);
+    let spec = PixelFormat::new(zenpixels::SampleLayout::RGB8, ColorSpace::BT2100_PQ).unwrap();
     let out = WebpEncoderConfig::lossless()
         .job()
         .encoder()

@@ -50,8 +50,8 @@ zenpixels-convert = { version = ">=0.5.0, <0.6.0", default-features = false }
 # (codec.rs). no_std-clean, so it rides the always-on integration.
 self_cell = { version = "1.2" }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
-garb = { version = "0.2.8", default-features = false }
-linear-srgb = { version = "0.6.12" }
+garb = { version = "0.2.9", default-features = false }
+linear-srgb = { version = "0.6.14" }
 zenyuv = { version = "0.1.3", default-features = false }
 png = { version = "0.18", optional = true }
 webp = { version = "0.3.0", optional = true }
@@ -98,7 +98,7 @@ zenanalyze = { version = "0.2.0", optional = true, features = ["api", "experimen
 [dev-dependencies]
 how-far-along = { version = "0.1.0", default-features = false, features = ["std"] }
 # The testkit's incremental drivers; the same checkout as the patched zencodec.
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
+zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "10b5e7612002a3780056380a57301c7cef532089" }
 # Companion crate shipping the conformance checks (incl.
 # `check_decode_truncation_series`); the root patch keeps it on the codec's zencodec.
 zencodec-testkit = ">=0.3.0, <0.5.0"
@@ -111,8 +111,7 @@ png = "0.18"
 rand = "0.10.1"
 rayon = "1.12.0"
 rgb = "0.8.53"
-zenpng = ">=0.2.0, <0.4.0"
-zenpixels-convert = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["rgb"] }
+zenpixels-convert = { version = ">=0.5.0, <0.6.0", default-features = false, features = ["rgb", "icc-db"] }
 jpeg-decoder = "0.3"
 # zenanalyze as a path-pinned dev-dep was removed: CI regression-test
 # runs (`cargo build` then `cargo test --test fuzz_regression`) don't
@@ -515,8 +514,6 @@ required-features = ["_dev"]
 [patch.crates-io]
 # The dev-only resampler shares the converged pixel type identity.
 zenresize = { git = "https://github.com/imazen/zenresize", rev = "13dd36ad56348f72a00d966cec98428cc4b27854" }
-# PNG strip compression requires this tested source; dependency patches do not propagate.
-zenflate = { git = "https://github.com/imazen/zenflate", rev = "7270e38faca9cdbae793938fa229d40ac4fe4c39" }
 
 zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "0bc01d3f4d366029d8103fc3e5fc4341f4fce012" }
 zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "0bc01d3f4d366029d8103fc3e5fc4341f4fce012" }
@@ -525,17 +522,13 @@ zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "0bc01d3f4d36
 zenpixels-legacy = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
 zenpixels-convert-legacy = { package = "zenpixels-convert", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
 
-# Unreleased zenpixels 0.5 integration cohort. Repeat runtime pins in fuzz/.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "2e5a1735f60dec2888ed07db29be936cdf9bf9db" }
-garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
-linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "2782cc6a2dbd4efaed95b6650f5f04a677be509e" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zencodec-coroutine = { git = "https://github.com/imazen/zencodec", rev = "969ddd62f4defd2e80685e3c3cab8794c318f3be" }
-zenpng = { git = "https://github.com/imazen/zenpng", rev = "d00977dd5d3cfe275dee3656404229972783e99d" }
+# Unreleased zencodec 0.3 (PR #215) against published zenpixels 0.5.0.
+# Repeat runtime pins in fuzz/ and tools/color-contract/.
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "10b5e7612002a3780056380a57301c7cef532089" }
+zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "10b5e7612002a3780056380a57301c7cef532089" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "10b5e7612002a3780056380a57301c7cef532089" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "10b5e7612002a3780056380a57301c7cef532089" }
+zencodec-coroutine = { git = "https://github.com/imazen/zencodec", rev = "10b5e7612002a3780056380a57301c7cef532089" }
 
 # Wide-corpus decoder parity sweep vs libwebp (rgba/rgb/nofancy/yuv/anim,
 # tolerance 0) over existing .webp files plus libwebp- and zenwebp-encoded

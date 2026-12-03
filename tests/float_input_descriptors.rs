@@ -91,7 +91,7 @@ fn encode_roundtrip(pixels_bytes: &[u8], descriptor: PixelFormat, lossless: bool
     } else {
         WebpEncoderConfig::lossy().with_quality(85.0)
     };
-    let stride_bytes = W as usize * descriptor.layout.bytes_per_pixel();
+    let stride_bytes = W as usize * descriptor.layout().bytes_per_pixel();
     let slice =
         PixelView::new(pixels_bytes, W, H, stride_bytes, &descriptor).expect("PixelView::new");
     let bytes = cfg

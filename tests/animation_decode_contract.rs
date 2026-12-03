@@ -230,7 +230,7 @@ fn still_decoder_views_keep_icc_context_and_bgra_pixels() {
                 );
                 let view = decoded.pixels();
                 let descriptor = view.format();
-                let primaries = match &descriptor.color {
+                let primaries = match descriptor.color() {
                     zenpixels::ColorSpace::Icc { profile, .. } => {
                         zenpixels::icc::IccIdentification::from_icc(profile)
                             .unwrap()
@@ -241,7 +241,7 @@ fn still_decoder_views_keep_icc_context_and_bgra_pixels() {
                 };
                 assert_eq!(primaries, zenpixels::Primaries::DisplayP3);
                 assert_eq!(
-                    descriptor.layout.order,
+                    descriptor.layout().order(),
                     if bgra {
                         zenpixels::ChannelOrder::Bgra
                     } else {

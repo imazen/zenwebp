@@ -114,6 +114,7 @@ impl<'a> AnimationDecoder<'a> {
             config.to_options(),
             config.limits.clone(),
             None,
+            None,
         )?;
         if !decoder.is_animated() {
             return Err(at!(DecodeError::InvalidParameter(

@@ -365,7 +365,8 @@ mod native_contract {
             let spec = PixelFormat::new(
                 zenpixels::SampleLayout::RGBA8,
                 zenpixels::ColorSpace::DISPLAY_P3_ALPHA,
-            );
+            )
+            .unwrap();
             for bytes in [&first, &second] {
                 let view = zenpixels::PixelView::from_bytes(bytes, 2, 2, &spec).unwrap();
                 encoder

@@ -2512,7 +2512,8 @@ impl WebpDecoder<'_> {
                 .map_err(|e| at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))?;
         }
 
-        // Try lossy VP8 direct path (faster, streaming cache)
+        // Try lossy VP8 direct path first (single-pass RGB / RGBA / BGRA, preserves
+        // WebPDemuxer last-chunk & simple-VP8 truncation semantics).
         match self.do_decode_lossy(data) {
             Ok(result) => return Ok(result),
             // Preserve the cancellation trace — don't retry the general path.
@@ -2520,17 +2521,25 @@ impl WebpDecoder<'_> {
             Err(_) => {}
         }
 
-        // General path (lossless, animation, etc)
+        // General path (lossless VP8L, animation, etc) — single-pass RGB / RGBA / BGRA.
         self.do_decode_general(data)
     }
 
-    /// Decode lossy VP8 direct path (with alpha support).
+    /// Decode lossy VP8 direct path (single-pass RGB8, RGBA8, or BGRA8 with alpha).
     fn do_decode_lossy(&self, data: &[u8]) -> Result<DecodeOutput, At<DecodeError>> {
-        let dither_strength = self.config.dithering_strength;
+        use crate::decoder::vp8v2::OutputFormat;
 
-        // Use DecodeRequest's lossy path which handles container parsing.
-        // Wire the stop token like do_decode_general — without it the lossy
-        // fast path silently ignored cancellation.
+        let native_info = crate::ImageInfo::from_webp(data).ok();
+        let has_alpha = native_info.as_ref().is_some_and(|i| i.has_alpha);
+        let want_bgra = has_alpha && self.preferred.contains(&PixelFormat::BGRA8_SRGB);
+        let (out_fmt, base_spec) = if want_bgra {
+            (OutputFormat::Bgra, PixelFormat::BGRA8_SRGB)
+        } else if has_alpha {
+            (OutputFormat::Rgba, PixelFormat::RGBA8_SRGB)
+        } else {
+            (OutputFormat::Rgb, PixelFormat::RGB8_SRGB)
+        };
+
         let mut req = DecodeRequest::new(&self.config, data);
         let (stop, pulse) = native_controls(self.pulse.as_ref());
         if let Some(stop) = stop {
@@ -2539,39 +2548,13 @@ impl WebpDecoder<'_> {
         if let Some(pulse) = pulse {
             req = req.pulse(pulse);
         }
-        let (pixels, w, h) = req.decode_rgba_lossy()?;
+        let (pixels, w, h) = req.decode_lossy_format(out_fmt)?;
 
         let w = u32::from(w);
         let h = u32::from(h);
-        let _ = dither_strength; // already applied inside decode_rgba_lossy
+        let buf = PixelBuf::from_bytes(pixels, w, h, base_spec)
+            .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?;
 
-        let has_alpha = {
-            let native_info = crate::ImageInfo::from_webp(data).ok();
-            native_info.as_ref().is_some_and(|i| i.has_alpha)
-        };
-
-        let buf = if has_alpha {
-            PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGBA8_SRGB)
-                .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?
-        } else {
-            // Strip alpha channel — lossy path always decodes to RGBA when alpha is present,
-            // but for no-alpha images decode_rgba_lossy returns RGBA with alpha=255.
-            // Convert to RGB to save memory.
-            let pixel_count = (w as usize) * (h as usize);
-            // Full-image conversion buffer → fallible by default (#63).
-            let mut rgb = crate::decoder::alloc_util::alloc_zeroed(
-                alloc_pref_from_zencodec(self.limits.prefer_fallible_allocations),
-                true,
-                pixel_count * 3,
-            )
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            crate::packed_pixels::rgba_to_rgb(&pixels, &mut rgb)
-                .map_err(|e| at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))?;
-            PixelBuf::from_bytes(rgb, w, h, PixelFormat::RGB8_SRGB)
-                .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?
-        };
-
-        let native_info = crate::ImageInfo::from_webp(data).ok();
         let info = if let Some(ref ni) = native_info {
             to_image_info(ni, None)
         } else {
@@ -2600,8 +2583,10 @@ impl WebpDecoder<'_> {
         Ok(output)
     }
 
-    /// General decode path (handles lossless, animation frames, etc.).
+    /// General decode path (handles lossless VP8L, animation frames, etc.).
     fn do_decode_general(&self, data: &[u8]) -> Result<DecodeOutput, At<DecodeError>> {
+        use crate::decoder::vp8v2::OutputFormat;
+
         let mut req = DecodeRequest::new(&self.config, data);
         let (stop, pulse) = native_controls(self.pulse.as_ref());
         if let Some(stop) = stop {
@@ -2611,32 +2596,50 @@ impl WebpDecoder<'_> {
             req = req.pulse(pulse);
         }
 
-        let (pixels, w, h, layout) = req.decode()?;
-
-        let buf: PixelBuf = match layout {
-            PixelLayout::Rgb8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGB8_SRGB)
-                .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?,
-            PixelLayout::Rgba8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGBA8_SRGB)
-                .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?,
-            _ => {
-                // Fallback: decode as RGBA
-                let mut rgba_req = DecodeRequest::new(&self.config, data);
-                let (stop, pulse) = native_controls(self.pulse.as_ref());
-                if let Some(stop) = stop {
-                    rgba_req = rgba_req.stop(stop);
+        let native_info = crate::ImageInfo::from_webp(data).ok();
+        let (buf, w, h) = if let Some(ref ni) = native_info {
+            let want_bgra = ni.has_alpha && self.preferred.contains(&PixelFormat::BGRA8_SRGB);
+            let (out_fmt, base_spec) = if want_bgra {
+                (OutputFormat::Bgra, PixelFormat::BGRA8_SRGB)
+            } else if ni.has_alpha {
+                (OutputFormat::Rgba, PixelFormat::RGBA8_SRGB)
+            } else {
+                (OutputFormat::Rgb, PixelFormat::RGB8_SRGB)
+            };
+            let (pixels, w, h) = req.decode_format(out_fmt)?;
+            let buf = PixelBuf::from_bytes(pixels, w, h, base_spec)
+                .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?;
+            (buf, w, h)
+        } else {
+            let (pixels, w, h, layout) = req.decode()?;
+            let buf = match layout {
+                PixelLayout::Rgb8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGB8_SRGB)
+                    .map_err(|_| {
+                        at!(DecodeError::InvalidParameter("pixel count mismatch".into()))
+                    })?,
+                PixelLayout::Rgba8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGBA8_SRGB)
+                    .map_err(|_| {
+                    at!(DecodeError::InvalidParameter("pixel count mismatch".into()))
+                })?,
+                _ => {
+                    let mut rgba_req = DecodeRequest::new(&self.config, data);
+                    let (stop, pulse) = native_controls(self.pulse.as_ref());
+                    if let Some(stop) = stop {
+                        rgba_req = rgba_req.stop(stop);
+                    }
+                    if let Some(pulse) = pulse {
+                        rgba_req = rgba_req.pulse(pulse);
+                    }
+                    let (rgba_pixels, rw, rh) = rgba_req.decode_rgba()?;
+                    PixelBuf::from_bytes(rgba_pixels, rw, rh, PixelFormat::RGBA8_SRGB).map_err(
+                        |_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())),
+                    )?
                 }
-                if let Some(pulse) = pulse {
-                    rgba_req = rgba_req.pulse(pulse);
-                }
-                let (rgba_pixels, rw, rh) = rgba_req.decode_rgba()?;
-                PixelBuf::from_bytes(rgba_pixels, rw, rh, PixelFormat::RGBA8_SRGB).map_err(
-                    |_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())),
-                )?
-            }
+            };
+            (buf, w, h)
         };
 
         let has_alpha = buf.format().layout().order().has_alpha_slot();
-        let native_info = crate::ImageInfo::from_webp(data).ok();
         let info = if let Some(ref ni) = native_info {
             to_image_info(ni, None)
         } else {
@@ -3761,14 +3764,14 @@ fn resolve_webp_icc<'a>(
         ColorSpace::Gray {
             transfer,
             range,
-            white,
+            diffuse_white,
             ..
         } => ColorSpace::Rgb {
             primaries: zenpixels::Primaries::Bt709,
             transfer: *transfer,
             range: *range,
             alpha,
-            white: *white,
+            diffuse_white: *diffuse_white,
         },
         color => color.clone().with_alpha(alpha),
     };
@@ -3879,7 +3882,7 @@ mod tests {
         use zencodec::encode::{EncodeJob, Encoder, EncoderConfig};
         for (w, h) in [(1u32, 1u32), (2, 2), (3, 5), (17, 9), (67, 45)] {
             for desc in [PixelFormat::RGB8_SRGB, PixelFormat::RGBA8_SRGB] {
-                let bpp = desc.layout.bytes_per_pixel();
+                let bpp = desc.layout().bytes_per_pixel();
                 let px: Vec<u8> = (0..(w * h) as usize * bpp)
                     .map(|i| (i * 37 % 251) as u8 ^ (i / 7) as u8)
                     .collect();
@@ -4869,7 +4872,7 @@ mod tests {
         ) -> Result<(), SinkError> {
             self.width = width;
             self.height = height;
-            let bpp = descriptor.layout.bytes_per_pixel();
+            let bpp = descriptor.layout().bytes_per_pixel();
             self.descriptor = Some(descriptor);
             let total = (width as usize) * (height as usize) * bpp;
             self.buf.clear();
@@ -4887,7 +4890,7 @@ mod tests {
             assert!(!self.finished, "provide_next_buffer after finish");
             assert_eq!(strip.width, self.width);
             assert_eq!(Some(&descriptor), self.descriptor.as_ref());
-            let bpp = descriptor.layout.bytes_per_pixel();
+            let bpp = descriptor.layout().bytes_per_pixel();
             let row_bytes = (strip.width as usize) * bpp;
             let start = (strip.y as usize) * row_bytes;
             let end = start + (strip.height as usize) * row_bytes;

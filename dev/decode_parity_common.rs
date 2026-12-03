@@ -249,7 +249,8 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
         self.w = width;
         self.h = height;
         self.desc = Some(descriptor.clone());
-        self.buf = vec![0; width as usize * height as usize * descriptor.layout.bytes_per_pixel()];
+        self.buf =
+            vec![0; width as usize * height as usize * descriptor.layout().bytes_per_pixel()];
         Ok(())
     }
     fn provide_next_buffer(
@@ -257,7 +258,7 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
         strip: zencodec::decode::RowStrip,
         descriptor: zenpixels::PixelFormat,
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
-        let row = strip.width as usize * descriptor.layout.bytes_per_pixel();
+        let row = strip.width as usize * descriptor.layout().bytes_per_pixel();
         let start = strip.y as usize * row;
         zenpixels::PixelViewMut::new_with_format_cow(
             &mut self.buf[start..start + strip.height as usize * row],
@@ -383,7 +384,7 @@ pub fn zen_decode(mode: &str, data: &[u8]) -> Out {
             let px = out.pixels();
             let (w, h) = (px.width(), px.height());
             let layout = desc_layout(px.format().clone())?;
-            let bpp = px.format().layout.bytes_per_pixel();
+            let bpp = px.format().layout().bytes_per_pixel();
             let mut tight = Vec::with_capacity(w as usize * h as usize * bpp);
             for y in 0..h {
                 tight.extend_from_slice(&px.row(y)[..w as usize * bpp]);
