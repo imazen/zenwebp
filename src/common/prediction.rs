@@ -191,11 +191,10 @@ pub(crate) const CHROMA_BLOCK_SIZE: usize = CHROMA_STRIDE * (8 + 1);
 /// 16 luma Y blocks + 4 chroma U blocks + 4 chroma V blocks = 24.
 pub(crate) const MB_COEFF_SIZE: usize = 24 * 16;
 
-/// Extract a mutable reference to a single 4×4 coefficient block from the
-/// macroblock coefficient array. With a `[i32; 384]` source, the compiler
-/// can prove `idx < 24` implies in-bounds, eliminating the bounds check.
+/// Extract a mutable reference to a single 4×4 `i16` coefficient block from
+/// the macroblock coefficient array.
 #[inline(always)]
-pub(crate) fn coeff_block(blocks: &mut [i32; MB_COEFF_SIZE], idx: usize) -> &mut [i32; 16] {
+pub(crate) fn coeff_block_i16(blocks: &mut [i16; MB_COEFF_SIZE], idx: usize) -> &mut [i16; 16] {
     let start = idx * 16;
     (&mut blocks[start..start + 16]).try_into().unwrap()
 }
@@ -543,16 +542,19 @@ fn add_residue_and_clear_sse2(
     }
 }
 
+#[inline(always)]
 fn avg3(left: u8, this: u8, right: u8) -> u8 {
     let avg = (u16::from(left) + 2 * u16::from(this) + u16::from(right) + 2) >> 2;
     avg as u8
 }
 
+#[inline(always)]
 fn avg2(this: u8, right: u8) -> u8 {
     let avg = (u16::from(this) + u16::from(right) + 1) >> 1;
     avg as u8
 }
 
+#[inline(always)]
 pub(crate) fn predict_vpred<const N: usize>(
     a: &mut [u8; N],
     size: usize,
@@ -572,6 +574,7 @@ pub(crate) fn predict_vpred<const N: usize>(
     }
 }
 
+#[inline(always)]
 pub(crate) fn predict_hpred<const N: usize>(
     a: &mut [u8; N],
     size: usize,
@@ -746,20 +749,21 @@ pub(crate) fn predict_tmpred<const N: usize>(
 
     // Split at L0
     let (above, x_block) = a.as_mut_slice().split_at_mut(y0 * stride + (x0 - 1));
-    let p = i32::from(above[(y0 - 1) * stride + x0 - 1]);
-    let above_slice = &above[(y0 - 1) * stride + x0..];
+    let p = i16::from(above[(y0 - 1) * stride + x0 - 1]);
+    let above_slice = &above[(y0 - 1) * stride + x0..][..size];
 
     for y in 0usize..size {
-        let left_minus_p = i32::from(x_block[y * stride]) - p;
+        let left_minus_p = i16::from(x_block[y * stride]) - p;
 
-        // Add 1 to skip over L0 byte
+        // Add 1 to skip over L0 byte; i16 math auto-vectorizes to vpmovzxbw+vpaddw+vpackuswb.
         x_block[y * stride + 1..][..size]
             .iter_mut()
             .zip(above_slice)
-            .for_each(|(cur, &abv)| *cur = (left_minus_p + i32::from(abv)).max(0).min(255) as u8);
+            .for_each(|(cur, &abv)| *cur = (left_minus_p + i16::from(abv)).max(0).min(255) as u8);
     }
 }
 
+#[inline(always)]
 pub(crate) fn predict_bdcpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     // Assert max index to eliminate all interior bounds checks.
     // Max read: (y0+3)*stride + x0 + 3 for the 4x4 block,
@@ -786,6 +790,7 @@ pub(crate) fn predict_bdcpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     }
 }
 
+#[inline(always)]
 fn topleft_pixel(a: &[u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) -> u8 {
     a[(y0 - 1) * stride + x0 - 1]
 }
@@ -849,6 +854,7 @@ fn edge_pixels(
     (e0, e1, e2, e3, e4, e5, e6, e7, e8)
 }
 
+#[inline(always)]
 pub(crate) fn predict_bvepred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     // Assert max write: (y0+3)*stride + x0 + 3
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
@@ -868,6 +874,7 @@ pub(crate) fn predict_bvepred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     }
 }
 
+#[inline(always)]
 pub(crate) fn predict_bhepred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
     let p = topleft_pixel(a, x0, y0, stride);
@@ -889,6 +896,7 @@ pub(crate) fn predict_bhepred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     }
 }
 
+#[inline(always)]
 pub(crate) fn predict_bldpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
     let (a0, a1, a2, a3, a4, a5, a6, a7) = top_pixels(a, x0, y0, stride);
@@ -911,6 +919,7 @@ pub(crate) fn predict_bldpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     }
 }
 
+#[inline(always)]
 pub(crate) fn predict_brdpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
     let (e0, e1, e2, e3, e4, e5, e6, e7, e8) = edge_pixels(a, x0, y0, stride);
@@ -932,6 +941,7 @@ pub(crate) fn predict_brdpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     }
 }
 
+#[inline(always)]
 pub(crate) fn predict_bvrpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
     let (_, e1, e2, e3, e4, e5, e6, e7, e8) = edge_pixels(a, x0, y0, stride);
@@ -954,6 +964,7 @@ pub(crate) fn predict_bvrpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     a[y0 * stride + x0 + 3] = avg2(e7, e8);
 }
 
+#[inline(always)]
 pub(crate) fn predict_bvlpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
     let (a0, a1, a2, a3, a4, a5, a6, a7) = top_pixels(a, x0, y0, stride);
@@ -976,6 +987,7 @@ pub(crate) fn predict_bvlpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     a[(y0 + 3) * stride + x0 + 3] = avg3(a5, a6, a7);
 }
 
+#[inline(always)]
 pub(crate) fn predict_bhdpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
     let (e0, e1, e2, e3, e4, e5, e6, e7, _) = edge_pixels(a, x0, y0, stride);
@@ -998,6 +1010,7 @@ pub(crate) fn predict_bhdpred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usiz
     a[y0 * stride + x0 + 3] = avg3(e5, e6, e7);
 }
 
+#[inline(always)]
 pub(crate) fn predict_bhupred(a: &mut [u8; LUMA_BLOCK_SIZE], x0: usize, y0: usize, stride: usize) {
     assert!((y0 + 3) * stride + x0 + 3 < LUMA_BLOCK_SIZE);
     let (l0, l1, l2, l3) = left_pixels(a, x0, y0, stride);
@@ -1256,90 +1269,8 @@ impl I4Predictions {
     }
 }
 
-/// Fused IDCT + add residue + clear, avoiding intermediate storage of IDCT output.
-/// This is the hot path replacement for separate idct4x4 + add_residue_and_clear.
-///
-/// Takes raw DCT coefficients (NOT already IDCT'd), performs IDCT, adds to prediction,
-/// and clears the coefficient block.
-#[cfg(target_arch = "x86_64")]
-#[allow(dead_code)]
-#[inline(always)]
-pub(crate) fn idct_add_residue_and_clear_with_token<const N: usize>(
-    token: archmage::X64V3Token,
-    pblock: &mut [u8; N],
-    rblock: &mut [i32; 16],
-    y0: usize,
-    x0: usize,
-    stride: usize,
-) {
-    // Check if block has AC coefficients (elements 1-15)
-    // A block is DC-only if all AC coefficients are zero
-    let dc_only = rblock[1..].iter().all(|&c| c == 0);
-
-    // Use in-place fused IDCT + add residue
-    use crate::common::transform;
-    transform::idct_add_residue_inplace_with_token(
-        token,
-        rblock,
-        pblock.as_mut_slice(),
-        y0,
-        x0,
-        stride,
-        dc_only,
-    );
-}
-
-/// WASM SIMD128 fused IDCT + add residue + clear.
-#[cfg(target_arch = "wasm32")]
-#[inline(always)]
-pub(crate) fn idct_add_residue_and_clear_with_token<const N: usize>(
-    token: archmage::Wasm128Token,
-    pblock: &mut [u8; N],
-    rblock: &mut [i32; 16],
-    y0: usize,
-    x0: usize,
-    stride: usize,
-) {
-    use crate::common::transform;
-
-    let dc_only = rblock[1..].iter().all(|&c| c == 0);
-    if dc_only {
-        transform::idct4x4_dc(rblock);
-    } else {
-        crate::common::transform::idct4x4_wasm(token, rblock);
-    }
-    add_residue_and_clear_scalar(pblock, rblock, y0, x0, stride);
-}
-
-/// Scalar fallback for fused IDCT + add residue + clear.
-#[cfg(not(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-)))]
-#[inline(always)]
-pub(crate) fn idct_add_residue_and_clear_with_token<const N: usize>(
-    _token: (),
-    pblock: &mut [u8; N],
-    rblock: &mut [i32; 16],
-    y0: usize,
-    x0: usize,
-    stride: usize,
-) {
-    use crate::common::transform;
-
-    let dc_only = rblock[1..].iter().all(|&c| c == 0);
-    if dc_only {
-        transform::idct4x4_dc(rblock);
-    } else {
-        transform::idct4x4(rblock);
-    }
-    add_residue_and_clear_scalar(pblock, rblock, y0, x0, stride);
-}
-
-/// Fused IDCT + add residue + clear without pre-summoned token.
-/// Falls back to separate operations if SIMD unavailable.
+/// Fused IDCT + add residue + clear without pre-summoned token (test helper).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn idct_add_residue_and_clear<const N: usize>(
     pblock: &mut [u8; N],
@@ -1354,8 +1285,7 @@ pub(crate) fn idct_add_residue_and_clear<const N: usize>(
     );
 }
 
-#[cfg(target_arch = "x86_64")]
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[inline(always)]
 fn idct_add_residue_and_clear_dispatch_v3(
     token: X64V3Token,
@@ -1370,7 +1300,7 @@ fn idct_add_residue_and_clear_dispatch_v3(
     transform::idct_add_residue_inplace_with_token(token, rblock, pblock, y0, x0, stride, dc_only);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[inline(always)]
 fn idct_add_residue_and_clear_dispatch_neon(
     token: NeonToken,
@@ -1386,7 +1316,7 @@ fn idct_add_residue_and_clear_dispatch_neon(
     );
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(test, target_arch = "wasm32"))]
 #[inline(always)]
 fn idct_add_residue_and_clear_dispatch_wasm128(
     _token: Wasm128Token,
@@ -1406,6 +1336,7 @@ fn idct_add_residue_and_clear_dispatch_wasm128(
     add_residue_and_clear_scalar_inner(pblock, rblock, y0, x0, stride);
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn idct_add_residue_and_clear_dispatch_scalar(
     _token: ScalarToken,
@@ -1426,6 +1357,7 @@ fn idct_add_residue_and_clear_dispatch_scalar(
 }
 
 /// Scalar add_residue_and_clear implementation for slice (non-generic).
+#[cfg(test)]
 #[inline(always)]
 fn add_residue_and_clear_scalar_inner(
     pblock: &mut [u8],

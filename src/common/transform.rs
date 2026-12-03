@@ -67,6 +67,7 @@ const CONST2: i64 = 35468;
 /// DC-only inverse transform: fills all 16 positions with (DC+4)>>3
 /// Used when a block has only DC coefficient (no AC), avoiding full IDCT.
 /// The input block[0] contains the quantized DC value; AC positions are ignored.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn idct4x4_dc(block: &mut [i32; 16]) {
     let dc = (block[0] + 4) >> 3;
@@ -215,6 +216,123 @@ pub(crate) fn iwht4x4(block: &mut [i32; 16]) {
         block[1] = (b2 + 3) >> 3;
         block[2] = (c2 + 3) >> 3;
         block[3] = (d2 + 3) >> 3;
+    }
+}
+
+/// Inverse Walsh-Hadamard transform directly from `[i16; 16]` Y2 coefficients
+/// into the DC slots (`coeff_blocks[16 * k]`) of the macroblock's `i16`
+/// coefficient array.
+///
+/// Per RFC 6386 §14.4, valid VP8 WHT outputs fit in `i16`; truncating via
+/// `as i16` matches libwebp's `TransformWHT_C` and stays panic-free on
+/// adversarial streams.
+#[inline(always)]
+pub(crate) fn iwht4x4_i16(dc: &[i16; 16], coeff_blocks: &mut [i16; 24 * 16]) {
+    let mut tmp = [0i32; 16];
+    for i in 0usize..4 {
+        let d0 = i32::from(dc[i]);
+        let d1 = i32::from(dc[4 + i]);
+        let d2 = i32::from(dc[8 + i]);
+        let d3 = i32::from(dc[12 + i]);
+        let a1 = d0 + d3;
+        let b1 = d1 + d2;
+        let c1 = d1 - d2;
+        let d1_ = d0 - d3;
+        tmp[i] = a1 + b1;
+        tmp[4 + i] = c1 + d1_;
+        tmp[8 + i] = a1 - b1;
+        tmp[12 + i] = d1_ - c1;
+    }
+
+    for row in 0usize..4 {
+        let base = row * 4;
+        let a1 = tmp[base] + tmp[base + 3];
+        let b1 = tmp[base + 1] + tmp[base + 2];
+        let c1 = tmp[base + 1] - tmp[base + 2];
+        let d1 = tmp[base] - tmp[base + 3];
+
+        coeff_blocks[base * 16] = ((a1 + b1 + 3) >> 3) as i16;
+        coeff_blocks[(base + 1) * 16] = ((c1 + d1 + 3) >> 3) as i16;
+        coeff_blocks[(base + 2) * 16] = ((a1 - b1 + 3) >> 3) as i16;
+        coeff_blocks[(base + 3) * 16] = ((d1 - c1 + 3) >> 3) as i16;
+    }
+}
+
+/// Fast sparse 3-coefficient IDCT (`nz <= 3`: only `coeffs[0]`, `coeffs[1]`,
+/// and `coeffs[4]` can be non-zero). Bit-exact with full 4×4 IDCT and clears
+/// the 3 slots on exit.
+#[inline(always)]
+pub(crate) fn idct_add_residue_i16_ac3(
+    coeffs: &mut [i16; 16],
+    block: &mut [u8],
+    y0: usize,
+    x0: usize,
+    stride: usize,
+) {
+    let c0 = i32::from(coeffs[0]);
+    let c1_in = i32::from(coeffs[1]);
+    let c4_in = i32::from(coeffs[4]);
+    coeffs[0] = 0;
+    coeffs[1] = 0;
+    coeffs[4] = 0;
+
+    let a = c0 + 4;
+    let c4 = (c4_in * 35468) >> 16;
+    let d4 = ((c4_in * 20091) >> 16) + c4_in;
+    let c1 = (c1_in * 35468) >> 16;
+    let d1 = ((c1_in * 20091) >> 16) + c1_in;
+
+    let base = y0 * stride + x0;
+    let region = &mut block[base..base + 3 * stride + 4];
+    let row_dcs = [a + d4, a + c4, a - c4, a - d4];
+    let offsets = [0, stride, 2 * stride, 3 * stride];
+
+    for (row_dc, off) in row_dcs.into_iter().zip(offsets) {
+        let p = &mut region[off..off + 4];
+        p[0] = (i32::from(p[0]) + ((row_dc + d1) >> 3)).clamp(0, 255) as u8;
+        p[1] = (i32::from(p[1]) + ((row_dc + c1) >> 3)).clamp(0, 255) as u8;
+        p[2] = (i32::from(p[2]) + ((row_dc - c1) >> 3)).clamp(0, 255) as u8;
+        p[3] = (i32::from(p[3]) + ((row_dc - d1) >> 3)).clamp(0, 255) as u8;
+    }
+}
+
+/// Scalar 2-bit-code `i16` IDCT+add (1 = DC-only, 2 = AC3, 3 = full).
+#[inline(always)]
+pub(crate) fn idct_add_residue_i16_code_scalar(
+    coeffs: &mut [i16; 16],
+    block: &mut [u8],
+    y0: usize,
+    x0: usize,
+    stride: usize,
+    code: u32,
+) {
+    if code == 1 {
+        let dc_adj = (i32::from(coeffs[0]) + 4) >> 3;
+        coeffs[0] = 0;
+        let base = y0 * stride + x0;
+        let region = &mut block[base..base + 3 * stride + 4];
+        for off in [0, stride, 2 * stride, 3 * stride] {
+            for p in &mut region[off..off + 4] {
+                *p = (i32::from(*p) + dc_adj).clamp(0, 255) as u8;
+            }
+        }
+    } else if code == 2 {
+        idct_add_residue_i16_ac3(coeffs, block, y0, x0, stride);
+    } else {
+        let mut wide = [0i32; 16];
+        for (d, &s) in wide.iter_mut().zip(coeffs.iter()) {
+            *d = i32::from(s);
+        }
+        coeffs.fill(0);
+        idct4x4_scalar(&mut wide);
+        let base = y0 * stride + x0;
+        let region = &mut block[base..base + 3 * stride + 4];
+        for (row_idx, row) in wide.as_chunks::<4>().0.iter().enumerate() {
+            let off = row_idx * stride;
+            for (p, &a) in region[off..off + 4].iter_mut().zip(row.iter()) {
+                *p = (a + i32::from(*p)).clamp(0, 255) as u8;
+            }
+        }
     }
 }
 
@@ -1287,9 +1405,8 @@ pub(crate) fn idct_add_residue_with_token(
     }
 }
 
-/// In-place fused IDCT + add residue for decoder hot path (entry point).
-/// Wrapper for callers that don't have a target_feature context.
-#[cfg(target_arch = "x86_64")]
+/// In-place fused IDCT + add residue (test helper).
+#[cfg(all(test, target_arch = "x86_64"))]
 #[arcane]
 pub(crate) fn idct_add_residue_inplace_sse2(
     _token: X64V3Token,
@@ -1303,9 +1420,8 @@ pub(crate) fn idct_add_residue_inplace_sse2(
     idct_add_residue_inplace_sse2_inner(_token, coeffs, block, y0, x0, stride, dc_only);
 }
 
-/// In-place fused IDCT + add residue — `#[rite]` version for inlining into
-/// `#[arcane]` callers (e.g., the prediction+IDCT pipeline).
-#[cfg(target_arch = "x86_64")]
+/// In-place fused IDCT + add residue — `#[rite]` version (test helper).
+#[cfg(all(test, target_arch = "x86_64"))]
 #[rite]
 pub(crate) fn idct_add_residue_inplace_sse2_inner(
     _token: X64V3Token,
@@ -1360,6 +1476,152 @@ pub(crate) fn idct_add_residue_i16_sse2_inner(
         idct_add_res_full_sse2(_token, in01, in23, block, y0, x0, stride);
     }
     coeffs.fill(0);
+}
+
+/// 2-bit-code `i16` IDCT+add for x86 V3 (1 = DC-only, 2 = AC3, 3 = full).
+/// Clears only the touched coefficient slots.
+#[attune(v3, inline(hint))]
+pub(crate) fn idct_add_residue_i16_code_sse2_inner(
+    _token: X64V3Token,
+    coeffs: &mut [i16; 16],
+    block: &mut [u8],
+    y0: usize,
+    x0: usize,
+    stride: usize,
+    code: u32,
+) {
+    if code == 1 {
+        let dc = i32::from(coeffs[0]);
+        coeffs[0] = 0;
+        idct_add_res_dc_sse2(_token, dc, block, y0, x0, stride);
+    } else if code == 2 {
+        idct_add_residue_i16_ac3(coeffs, block, y0, x0, stride);
+    } else {
+        let (lo, hi) = rows2_i16(coeffs);
+        let in01 = simd_mem::_mm_loadu_si128(lo);
+        let in23 = simd_mem::_mm_loadu_si128(hi);
+        coeffs.fill(0);
+        idct_add_res_full_sse2(_token, in01, in23, block, y0, x0, stride);
+    }
+}
+
+/// Transpose two 4×4 `i16` matrices packed side-by-side in four `__m128i` rows.
+#[attune(v3, inline(hint))]
+fn transpose_two_4x4_i16(
+    _token: X64V3Token,
+    r0: __m128i,
+    r1: __m128i,
+    r2: __m128i,
+    r3: __m128i,
+) -> (__m128i, __m128i, __m128i, __m128i) {
+    let u0 = _mm_unpacklo_epi16(r0, r1);
+    let u1 = _mm_unpacklo_epi16(r2, r3);
+    let u2 = _mm_unpackhi_epi16(r0, r1);
+    let u3 = _mm_unpackhi_epi16(r2, r3);
+    let v0 = _mm_unpacklo_epi32(u0, u1);
+    let v1 = _mm_unpackhi_epi32(u0, u1);
+    let v2 = _mm_unpacklo_epi32(u2, u3);
+    let v3 = _mm_unpackhi_epi32(u2, u3);
+    (
+        _mm_unpacklo_epi64(v0, v2),
+        _mm_unpackhi_epi64(v0, v2),
+        _mm_unpacklo_epi64(v1, v3),
+        _mm_unpackhi_epi64(v1, v3),
+    )
+}
+
+/// Transform and add TWO horizontally adjacent 4×4 `i16` blocks simultaneously
+/// (mirrors libwebp's `Transform_SSE2(do_two=1)`). Clears both blocks.
+#[attune(v3, inline(hint))]
+pub(crate) fn idct_add_residue_i16_two_sse2_inner(
+    _token: X64V3Token,
+    c0: &mut [i16; 16],
+    c1: &mut [i16; 16],
+    block: &mut [u8],
+    y0: usize,
+    x0: usize,
+    stride: usize,
+) {
+    let k1 = _mm_set1_epi16(20091);
+    let k2 = _mm_set1_epi16(-30068);
+    let four = _mm_set1_epi16(4);
+    let zero = _mm_setzero_si128();
+
+    let (a0, a1, a2, a3) = rows4(c0);
+    let (b0, b1, b2, b3) = rows4(c1);
+    let in0 = _mm_unpacklo_epi64(
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(a0)),
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(b0)),
+    );
+    let in1 = _mm_unpacklo_epi64(
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(a1)),
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(b1)),
+    );
+    let in2 = _mm_unpacklo_epi64(
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(a2)),
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(b2)),
+    );
+    let in3 = _mm_unpacklo_epi64(
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(a3)),
+        simd_mem::_mm_loadu_si64(bytemuck::cast_ref::<[i16; 4], [u8; 8]>(b3)),
+    );
+
+    c0.fill(0);
+    c1.fill(0);
+
+    // Vertical pass
+    let (t0, t1, t2, t3) = {
+        let a = _mm_add_epi16(in0, in2);
+        let b = _mm_sub_epi16(in0, in2);
+        let c = _mm_add_epi16(
+            _mm_sub_epi16(in1, in3),
+            _mm_sub_epi16(_mm_mulhi_epi16(in1, k2), _mm_mulhi_epi16(in3, k1)),
+        );
+        let d = _mm_add_epi16(
+            _mm_add_epi16(in1, in3),
+            _mm_add_epi16(_mm_mulhi_epi16(in1, k1), _mm_mulhi_epi16(in3, k2)),
+        );
+        transpose_two_4x4_i16(
+            _token,
+            _mm_add_epi16(a, d),
+            _mm_add_epi16(b, c),
+            _mm_sub_epi16(b, c),
+            _mm_sub_epi16(a, d),
+        )
+    };
+
+    // Horizontal pass + rounding shift + transpose
+    let (r0, r1, r2, r3) = {
+        let dc = _mm_add_epi16(t0, four);
+        let a = _mm_add_epi16(dc, t2);
+        let b = _mm_sub_epi16(dc, t2);
+        let c = _mm_add_epi16(
+            _mm_sub_epi16(t1, t3),
+            _mm_sub_epi16(_mm_mulhi_epi16(t1, k2), _mm_mulhi_epi16(t3, k1)),
+        );
+        let d = _mm_add_epi16(
+            _mm_add_epi16(t1, t3),
+            _mm_add_epi16(_mm_mulhi_epi16(t1, k1), _mm_mulhi_epi16(t3, k2)),
+        );
+        transpose_two_4x4_i16(
+            _token,
+            _mm_srai_epi16(_mm_add_epi16(a, d), 3),
+            _mm_srai_epi16(_mm_add_epi16(b, c), 3),
+            _mm_srai_epi16(_mm_sub_epi16(b, c), 3),
+            _mm_srai_epi16(_mm_sub_epi16(a, d), 3),
+        )
+    };
+
+    let base = y0 * stride + x0;
+    let region = &mut block[base..base + 3 * stride + 8];
+    for (res, off) in [(r0, 0), (r1, stride), (r2, 2 * stride), (r3, 3 * stride)] {
+        let pred = simd_mem::_mm_loadu_si64(<&[u8; 8]>::try_from(&region[off..off + 8]).unwrap());
+        let pred_i16 = _mm_unpacklo_epi8(pred, zero);
+        let sum = _mm_add_epi16(pred_i16, res);
+        let packed = _mm_packus_epi16(sum, sum);
+        let bytes = (_mm_cvtsi128_si64(packed) as u64).to_le_bytes();
+        region[off..off + 8].copy_from_slice(&bytes);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1457,8 +1719,8 @@ fn idct_add_res_full_sse2(
     process_row!(res23, s3, true);
 }
 
-/// Wrapper for in-place fused IDCT + add residue
-#[cfg(target_arch = "x86_64")]
+/// Wrapper for in-place fused IDCT + add residue (test helper).
+#[cfg(all(test, target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) fn idct_add_residue_inplace_with_token(
     token: X64V3Token,
@@ -2242,6 +2504,68 @@ mod neon_transform {
             idct_add_residue_full_neon(_token, coeffs, block, y0, x0, stride);
         }
         coeffs.fill(0);
+    }
+
+    /// 2-bit-code `i16` IDCT+add for NEON (1 = DC-only, 2 = AC3, 3 = full).
+    #[attune(neon, inline(hint))]
+    pub(crate) fn idct_add_residue_i16_code_neon_inner(
+        _token: NeonToken,
+        coeffs: &mut [i16; 16],
+        block: &mut [u8],
+        y0: usize,
+        x0: usize,
+        stride: usize,
+        code: u32,
+    ) {
+        if code == 1 {
+            let base = y0 * stride + x0;
+            let region = &mut block[base..base + 3 * stride + 4];
+            let dc_adj = ((i32::from(coeffs[0]) + 4) >> 3) as i16;
+            coeffs[0] = 0;
+            let dc_vec = vdupq_n_s16(dc_adj);
+            for &off in &[0, stride, stride * 2, stride * 3] {
+                let pred_bytes: [u8; 4] = region[off..off + 4].try_into().unwrap();
+                let pred_u32 = u32::from_ne_bytes(pred_bytes);
+                let pred_v = vreinterpret_u8_u32(vmov_n_u32(pred_u32));
+                let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pred_v));
+                let sum = vaddq_s16(pred_i16, dc_vec);
+                let packed = vqmovun_s16(sum);
+                let result_u32 = vget_lane_u32::<0>(vreinterpret_u32_u8(packed));
+                region[off..off + 4].copy_from_slice(&result_u32.to_ne_bytes());
+            }
+        } else if code == 2 {
+            idct_add_residue_i16_ac3(coeffs, block, y0, x0, stride);
+        } else {
+            let base = y0 * stride + x0;
+            let region = &mut block[base..base + 3 * stride + 4];
+            let (lo, hi) = coeffs.split_at(8);
+            let in01 = simd_mem::vld1q_s16(lo.try_into().unwrap());
+            let in23 = simd_mem::vld1q_s16(hi.try_into().unwrap());
+            coeffs.fill(0);
+
+            let (t01, t23) = itransform_pass_neon(_token, in01, in23);
+            let (res01, res23) = itransform_pass_neon(_token, t01, t23);
+
+            let res_rows: [(int16x8_t, bool); 4] =
+                [(res01, false), (res01, true), (res23, false), (res23, true)];
+            let offsets = [0, stride, stride * 2, stride * 3];
+            for (idx, &(res, use_high)) in res_rows.iter().enumerate() {
+                let residual = if use_high {
+                    vcombine_s16(vget_high_s16(res), vget_high_s16(res))
+                } else {
+                    vcombine_s16(vget_low_s16(res), vget_low_s16(res))
+                };
+                let off = offsets[idx];
+                let pred_bytes: [u8; 4] = region[off..off + 4].try_into().unwrap();
+                let pred_u32 = u32::from_ne_bytes(pred_bytes);
+                let pred_v = vreinterpret_u8_u32(vmov_n_u32(pred_u32));
+                let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pred_v));
+                let out = vrsraq_n_s16::<3>(pred_i16, residual);
+                let packed = vqmovun_s16(out);
+                let result_u32 = vget_lane_u32::<0>(vreinterpret_u32_u8(packed));
+                region[off..off + 4].copy_from_slice(&result_u32.to_ne_bytes());
+            }
+        }
     }
 
     /// DC-only fast path: add constant to all 16 pixels.

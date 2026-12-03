@@ -260,3 +260,137 @@ fn issue79_m6_noise_seed_rejected_by_budget() {
         "#79 seed took {elapsed:?} — the budget no longer rejects the m6 noise cell"
     );
 }
+
+/// Crafted VP8X(alpha=1) containing a valid VP8 chunk followed by a truncated
+/// ALPH chunk declaring a huge size must return an error, never panic on slice
+/// indexing (`api.rs::read_lossy_into_ctl`).
+#[test]
+fn truncated_vp8x_alph_chunk_does_not_panic() {
+    let src_rgb = vec![128u8; 8 * 8 * 3];
+    let cfg = zenwebp::LossyConfig::default().with_quality(75.0);
+    let encoded = zenwebp::EncodeRequest::lossy(&cfg, &src_rgb, zenwebp::PixelLayout::Rgb8, 8, 8)
+        .encode()
+        .expect("encode 8x8 VP8");
+    assert_eq!(&encoded[0..4], b"RIFF");
+    assert_eq!(&encoded[8..12], b"WEBP");
+    assert_eq!(&encoded[12..16], b"VP8 ");
+    let vp8_chunk = &encoded[12..];
+
+    let mut body = Vec::new();
+    // VP8X chunk (10 bytes): alpha flag (0x10), 8x8 canvas (width-1=7, height-1=7).
+    body.extend_from_slice(b"VP8X");
+    body.extend_from_slice(&10u32.to_le_bytes());
+    body.extend_from_slice(&[0x10, 0, 0, 0, 7, 0, 0, 7, 0, 0]);
+    // Valid VP8 bitstream chunk.
+    body.extend_from_slice(vp8_chunk);
+    if body.len() % 2 == 1 {
+        body.push(0);
+    }
+    // Truncated ALPH chunk declaring 256 MiB payload with only 2 trailing bytes.
+    body.extend_from_slice(b"ALPH");
+    body.extend_from_slice(&0x1000_0000u32.to_le_bytes());
+    body.extend_from_slice(&[0u8; 2]);
+
+    let mut webp = Vec::with_capacity(12 + body.len());
+    webp.extend_from_slice(b"RIFF");
+    webp.extend_from_slice(&((4 + body.len()) as u32).to_le_bytes());
+    webp.extend_from_slice(b"WEBP");
+    webp.extend_from_slice(&body);
+
+    assert!(zenwebp::oneshot::decode_rgba(&webp).is_err());
+    let mut out = vec![0u8; 8 * 8 * 4];
+    assert!(zenwebp::oneshot::decode_rgba_into(&webp, &mut out, 8).is_err());
+    if let Ok(mut dec) = zenwebp::WebPDecoder::new(&webp) {
+        assert!(dec.read_image(&mut out).is_err());
+    }
+}
+
+/// A truncated VP8L stream declaring an entropy image with a huge meta-Huffman
+/// group count must honor `Limits::max_memory` and reject cleanly without
+/// pre-allocating megabytes for unread Huffman groups.
+#[test]
+fn vp8l_huge_huffman_groups_respects_memory_limit() {
+    // Minimal bitstream writer (LSB-first, matching VP8L).
+    struct BitWriter {
+        bytes: Vec<u8>,
+        acc: u64,
+        nbits: u8,
+    }
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                acc: 0,
+                nbits: 0,
+            }
+        }
+        fn put(&mut self, val: u32, n: u8) {
+            self.acc |= (u64::from(val) & ((1u64 << n) - 1)) << self.nbits;
+            self.nbits += n;
+            while self.nbits >= 8 {
+                self.bytes.push(self.acc as u8);
+                self.acc >>= 8;
+                self.nbits -= 8;
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.nbits > 0 {
+                self.bytes.push(self.acc as u8);
+            }
+            self.bytes
+        }
+    }
+
+    let mut bw = BitWriter::new();
+    bw.put(0x2f, 8); // VP8L signature
+    bw.put(3, 14); // width = 4
+    bw.put(3, 14); // height = 4
+    bw.put(0, 1); // alpha_is_used = 0
+    bw.put(0, 3); // version = 0
+    bw.put(0, 1); // no transforms
+    bw.put(0, 1); // no color cache
+    bw.put(1, 1); // use meta-huffman (entropy image)
+    bw.put(0, 3); // huffman_bits = 2 -> 1x1 entropy image
+    // Sub-image (1x1): no color cache, 5 simple 1-symbol Huffman trees encoding
+    // pixel (A=255, R=0x3F, G=0xFF, B=0) -> meta_huff_code = 0x3FFF (16383 -> 16384 groups).
+    bw.put(0, 1); // sub-image no color cache
+    for sym in [0xFFu32, 0x3F, 0x00, 0xFF, 0x00] {
+        bw.put(1, 1); // simple code
+        bw.put(0, 1); // 1 symbol
+        bw.put(1, 1); // 8-bit first symbol
+        bw.put(sym, 8);
+    }
+    // Emit ~150 simple single-symbol groups (enough to exceed a 64 KiB budget once
+    // HuffmanCodeGroup + GroupMeta are accounted, without needing a huge input).
+    for _ in 0..400 {
+        for _ in 0..5 {
+            bw.put(1, 1); // simple
+            bw.put(0, 1); // 1 symbol
+            bw.put(0, 1); // 1-bit symbol
+            bw.put(0, 1); // symbol 0
+        }
+    }
+    let vp8l = bw.finish();
+
+    let mut webp = Vec::with_capacity(20 + vp8l.len());
+    webp.extend_from_slice(b"RIFF");
+    let padded = vp8l.len() + (vp8l.len() & 1);
+    webp.extend_from_slice(&((12 + padded) as u32).to_le_bytes());
+    webp.extend_from_slice(b"WEBP");
+    webp.extend_from_slice(b"VP8L");
+    webp.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+    webp.extend_from_slice(&vp8l);
+    if vp8l.len() & 1 == 1 {
+        webp.push(0);
+    }
+
+    let limits = zenwebp::Limits::default().max_memory(32 * 1024);
+    let cfg = zenwebp::DecodeConfig::default().limits(limits);
+    let err = zenwebp::DecodeRequest::new(&cfg, &webp)
+        .decode_rgba()
+        .expect_err("must reject 16384-group VP8L under 32 KiB memory limit");
+    assert!(
+        matches!(err.error(), zenwebp::DecodeError::MemoryLimitExceeded),
+        "expected MemoryLimitExceeded before EOF, got: {err:?}"
+    );
+}

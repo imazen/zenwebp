@@ -279,6 +279,77 @@ pub(crate) fn get_alpha_predictor_from_alpha(
     }
 }
 
+/// Unfilter `alpha_chunk.data` in-place and scatter into the alpha byte of a
+/// strided 4-bpp output buffer (`alpha_offset` is 3 for RGBA/BGRA, 0 for ARGB).
+pub(crate) fn apply_alpha_to_strided_output(
+    alpha_chunk: &mut AlphaChunk,
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let data = &mut alpha_chunk.data[..width * height];
+    match alpha_chunk.filtering_method {
+        FilteringMethod::None => {}
+        FilteringMethod::Horizontal => {
+            for x in 1..width {
+                data[x] = data[x].wrapping_add(data[x - 1]);
+            }
+            for y in 1..height {
+                let row = y * width;
+                data[row] = data[row].wrapping_add(data[row - width]);
+                for x in 1..width {
+                    data[row + x] = data[row + x].wrapping_add(data[row + x - 1]);
+                }
+            }
+        }
+        FilteringMethod::Vertical => {
+            for x in 1..width {
+                data[x] = data[x].wrapping_add(data[x - 1]);
+            }
+            for y in 1..height {
+                let (prev, curr) = data[(y - 1) * width..(y + 1) * width].split_at_mut(width);
+                for (c, &p) in curr.iter_mut().zip(prev.iter()) {
+                    *c = c.wrapping_add(p);
+                }
+            }
+        }
+        FilteringMethod::Gradient => {
+            for x in 1..width {
+                data[x] = data[x].wrapping_add(data[x - 1]);
+            }
+            for y in 1..height {
+                let (prev, curr) = data[(y - 1) * width..(y + 1) * width].split_at_mut(width);
+                curr[0] = curr[0].wrapping_add(prev[0]);
+                for x in 1..width {
+                    let left = i16::from(curr[x - 1]);
+                    let top = i16::from(prev[x]);
+                    let top_left = i16::from(prev[x - 1]);
+                    let pred = (left + top - top_left).clamp(0, 255) as u8;
+                    curr[x] = curr[x].wrapping_add(pred);
+                }
+            }
+        }
+    }
+
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        for (px, &a) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_row.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
+}
+
 pub(crate) fn read_extended_header(
     reader: &mut SliceReader,
 ) -> Result<WebPExtendedInfo, whereat::At<DecodeError>> {
@@ -389,35 +460,37 @@ pub(crate) fn read_alpha_chunk_with_stop(
 
     let alpha_data = &data[1..];
     let decoded_data = if lossless_compression {
-        let rgba_size = usize::from(width) * usize::from(height) * 4;
-        limits.check_memory(rgba_size)?;
+        let green_size = usize::from(width) * usize::from(height);
+        limits.check_memory(green_size)?;
 
         let mut decoder = LosslessDecoder::new(alpha_data);
         decoder.set_stop(stop);
         decoder.set_limits(Some(limits));
 
-        // Alpha-as-VP8L scratch + extracted green plane are sized from the
-        // (untrusted) header dimensions → fallible by default.
-        let mut rgba_data =
-            crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, rgba_size)
-                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        decoder.decode_frame(u32::from(width), u32::from(height), true, &mut rgba_data)?;
-
-        let green_size = usize::from(width) * usize::from(height);
-        limits.check_memory(green_size)?;
+        // Decode VP8L directly into the 1-byte-per-pixel green (alpha) plane,
+        // avoiding a 4× full-frame RGBA intermediate allocation.
         let mut green =
             crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, green_size)
                 .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        for (rgba_val, green_val) in rgba_data.as_chunks::<4>().0.iter().zip(green.iter_mut()) {
-            *green_val = rgba_val[1];
-        }
+        decoder.decode_frame_into(
+            u32::from(width),
+            u32::from(height),
+            true,
+            &mut green,
+            usize::from(width),
+            super::lossless::emit_alpha_green_rows,
+        )?;
         green
     } else {
-        let required = width as usize * height as usize;
+        let required = usize::from(width) * usize::from(height);
+        limits.check_memory(required)?;
         if alpha_data.len() < required {
             return Err(at!(DecodeError::BitStreamError));
         }
-        alpha_data[..required].to_vec()
+        let mut buf = crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, required)
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        buf.copy_from_slice(&alpha_data[..required]);
+        buf
     };
 
     let chunk = AlphaChunk {

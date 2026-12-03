@@ -1,1306 +1,1348 @@
-use alloc::vec;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ops::Range;
 use whereat::{At, at};
 
 use archmage::prelude::*;
 
 use super::internal_error::InternalDecodeError;
-
 use super::lossless::subsample_size;
+
+/// Number of rows processed per strip in the L2-cache-resident VP8L inverse
+/// transform pipeline (matches libwebp's `NUM_ARGB_CACHE_ROWS`).
+pub(crate) const NUM_STRIP_ROWS: usize = 16;
+
+/// Precomputed lookup table for `ColorIndexingTransform`.
+///
+/// Built once when parsing transforms so every 16-row strip unpacks directly
+/// via fixed-size table indexing with zero per-strip heap allocations or
+/// bounds checks.
+#[derive(Debug, Clone)]
+pub(crate) enum ColorIndexTable {
+    /// 17..=256 colors (8 bits per pixel, 1 pixel per packed byte).
+    Bits0(Box<[u32; 256]>),
+    /// 5..=16 colors (4 bits per pixel, 2 pixels per packed byte).
+    Bits1(Box<[[u32; 2]; 256]>),
+    /// 3..=4 colors (2 bits per pixel, 4 pixels per packed byte).
+    Bits2(Box<[[u32; 4]; 256]>),
+    /// 1..=2 colors (1 bit per pixel, 8 pixels per packed byte).
+    Bits3(Box<[[u32; 8]; 256]>),
+}
+
+impl ColorIndexTable {
+    /// Build the expanded lookup table from an already delta-decoded `color_map`
+    /// of `table_size` ARGB `u32` entries.
+    pub(crate) fn build(
+        table_size: u16,
+        color_map: &[u32],
+    ) -> Result<Self, At<InternalDecodeError>> {
+        if table_size == 0 {
+            return Err(at!(InternalDecodeError::TransformError));
+        }
+        let get = |idx: usize| -> u32 {
+            if idx < usize::from(table_size) {
+                color_map[idx]
+            } else {
+                0 // WebP spec: out-of-bounds palette indices decode as 0x00000000
+            }
+        };
+        if table_size > 16 {
+            let mut boxed: Box<[u32; 256]> = bytemuck::allocation::try_zeroed_box()
+                .map_err(|()| at!(InternalDecodeError::MemoryLimitExceeded))?;
+            for (i, slot) in boxed.iter_mut().enumerate() {
+                *slot = get(i);
+            }
+            Ok(Self::Bits0(boxed))
+        } else if table_size <= 2 {
+            let mut boxed: Box<[[u32; 8]; 256]> = bytemuck::allocation::try_zeroed_box()
+                .map_err(|()| at!(InternalDecodeError::MemoryLimitExceeded))?;
+            for (packed, entry) in boxed.iter_mut().enumerate() {
+                for (sub, dst) in entry.iter_mut().enumerate() {
+                    *dst = get((packed >> sub) & 1);
+                }
+            }
+            Ok(Self::Bits3(boxed))
+        } else if table_size <= 4 {
+            let mut boxed: Box<[[u32; 4]; 256]> = bytemuck::allocation::try_zeroed_box()
+                .map_err(|()| at!(InternalDecodeError::MemoryLimitExceeded))?;
+            for (packed, entry) in boxed.iter_mut().enumerate() {
+                for (sub, dst) in entry.iter_mut().enumerate() {
+                    *dst = get((packed >> (sub * 2)) & 3);
+                }
+            }
+            Ok(Self::Bits2(boxed))
+        } else {
+            let mut boxed: Box<[[u32; 2]; 256]> = bytemuck::allocation::try_zeroed_box()
+                .map_err(|()| at!(InternalDecodeError::MemoryLimitExceeded))?;
+            for (packed, entry) in boxed.iter_mut().enumerate() {
+                entry[0] = get(packed & 0xf);
+                entry[1] = get((packed >> 4) & 0xf);
+            }
+            Ok(Self::Bits1(boxed))
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn bits(&self) -> u8 {
+        match self {
+            Self::Bits0(_) => 0,
+            Self::Bits1(_) => 1,
+            Self::Bits2(_) => 2,
+            Self::Bits3(_) => 3,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum TransformType {
     PredictorTransform {
+        /// Width (in pixels) at the stage this transform runs.
+        width: u16,
         size_bits: u8,
-        predictor_data: Vec<u8>,
+        /// Tile modes stored in the green channel `(entry >> 8) & 0xf`.
+        predictor_data: Vec<u32>,
     },
     ColorTransform {
+        /// Width (in pixels) at the stage this transform runs.
+        width: u16,
         size_bits: u8,
-        transform_data: Vec<u8>,
+        /// Per-tile color multipliers (g2r in byte 0, g2b in byte 1, r2b in byte 2).
+        transform_data: Vec<u32>,
     },
-    SubtractGreen,
+    SubtractGreen {
+        /// Width (in pixels) at the stage this transform runs.
+        width: u16,
+    },
     ColorIndexingTransform {
-        table_size: u16,
-        table_data: Vec<u8>,
+        /// Final (expanded) width after this transform runs.
+        width: u16,
+        table: ColorIndexTable,
     },
 }
 
-pub(crate) fn apply_predictor_transform(
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    size_bits: u8,
-    predictor_data: &[u8],
-) -> Result<(), At<InternalDecodeError>> {
-    // The per-predictor bounds validators run inside the dispatched kernels
-    // on the 2-byte `Result`; the trace starts here at the transform entry
-    // (#60), which is the first cold frame above them.
-    let result = incant!(
-        apply_predictor_transform_impl(image_data, width, height, size_bits, predictor_data),
-        [v3, v1, neon, wasm128, scalar]
-    );
-    result.map_err(|e| at!(e))
-}
+// =============================================================================
+// SWAR ARGB u32 pixel primitives (endian-independent, bit-exact)
+// =============================================================================
 
-/// AVX2 predictor transform — delegates to monolithic #[arcane] entry in SIMD file.
-/// All predictor functions are #[rite] in the same file, enabling full inlining.
-#[cfg(target_arch = "x86_64")]
-fn apply_predictor_transform_impl_v3(
-    token: X64V3Token,
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    size_bits: u8,
-    predictor_data: &[u8],
-) -> Result<(), InternalDecodeError> {
-    super::lossless_transform_simd::apply_predictor_transform_v3_entry(
-        token,
-        image_data,
-        width,
-        height,
-        size_bits,
-        predictor_data,
-    );
-    Ok(())
-}
-
-/// SSE2 predictor transform wrapper.
-#[cfg(target_arch = "x86_64")]
-fn apply_predictor_transform_impl_v1(
-    token: X64V1Token,
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    size_bits: u8,
-    predictor_data: &[u8],
-) -> Result<(), InternalDecodeError> {
-    super::lossless_transform_simd::apply_predictor_transform_sse2_entry(
-        token,
-        image_data,
-        width,
-        height,
-        size_bits,
-        predictor_data,
-    );
-    Ok(())
-}
-
-/// NEON predictor transform wrapper (for backward compat with SIMD tests).
-#[cfg(target_arch = "aarch64")]
-#[allow(dead_code)]
-fn apply_predictor_transform_impl_neon(
-    token: NeonToken,
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    size_bits: u8,
-    predictor_data: &[u8],
-) -> Result<(), InternalDecodeError> {
-    super::lossless_transform_simd::apply_predictor_transform_neon_entry(
-        token,
-        image_data,
-        width,
-        height,
-        size_bits,
-        predictor_data,
-    );
-    Ok(())
-}
-
-/// WASM128 predictor transform wrapper (for backward compat with SIMD tests).
-#[cfg(target_arch = "wasm32")]
-#[allow(dead_code)]
-fn apply_predictor_transform_impl_wasm128(
-    token: Wasm128Token,
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    size_bits: u8,
-    predictor_data: &[u8],
-) -> Result<(), InternalDecodeError> {
-    super::lossless_transform_simd::apply_predictor_transform_wasm128_entry(
-        token,
-        image_data,
-        width,
-        height,
-        size_bits,
-        predictor_data,
-    );
-    Ok(())
-}
-
-/// Scalar predictor transform (public for test use).
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(crate) fn apply_predictor_transform_scalar(
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    size_bits: u8,
-    predictor_data: &[u8],
-) -> Result<(), InternalDecodeError> {
-    apply_predictor_transform_impl_scalar(
-        ScalarToken,
-        image_data,
-        width,
-        height,
-        size_bits,
-        predictor_data,
-    )
-}
-
-/// Dispatch a single predictor function over a byte range (scalar path).
-///
-/// Predictors 2-4 and 8-9 use magetypes u8x16 polyfills (ScalarToken) which
-/// LLVM autovectorizes better than hand-written byte-at-a-time loops.
+/// Byte-wise wrapping addition of two ARGB `u32` pixels (all 4 channels in parallel).
 #[inline(always)]
-fn dispatch_predictor_scalar(
-    predictor: u8,
-    image_data: &mut [u8],
-    start: usize,
-    end: usize,
-    width: usize,
-) -> Result<(), InternalDecodeError> {
-    #[cfg(any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "wasm32"
-    ))]
-    {
-        use super::lossless_transform_simd::{predictor_add_body, predictor_avg_body};
-        let range = start..end;
-        match predictor {
-            0 => apply_predictor_transform_0(image_data, range, width)?,
-            1 => apply_predictor_transform_1(image_data, range, width)?,
-            2 => {
-                predictor_add_body(ScalarToken, image_data, &range, width * 4);
-            }
-            3 => {
-                predictor_add_body(ScalarToken, image_data, &range, width * 4 - 4);
-            }
-            4 => {
-                predictor_add_body(ScalarToken, image_data, &range, width * 4 + 4);
-            }
-            5 => apply_predictor_transform_5(image_data, range, width),
-            6 => apply_predictor_transform_6(image_data, range, width)?,
-            7 => apply_predictor_transform_7(image_data, range, width),
-            8 => {
-                predictor_avg_body(ScalarToken, image_data, &range, width * 4 + 4, width * 4);
-            }
-            9 => {
-                predictor_avg_body(ScalarToken, image_data, &range, width * 4, width * 4 - 4);
-            }
-            10 => apply_predictor_transform_10(image_data, range, width),
-            11 => apply_predictor_transform_11(image_data, range, width),
-            12 => apply_predictor_transform_12(image_data, range, width),
-            13 => apply_predictor_transform_13(image_data, range, width),
-            _ => {}
-        }
-        return Ok(());
-    }
-    // Fallback for architectures without the SIMD module
-    #[allow(unreachable_code)]
-    {
-        match predictor {
-            0 => apply_predictor_transform_0(image_data, start..end, width)?,
-            1 => apply_predictor_transform_1(image_data, start..end, width)?,
-            2 => apply_predictor_transform_2(image_data, start..end, width)?,
-            3 => apply_predictor_transform_3(image_data, start..end, width)?,
-            4 => apply_predictor_transform_4(image_data, start..end, width)?,
-            5 => apply_predictor_transform_5(image_data, start..end, width),
-            6 => apply_predictor_transform_6(image_data, start..end, width)?,
-            7 => apply_predictor_transform_7(image_data, start..end, width),
-            8 => apply_predictor_transform_8(image_data, start..end, width)?,
-            9 => apply_predictor_transform_9(image_data, start..end, width)?,
-            10 => apply_predictor_transform_10(image_data, start..end, width),
-            11 => apply_predictor_transform_11(image_data, start..end, width),
-            12 => apply_predictor_transform_12(image_data, start..end, width),
-            13 => apply_predictor_transform_13(image_data, start..end, width),
-            _ => {}
-        }
-        Ok(())
-    }
+pub(crate) const fn add_pixels_u32(a: u32, b: u32) -> u32 {
+    let alpha_and_green = (a & 0xff00_ff00).wrapping_add(b & 0xff00_ff00);
+    let red_and_blue = (a & 0x00ff_00ff).wrapping_add(b & 0x00ff_00ff);
+    (alpha_and_green & 0xff00_ff00) | (red_and_blue & 0x00ff_00ff)
 }
 
-/// Predictor transform preamble: top-left alpha, first row, left column.
+/// Byte-wise floor average `floor((a + b) / 2)` of two ARGB `u32` pixels.
 #[inline(always)]
-pub(crate) fn predictor_transform_borders(
-    image_data: &mut [u8],
-    width: usize,
-    height: usize,
-) -> Result<(), InternalDecodeError> {
-    image_data[3] = image_data[3].wrapping_add(255);
-    apply_predictor_transform_1(image_data, 4..width * 4, width)?;
-    for y in 1..height {
-        for i in 0..4 {
-            image_data[y * width * 4 + i] =
-                image_data[y * width * 4 + i].wrapping_add(image_data[(y - 1) * width * 4 + i]);
-        }
-    }
-    Ok(())
+pub(crate) const fn average2_u32(a: u32, b: u32) -> u32 {
+    (((a ^ b) & 0xfefe_fefe) >> 1) + (a & b)
 }
 
-fn apply_predictor_transform_impl_scalar(
-    _token: ScalarToken,
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    size_bits: u8,
-    predictor_data: &[u8],
-) -> Result<(), InternalDecodeError> {
-    let block_xsize = usize::from(subsample_size(width, size_bits));
-    let width = usize::from(width);
-    let height = usize::from(height);
-
-    predictor_transform_borders(image_data, width, height)?;
-
-    // Coalesce adjacent blocks with the same predictor mode into a single
-    // range, reducing per-block dispatch overhead and giving SIMD loops
-    // longer runs.
-    for y in 1..height {
-        let row_block_base = (y >> size_bits) * block_xsize;
-        let mut run_start = 0usize;
-        let mut run_end = 0usize;
-        let mut run_pred = 255u8; // invalid, forces first flush
-
-        for block_x in 0..block_xsize {
-            let predictor = predictor_data[(row_block_base + block_x) * 4 + 1];
-            let start_index = (y * width + (block_x << size_bits).max(1)) * 4;
-            let end_index = (y * width + ((block_x + 1) << size_bits).min(width)) * 4;
-
-            if predictor == run_pred && start_index == run_end {
-                run_end = end_index;
-            } else {
-                if run_start < run_end {
-                    dispatch_predictor_scalar(run_pred, image_data, run_start, run_end, width)?;
-                }
-                run_pred = predictor;
-                run_start = start_index;
-                run_end = end_index;
-            }
-        }
-        if run_start < run_end {
-            dispatch_predictor_scalar(run_pred, image_data, run_start, run_end, width)?;
-        }
-    }
-
-    Ok(())
-}
+/// `Average2(Average2(a0, a2), a1)` — used by predictor 5.
 #[inline(always)]
-pub fn apply_predictor_transform_0(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    _width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
-    }
-    let mut i = range.start + 3;
-    while i < range.end {
-        image_data[i] = image_data[i].wrapping_add(0xff);
-        i += 4;
-    }
-    Ok(())
+pub(crate) const fn average3_u32(a0: u32, a1: u32, a2: u32) -> u32 {
+    average2_u32(average2_u32(a0, a2), a1)
 }
+
+/// `Average2(Average2(a0, a1), Average2(a2, a3))` — used by predictor 10.
 #[inline(always)]
-pub fn apply_predictor_transform_1(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    _width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
-    }
-    let mut i = range.start;
-    while i < range.end {
-        image_data[i] = image_data[i].wrapping_add(image_data[i - 4]);
-        i += 1;
-    }
-    Ok(())
+pub(crate) const fn average4_u32(a0: u32, a1: u32, a2: u32, a3: u32) -> u32 {
+    average2_u32(average2_u32(a0, a1), average2_u32(a2, a3))
 }
+
+/// Predictor 11 (`Select`): chooses `l` if `sum|t - tl| < sum|l - tl|`, else `t`.
 #[inline(always)]
-pub fn apply_predictor_transform_2(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
+pub(crate) const fn select_u32(t: u32, l: u32, tl: u32) -> u32 {
+    let mut pa: i32 = 0;
+    let mut pb: i32 = 0;
+    let mut shift = 0u32;
+    while shift < 32 {
+        let tc = ((t >> shift) & 0xff) as i32;
+        let lc = ((l >> shift) & 0xff) as i32;
+        let tlc = ((tl >> shift) & 0xff) as i32;
+        pa += (tc - tlc).abs();
+        pb += (lc - tlc).abs();
+        shift += 8;
     }
-    let mut i = range.start;
-    while i < range.end {
-        image_data[i] = image_data[i].wrapping_add(image_data[i - width * 4]);
-        i += 1;
-    }
-    Ok(())
+    if pa < pb { l } else { t }
 }
+
+/// Clamp `v` to `[0, 255]`.
 #[inline(always)]
-pub fn apply_predictor_transform_3(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
-    }
-    let mut i = range.start;
-    while i < range.end {
-        image_data[i] = image_data[i].wrapping_add(image_data[i - width * 4 + 4]);
-        i += 1;
-    }
-    Ok(())
-}
-#[inline(always)]
-pub fn apply_predictor_transform_4(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
-    }
-    let mut i = range.start;
-    while i < range.end {
-        image_data[i] = image_data[i].wrapping_add(image_data[i - width * 4 - 4]);
-        i += 1;
-    }
-    Ok(())
-}
-#[inline(always)]
-pub fn apply_predictor_transform_5(image_data: &mut [u8], range: Range<usize>, width: usize) {
-    let (old, current) = image_data[..range.end].split_at_mut(range.start);
-
-    let mut prev: [u8; 4] = *old.last_chunk::<4>().unwrap();
-    let top_right = &old[range.start - width * 4 + 4..];
-    let top = &old[range.start - width * 4..];
-
-    let (current, _) = current.as_chunks_mut::<4>();
-    let (top_right, _) = top_right.as_chunks::<4>();
-    let (top, _) = top.as_chunks::<4>();
-    for ((chunk, tr), t) in current.iter_mut().zip(top_right).zip(top) {
-        prev = [
-            chunk[0].wrapping_add(average2_autovec(average2_autovec(prev[0], tr[0]), t[0])),
-            chunk[1].wrapping_add(average2_autovec(average2_autovec(prev[1], tr[1]), t[1])),
-            chunk[2].wrapping_add(average2_autovec(average2_autovec(prev[2], tr[2]), t[2])),
-            chunk[3].wrapping_add(average2_autovec(average2_autovec(prev[3], tr[3]), t[3])),
-        ];
-        chunk.copy_from_slice(&prev);
-    }
-}
-#[inline(always)]
-pub fn apply_predictor_transform_6(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
-    }
-    let mut i = range.start;
-    while i < range.end {
-        image_data[i] =
-            image_data[i].wrapping_add(average2(image_data[i - 4], image_data[i - width * 4 - 4]));
-        i += 1;
-    }
-    Ok(())
-}
-#[inline(always)]
-pub fn apply_predictor_transform_7(image_data: &mut [u8], range: Range<usize>, width: usize) {
-    let (old, current) = image_data[..range.end].split_at_mut(range.start);
-
-    let mut prev: [u8; 4] = *old.last_chunk::<4>().unwrap();
-    let top = &old[range.start - width * 4..][..(range.end - range.start)];
-
-    let (current_chunks, current_rem) = current.as_chunks_mut::<64>();
-    let (top_chunks, top_rem) = top.as_chunks::<64>();
-
-    for (current, top) in current_chunks.iter_mut().zip(top_chunks) {
-        let (current, _) = current[..].as_chunks_mut::<4>();
-        let (top, _) = top[..].as_chunks::<4>();
-        for (chunk, t) in current.iter_mut().zip(top) {
-            prev = [
-                chunk[0].wrapping_add(average2_autovec(prev[0], t[0])),
-                chunk[1].wrapping_add(average2_autovec(prev[1], t[1])),
-                chunk[2].wrapping_add(average2_autovec(prev[2], t[2])),
-                chunk[3].wrapping_add(average2_autovec(prev[3], t[3])),
-            ];
-            chunk.copy_from_slice(&prev);
-        }
-    }
-    let (current_rem, _) = current_rem.as_chunks_mut::<4>();
-    let (top_rem, _) = top_rem.as_chunks::<4>();
-    for (chunk, t) in current_rem.iter_mut().zip(top_rem) {
-        prev = [
-            chunk[0].wrapping_add(average2_autovec(prev[0], t[0])),
-            chunk[1].wrapping_add(average2_autovec(prev[1], t[1])),
-            chunk[2].wrapping_add(average2_autovec(prev[2], t[2])),
-            chunk[3].wrapping_add(average2_autovec(prev[3], t[3])),
-        ];
-        chunk.copy_from_slice(&prev);
-    }
-}
-#[inline(always)]
-pub fn apply_predictor_transform_8(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
-    }
-    let mut i = range.start;
-    while i < range.end {
-        image_data[i] = image_data[i].wrapping_add(average2(
-            image_data[i - width * 4 - 4],
-            image_data[i - width * 4],
-        ));
-        i += 1;
-    }
-    Ok(())
-}
-#[inline(always)]
-pub fn apply_predictor_transform_9(
-    image_data: &mut [u8],
-    range: Range<usize>,
-    width: usize,
-) -> Result<(), InternalDecodeError> {
-    if range.end > image_data.len() {
-        return Err(InternalDecodeError::TransformError);
-    }
-    let mut i = range.start;
-    while i < range.end {
-        image_data[i] = image_data[i].wrapping_add(average2(
-            image_data[i - width * 4],
-            image_data[i - width * 4 + 4],
-        ));
-        i += 1;
-    }
-    Ok(())
-}
-#[inline(always)]
-pub fn apply_predictor_transform_10(image_data: &mut [u8], range: Range<usize>, width: usize) {
-    let (old, current) = image_data[..range.end].split_at_mut(range.start);
-    let mut prev: [u8; 4] = *old.last_chunk::<4>().unwrap();
-
-    let top_left = &old[range.start - width * 4 - 4..];
-    let top = &old[range.start - width * 4..];
-    let top_right = &old[range.start - width * 4 + 4..];
-
-    let (current, _) = current.as_chunks_mut::<4>();
-    let (top_left, _) = top_left.as_chunks::<4>();
-    let (top, _) = top.as_chunks::<4>();
-    let (top_right, _) = top_right.as_chunks::<4>();
-    for (((chunk, tl), t), tr) in current.iter_mut().zip(top_left).zip(top).zip(top_right) {
-        prev = [
-            chunk[0].wrapping_add(average2(average2(prev[0], tl[0]), average2(t[0], tr[0]))),
-            chunk[1].wrapping_add(average2(average2(prev[1], tl[1]), average2(t[1], tr[1]))),
-            chunk[2].wrapping_add(average2(average2(prev[2], tl[2]), average2(t[2], tr[2]))),
-            chunk[3].wrapping_add(average2(average2(prev[3], tl[3]), average2(t[3], tr[3]))),
-        ];
-        chunk.copy_from_slice(&prev);
-    }
-}
-#[inline(always)]
-pub fn apply_predictor_transform_11(image_data: &mut [u8], range: Range<usize>, width: usize) {
-    let (old, current) = image_data[..range.end].split_at_mut(range.start);
-    let top = &old[range.start - width * 4..];
-
-    let mut l = [
-        i16::from(old[range.start - 4]),
-        i16::from(old[range.start - 3]),
-        i16::from(old[range.start - 2]),
-        i16::from(old[range.start - 1]),
-    ];
-    let mut tl = [
-        i16::from(old[range.start - width * 4 - 4]),
-        i16::from(old[range.start - width * 4 - 3]),
-        i16::from(old[range.start - width * 4 - 2]),
-        i16::from(old[range.start - width * 4 - 1]),
-    ];
-
-    let (current, _) = current.as_chunks_mut::<4>();
-    let (top, _) = top.as_chunks::<4>();
-    for (chunk, top) in current.iter_mut().zip(top) {
-        let t = [
-            i16::from(top[0]),
-            i16::from(top[1]),
-            i16::from(top[2]),
-            i16::from(top[3]),
-        ];
-
-        let mut predict_left = 0;
-        let mut predict_top = 0;
-        for i in 0..4 {
-            let predict = l[i] + t[i] - tl[i];
-            predict_left += i16::abs(predict - l[i]);
-            predict_top += i16::abs(predict - t[i]);
-        }
-
-        if predict_left < predict_top {
-            *chunk = [
-                chunk[0].wrapping_add(l[0] as u8),
-                chunk[1].wrapping_add(l[1] as u8),
-                chunk[2].wrapping_add(l[2] as u8),
-                chunk[3].wrapping_add(l[3] as u8),
-            ];
-        } else {
-            *chunk = [
-                chunk[0].wrapping_add(t[0] as u8),
-                chunk[1].wrapping_add(t[1] as u8),
-                chunk[2].wrapping_add(t[2] as u8),
-                chunk[3].wrapping_add(t[3] as u8),
-            ];
-        }
-
-        tl = t;
-        l = [
-            i16::from(chunk[0]),
-            i16::from(chunk[1]),
-            i16::from(chunk[2]),
-            i16::from(chunk[3]),
-        ];
-    }
-}
-#[inline(always)]
-pub fn apply_predictor_transform_12(image_data: &mut [u8], range: Range<usize>, width: usize) {
-    let (old, current) = image_data[..range.end].split_at_mut(range.start);
-    let mut prev: [u8; 4] = *old.last_chunk::<4>().unwrap();
-
-    let top_left = &old[range.start - width * 4 - 4..];
-    let top = &old[range.start - width * 4..];
-
-    let (current, _) = current.as_chunks_mut::<4>();
-    let (top_left, _) = top_left.as_chunks::<4>();
-    let (top, _) = top.as_chunks::<4>();
-    for ((chunk, tl), t) in current.iter_mut().zip(top_left).zip(top) {
-        prev = [
-            chunk[0].wrapping_add(clamp_add_subtract_full(
-                i16::from(prev[0]),
-                i16::from(t[0]),
-                i16::from(tl[0]),
-            )),
-            chunk[1].wrapping_add(clamp_add_subtract_full(
-                i16::from(prev[1]),
-                i16::from(t[1]),
-                i16::from(tl[1]),
-            )),
-            chunk[2].wrapping_add(clamp_add_subtract_full(
-                i16::from(prev[2]),
-                i16::from(t[2]),
-                i16::from(tl[2]),
-            )),
-            chunk[3].wrapping_add(clamp_add_subtract_full(
-                i16::from(prev[3]),
-                i16::from(t[3]),
-                i16::from(tl[3]),
-            )),
-        ];
-        chunk.copy_from_slice(&prev);
-    }
-}
-#[inline(always)]
-pub fn apply_predictor_transform_13(image_data: &mut [u8], range: Range<usize>, width: usize) {
-    let (old, current) = image_data[..range.end].split_at_mut(range.start);
-    let mut prev: [u8; 4] = *old.last_chunk::<4>().unwrap();
-
-    let top_left = &old[range.start - width * 4 - 4..][..(range.end - range.start)];
-    let top = &old[range.start - width * 4..][..(range.end - range.start)];
-
-    let (current, _) = current.as_chunks_mut::<4>();
-    let (top_left, _) = top_left.as_chunks::<4>();
-    let (top, _) = top.as_chunks::<4>();
-    for ((chunk, tl), t) in current.iter_mut().zip(top_left).zip(top) {
-        prev = [
-            chunk[0].wrapping_add(clamp_add_subtract_half(
-                (i16::from(prev[0]) + i16::from(t[0])) / 2,
-                i16::from(tl[0]),
-            )),
-            chunk[1].wrapping_add(clamp_add_subtract_half(
-                (i16::from(prev[1]) + i16::from(t[1])) / 2,
-                i16::from(tl[1]),
-            )),
-            chunk[2].wrapping_add(clamp_add_subtract_half(
-                (i16::from(prev[2]) + i16::from(t[2])) / 2,
-                i16::from(tl[2]),
-            )),
-            chunk[3].wrapping_add(clamp_add_subtract_half(
-                (i16::from(prev[3]) + i16::from(t[3])) / 2,
-                i16::from(tl[3]),
-            )),
-        ];
-        chunk.copy_from_slice(&prev);
-    }
-}
-
-pub(crate) fn apply_color_transform(
-    image_data: &mut [u8],
-    width: u16,
-    size_bits: u8,
-    transform_data: &[u8],
-) {
-    incant!(
-        apply_color_transform_impl(image_data, width, size_bits, transform_data),
-        [v3, v1, neon, wasm128, scalar]
-    );
-}
-
-/// AVX2 color transform wrapper — delegates to SSE2 intrinsics under AVX2 target_feature
-/// for VEX encoding benefits (3-operand, no transition penalties).
-#[cfg(target_arch = "x86_64")]
-fn apply_color_transform_impl_v3(
-    _token: X64V3Token,
-    image_data: &mut [u8],
-    width: u16,
-    size_bits: u8,
-    transform_data: &[u8],
-) {
-    super::lossless_transform_simd::transform_color_inverse_sse2_entry(
-        _token.v1(),
-        image_data,
-        usize::from(width),
-        size_bits,
-        transform_data,
-    );
-}
-
-/// SSE2 color transform wrapper.
-#[cfg(target_arch = "x86_64")]
-fn apply_color_transform_impl_v1(
-    token: X64V1Token,
-    image_data: &mut [u8],
-    width: u16,
-    size_bits: u8,
-    transform_data: &[u8],
-) {
-    super::lossless_transform_simd::transform_color_inverse_sse2_entry(
-        token,
-        image_data,
-        usize::from(width),
-        size_bits,
-        transform_data,
-    );
-}
-
-/// NEON color transform — calls generic 4-pixel unrolled implementation.
-#[cfg(target_arch = "aarch64")]
-fn apply_color_transform_impl_neon(
-    token: NeonToken,
-    image_data: &mut [u8],
-    width: u16,
-    size_bits: u8,
-    transform_data: &[u8],
-) {
-    super::lossless_transform_simd::transform_color_inverse_generic(
-        token,
-        image_data,
-        usize::from(width),
-        size_bits,
-        transform_data,
-    );
-}
-
-/// WASM128 color transform — calls generic 4-pixel unrolled implementation.
-#[cfg(target_arch = "wasm32")]
-fn apply_color_transform_impl_wasm128(
-    token: Wasm128Token,
-    image_data: &mut [u8],
-    width: u16,
-    size_bits: u8,
-    transform_data: &[u8],
-) {
-    super::lossless_transform_simd::transform_color_inverse_generic(
-        token,
-        image_data,
-        usize::from(width),
-        size_bits,
-        transform_data,
-    );
-}
-
-fn apply_color_transform_impl_scalar(
-    _token: ScalarToken,
-    image_data: &mut [u8],
-    width: u16,
-    size_bits: u8,
-    transform_data: &[u8],
-) {
-    let block_xsize = usize::from(subsample_size(width, size_bits));
-    let width = usize::from(width);
-
-    for (y, row) in image_data.chunks_exact_mut(width * 4).enumerate() {
-        let row_transform_data_start = (y >> size_bits) * block_xsize * 4;
-        let row_tf_data = &transform_data[row_transform_data_start..];
-
-        for (block, transform) in row
-            .chunks_mut(4 << size_bits)
-            .zip(row_tf_data.as_chunks::<4>().0)
-        {
-            let red_to_blue = transform[0];
-            let green_to_blue = transform[1];
-            let green_to_red = transform[2];
-
-            for pixel in block.as_chunks_mut::<4>().0 {
-                let green = u32::from(pixel[1]);
-                let mut temp_red = u32::from(pixel[0]);
-                let mut temp_blue = u32::from(pixel[2]);
-
-                temp_red += color_transform_delta(green_to_red as i8, green as i8);
-                temp_blue += color_transform_delta(green_to_blue as i8, green as i8);
-                temp_blue += color_transform_delta(red_to_blue as i8, temp_red as i8);
-
-                pixel[0] = (temp_red & 0xff) as u8;
-                pixel[2] = (temp_blue & 0xff) as u8;
-            }
-        }
-    }
-}
-
-pub(crate) fn apply_subtract_green_transform(image_data: &mut [u8]) {
-    incant!(
-        apply_subtract_green_impl(image_data),
-        [v3, v1, neon, wasm128, scalar]
-    );
-}
-
-/// AVX2 subtract green wrapper — delegates to SSE2 entry under AVX2 target_feature.
-#[cfg(target_arch = "x86_64")]
-fn apply_subtract_green_impl_v3(_token: X64V3Token, image_data: &mut [u8]) {
-    super::lossless_transform_simd::add_green_to_blue_and_red_sse2_entry(_token.v1(), image_data);
-}
-
-/// SSE2 subtract green wrapper.
-#[cfg(target_arch = "x86_64")]
-fn apply_subtract_green_impl_v1(token: X64V1Token, image_data: &mut [u8]) {
-    super::lossless_transform_simd::add_green_to_blue_and_red_sse2_entry(token, image_data);
-}
-
-/// NEON subtract green — calls portable 4-pixel unrolled implementation.
-#[cfg(target_arch = "aarch64")]
-fn apply_subtract_green_impl_neon(token: NeonToken, image_data: &mut [u8]) {
-    super::lossless_transform_simd::add_green_portable(token, image_data);
-}
-
-/// WASM128 subtract green — calls portable 4-pixel unrolled implementation.
-#[cfg(target_arch = "wasm32")]
-fn apply_subtract_green_impl_wasm128(token: Wasm128Token, image_data: &mut [u8]) {
-    super::lossless_transform_simd::add_green_portable(token, image_data);
-}
-
-fn apply_subtract_green_impl_scalar(_token: ScalarToken, image_data: &mut [u8]) {
-    for pixel in image_data.as_chunks_mut::<4>().0 {
-        pixel[0] = pixel[0].wrapping_add(pixel[1]);
-        pixel[2] = pixel[2].wrapping_add(pixel[1]);
-    }
-}
-
-pub(crate) fn apply_color_indexing_transform(
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    table_size: u16,
-    table_data: &[u8],
-) -> Result<(), At<InternalDecodeError>> {
-    if table_size == 0 {
-        return Err(at!(InternalDecodeError::TransformError));
-    }
-    if table_size > 16 {
-        // convert the table of colors into a Vec of color values that can be directly indexed
-        let (chunks, _) = table_data.as_chunks::<4>();
-        let mut table: Vec<[u8; 4]> = chunks.to_vec();
-        // pad the table to 256 values if it's smaller than that so we could index into it by u8 without bounds checks
-        // also required for correctness: WebP spec requires out-of-bounds indices to be treated as [0,0,0,0]
-        table.resize(256, [0; 4]);
-        // convince the compiler that the length of the table is 256 to avoid bounds checks in the loop below
-        let table: &[[u8; 4]; 256] = table.as_slice().try_into().unwrap();
-
-        for pixel in image_data.as_chunks_mut::<4>().0 {
-            // Index is in G channel.
-            // WebP format encodes ARGB pixels, but we permute to RGBA immediately after reading from the bitstream.
-            *pixel = table[pixel[1] as usize];
-        }
+const fn clip255(v: i32) -> u32 {
+    if v < 0 {
+        0
+    } else if v > 255 {
+        255
     } else {
-        // table_size_u16 is 1 to 16
-        let table_size = table_size as u8;
-
-        // Dispatch to specialized implementation for each table size band for performance.
-        // Otherwise the compiler doesn't know the size of our copies
-        // and ends up calling out to memmove for every pixel even though a single load is sufficient.
-        if table_size <= 2 {
-            // Max 2 colors, 1 bit per pixel index -> W_BITS = 3
-            const W_BITS_VAL: u8 = 3;
-            // EXP_ENTRY_SIZE is 4 bytes/pixel * (1 << W_BITS_VAL) pixels/entry
-            const EXP_ENTRY_SIZE_VAL: usize = 4 * (1 << W_BITS_VAL); // 4 * 8 = 32
-            apply_color_indexing_transform_small_table::<W_BITS_VAL, EXP_ENTRY_SIZE_VAL>(
-                image_data, width, height, table_size, table_data,
-            );
-        } else if table_size <= 4 {
-            // Max 4 colors, 2 bits per pixel index -> W_BITS = 2
-            const W_BITS_VAL: u8 = 2;
-            const EXP_ENTRY_SIZE_VAL: usize = 4 * (1 << W_BITS_VAL); // 4 * 4 = 16
-            apply_color_indexing_transform_small_table::<W_BITS_VAL, EXP_ENTRY_SIZE_VAL>(
-                image_data, width, height, table_size, table_data,
-            );
-        } else {
-            // Max 16 colors (5 to 16), 4 bits per pixel index -> W_BITS = 1
-            // table_size_u16 must be <= 16 here
-            const W_BITS_VAL: u8 = 1;
-            const EXP_ENTRY_SIZE_VAL: usize = 4 * (1 << W_BITS_VAL); // 4 * 2 = 8
-            apply_color_indexing_transform_small_table::<W_BITS_VAL, EXP_ENTRY_SIZE_VAL>(
-                image_data, width, height, table_size, table_data,
-            );
-        }
-    }
-    Ok(())
-}
-
-// Helper function with const generics for W_BITS and EXP_ENTRY_SIZE
-fn apply_color_indexing_transform_small_table<const W_BITS: u8, const EXP_ENTRY_SIZE: usize>(
-    image_data: &mut [u8],
-    width: u16,
-    height: u16,
-    table_size: u8, // Max 16
-    table_data: &[u8],
-) {
-    // As of Rust 1.87 we cannot use `const` here. The compiler can still optimize them heavily
-    // because W_BITS is a const generic for each instantiation of this function.
-    let pixels_per_packed_byte_u8: u8 = 1 << W_BITS;
-    let bits_per_entry_u8: u8 = 8 / pixels_per_packed_byte_u8;
-    let mask_u8: u8 = (1 << bits_per_entry_u8) - 1;
-
-    // This is also effectively a compile-time constant for each instantiation.
-    let pixels_per_packed_byte_usize: usize = pixels_per_packed_byte_u8 as usize;
-
-    // Verify that the passed EXP_ENTRY_SIZE matches our calculation based on W_BITS, just as a sanity check.
-    debug_assert_eq!(
-        EXP_ENTRY_SIZE,
-        4 * pixels_per_packed_byte_usize,
-        "Mismatch in EXP_ENTRY_SIZE"
-    );
-
-    // Precompute the full lookup table.
-    // Each of the 256 possible packed byte values maps to an array of RGBA pixels.
-    // The array type uses the const generic EXP_ENTRY_SIZE.
-    let expanded_lookup_table_storage: Vec<[u8; EXP_ENTRY_SIZE]> = (0..256u16)
-        .map(|packed_byte_value_u16| {
-            let mut entry_pixels_array = [0u8; EXP_ENTRY_SIZE]; // Uses const generic
-            let packed_byte_value = packed_byte_value_u16 as u8;
-
-            // Loop bound is effectively constant for each instantiation.
-            for pixel_sub_index in 0..pixels_per_packed_byte_usize {
-                let shift_amount = (pixel_sub_index as u8) * bits_per_entry_u8;
-                let k = (packed_byte_value >> shift_amount) & mask_u8;
-
-                let color_source_array: [u8; 4] = if k < table_size {
-                    let color_data_offset = usize::from(k) * 4;
-                    *table_data[color_data_offset..].first_chunk::<4>().unwrap()
-                } else {
-                    [0u8; 4] // WebP spec: out-of-bounds indices are [0,0,0,0]
-                };
-
-                let array_fill_offset = pixel_sub_index * 4;
-                entry_pixels_array[array_fill_offset..array_fill_offset + 4]
-                    .copy_from_slice(&color_source_array);
-            }
-            entry_pixels_array
-        })
-        .collect();
-
-    let expanded_lookup_table_array: &[[u8; EXP_ENTRY_SIZE]; 256] =
-        expanded_lookup_table_storage.as_slice().try_into().unwrap();
-
-    let packed_image_width_in_blocks = width.div_ceil(pixels_per_packed_byte_u8.into()) as usize;
-
-    if width == 0 || height == 0 {
-        return;
-    }
-
-    let final_block_expanded_size_bytes =
-        (width as usize * 4) - EXP_ENTRY_SIZE * (packed_image_width_in_blocks.saturating_sub(1));
-
-    let input_stride_bytes_packed = packed_image_width_in_blocks * 4;
-    let output_stride_bytes_expanded = width as usize * 4;
-
-    let mut packed_indices_for_row: Vec<u8> = vec![0; packed_image_width_in_blocks];
-
-    for y_rev_idx in 0..height as usize {
-        let y = height as usize - 1 - y_rev_idx;
-
-        let packed_row_input_global_offset = y * input_stride_bytes_packed;
-        let packed_argb_row_slice =
-            &image_data[packed_row_input_global_offset..][..input_stride_bytes_packed];
-
-        for (packed_argb_chunk, packed_idx) in packed_argb_row_slice
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(packed_indices_for_row.iter_mut())
-        {
-            *packed_idx = packed_argb_chunk[1];
-        }
-
-        let output_row_global_offset = y * output_stride_bytes_expanded;
-        let output_row_slice_mut =
-            &mut image_data[output_row_global_offset..][..output_stride_bytes_expanded];
-
-        let num_full_blocks = packed_image_width_in_blocks.saturating_sub(1);
-
-        let (full_blocks_part, final_block_part) =
-            output_row_slice_mut.split_at_mut(num_full_blocks * EXP_ENTRY_SIZE);
-
-        // `as_chunks_mut` hands out `[u8; EXP_ENTRY_SIZE]` directly: a fixed-size
-        // copy, no per-block `first_chunk_mut().unwrap()` check.
-        for (output_chunk_array, &packed_index_byte) in full_blocks_part
-            .as_chunks_mut::<EXP_ENTRY_SIZE>()
-            .0
-            .iter_mut()
-            .zip(packed_indices_for_row.iter())
-        {
-            *output_chunk_array = expanded_lookup_table_array[packed_index_byte as usize];
-        }
-
-        if packed_image_width_in_blocks > 0 {
-            let final_packed_index_byte = packed_indices_for_row[packed_image_width_in_blocks - 1];
-            let colors_data_full_array =
-                &expanded_lookup_table_array[final_packed_index_byte as usize];
-
-            final_block_part
-                .copy_from_slice(&colors_data_full_array[..final_block_expanded_size_bytes]);
-        }
+        v as u32
     }
 }
 
-//predictor functions
+/// Predictor 12 (`ClampedAddSubtractFull`): per-channel `clamp(l + t - tl, 0, 255)`.
+#[inline(always)]
+pub(crate) const fn clamped_add_subtract_full_u32(l: u32, t: u32, tl: u32) -> u32 {
+    let b = clip255((l & 0xff) as i32 + (t & 0xff) as i32 - (tl & 0xff) as i32);
+    let g =
+        clip255(((l >> 8) & 0xff) as i32 + ((t >> 8) & 0xff) as i32 - ((tl >> 8) & 0xff) as i32);
+    let r =
+        clip255(((l >> 16) & 0xff) as i32 + ((t >> 16) & 0xff) as i32 - ((tl >> 16) & 0xff) as i32);
+    let a = clip255((l >> 24) as i32 + (t >> 24) as i32 - (tl >> 24) as i32);
+    (a << 24) | (r << 16) | (g << 8) | b
+}
 
-/// Compute block_xsize for transforms.
+/// Predictor 13 (`ClampedAddSubtractHalf`): per-channel `clamp(ave + (ave - tl) / 2, 0, 255)`
+/// where `ave = floor((l + t) / 2)` and division truncates toward zero.
+#[inline(always)]
+pub(crate) const fn clamped_add_subtract_half_u32(l: u32, t: u32, tl: u32) -> u32 {
+    let ave = average2_u32(l, t);
+    let ab = (ave & 0xff) as i32;
+    let ag = ((ave >> 8) & 0xff) as i32;
+    let ar = ((ave >> 16) & 0xff) as i32;
+    let aa = (ave >> 24) as i32;
+    let b = clip255(ab + (ab - (tl & 0xff) as i32) / 2);
+    let g = clip255(ag + (ag - ((tl >> 8) & 0xff) as i32) / 2);
+    let r = clip255(ar + (ar - ((tl >> 16) & 0xff) as i32) / 2);
+    let a = clip255(aa + (aa - (tl >> 24) as i32) / 2);
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Color transform fixed-point delta `(t * c) >> 5` (low 8 bits used).
+#[inline(always)]
+pub(crate) const fn color_transform_delta(t: i8, c: i8) -> u32 {
+    ((t as i32) * (c as i32)) as u32 >> 5
+}
+
+/// Inverse cross-color transform on one ARGB `u32` pixel.
+#[inline(always)]
+pub(crate) const fn transform_color_inverse_pixel(px: u32, g2r: i8, g2b: i8, r2b: i8) -> u32 {
+    let green = (px >> 8) as u8 as i8;
+    let red = (((px >> 16) & 0xff).wrapping_add(color_transform_delta(g2r, green))) & 0xff;
+    let blue = ((px & 0xff)
+        .wrapping_add(color_transform_delta(g2b, green))
+        .wrapping_add(color_transform_delta(r2b, red as u8 as i8)))
+        & 0xff;
+    (px & 0xff00_ff00) | (red << 16) | blue
+}
+
+/// Inverse subtract-green transform on one ARGB `u32` pixel.
+#[inline(always)]
+pub(crate) const fn add_green_pixel(px: u32) -> u32 {
+    let green = (px >> 8) & 0xff;
+    let rb = (px & 0x00ff_00ff).wrapping_add((green << 16) | green) & 0x00ff_00ff;
+    (px & 0xff00_ff00) | rb
+}
+
+/// Compute `block_xsize` for transforms.
+#[inline(always)]
 pub(crate) fn block_xsize(width: u16, size_bits: u8) -> usize {
     usize::from(subsample_size(width, size_bits))
 }
 
-/// Get average of 2 bytes
-pub(crate) fn average2(a: u8, b: u8) -> u8 {
-    ((u16::from(a) + u16::from(b)) / 2) as u8
-}
+// =============================================================================
+// Strip-based inverse predictor transform
+// =============================================================================
 
-/// Get average of 2 bytes, allows some predictors to be autovectorized by
-/// keeping computation within lanes of `u8`.
+/// Apply inverse predictor transform to a strip of `num_rows` starting at `y_start`.
 ///
-/// LLVM is capable of optimizing `average2` into this but not in all cases.
-fn average2_autovec(a: u8, b: u8) -> u8 {
-    (a & b) + ((a ^ b) >> 1)
-}
-
-/// Clamp add subtract full on one part
-fn clamp_add_subtract_full(a: i16, b: i16, c: i16) -> u8 {
-    // Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
-    #![allow(clippy::manual_clamp)]
-    (a + b - c).max(0).min(255) as u8
-}
-
-/// Clamp add subtract half on one part
-fn clamp_add_subtract_half(a: i16, b: i16) -> u8 {
-    // Clippy suggests the clamp method, but it seems to optimize worse as of rustc 1.82.0 nightly.
-    #![allow(clippy::manual_clamp)]
-    (a + (a - b) / 2).max(0).min(255) as u8
-}
-
-/// Does color transform on 2 numbers
-pub(crate) fn color_transform_delta(t: i8, c: i8) -> u32 {
-    (i32::from(t) * i32::from(c)) as u32 >> 5
-}
-
-/// Per-block dispatch without coalescing (for correctness tests).
-#[cfg(test)]
-fn apply_predictor_body_per_block(
-    image_data: &mut [u8],
-    width: usize,
-    height: usize,
+/// Layout of `strip_buf`:
+/// - `strip_buf[0..width]` holds the saved previous row (row `y_start - 1`) when
+///   `y_start > 0`.
+/// - `strip_buf[width .. (num_rows + 1) * width]` holds the current strip's rows
+///   (already populated with residuals when `in_rows` is `None`, or copied from
+///   `in_rows` when `Some`).
+/// - On return, `strip_buf[0..width]` is updated with the last reconstructed row
+///   of this strip so the next strip can predict from it.
+pub(crate) fn apply_predictor_transform_strip(
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
     size_bits: u8,
-    predictor_data: &[u8],
+    predictor_data: &[u32],
 ) {
-    let block_xsize = usize::from(subsample_size(width as u16, size_bits));
-    for y in 1..height {
-        for block_x in 0..block_xsize {
-            let block_index = (y >> size_bits) * block_xsize + block_x;
-            let predictor = predictor_data[block_index * 4 + 1];
-            let start_index = (y * width + (block_x << size_bits).max(1)) * 4;
-            let end_index = (y * width + ((block_x + 1) << size_bits).min(width)) * 4;
-            let _ = dispatch_predictor_scalar(predictor, image_data, start_index, end_index, width);
+    let w = usize::from(width);
+    if w == 0 || num_rows == 0 {
+        return;
+    }
+    let strip_pixels = num_rows * w;
+    let src_opt = in_rows.map(|s| &s[..strip_pixels]);
+    attuned!(
+        apply_predictor_strip_impl(
+            src_opt,
+            strip_buf,
+            width,
+            y_start,
+            num_rows,
+            size_bits,
+            predictor_data
+        ),
+        [_v3, _v1, _neon, _wasm128, _scalar]
+    );
+    // Save the last reconstructed row into slot 0 for the next strip.
+    strip_buf.copy_within(num_rows * w..(num_rows + 1) * w, 0);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_predictor_strip_impl_v3_t(
+    token: X64V3Token,
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    predictor_data: &[u32],
+) {
+    super::lossless_transform_simd::apply_predictor_strip_v3_entry(
+        token,
+        in_rows,
+        strip_buf,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        predictor_data,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_predictor_strip_impl_v1_t(
+    token: X64V1Token,
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    predictor_data: &[u32],
+) {
+    let w = usize::from(width);
+    if let Some(src) = in_rows {
+        strip_buf[w..w + src.len()].copy_from_slice(src);
+    }
+    super::lossless_transform_simd::apply_predictor_strip_sse2_entry(
+        token,
+        strip_buf,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        predictor_data,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_predictor_strip_impl_neon_t(
+    token: NeonToken,
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    predictor_data: &[u32],
+) {
+    #[cfg(target_endian = "little")]
+    {
+        let w = usize::from(width);
+        if let Some(src) = in_rows {
+            strip_buf[w..w + src.len()].copy_from_slice(src);
         }
+        super::lossless_transform_simd::apply_predictor_strip_neon_entry(
+            token,
+            strip_buf,
+            width,
+            y_start,
+            num_rows,
+            size_bits,
+            predictor_data,
+        );
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let _ = token;
+        apply_predictor_strip_impl_scalar_t(
+            ScalarToken,
+            in_rows,
+            strip_buf,
+            width,
+            y_start,
+            num_rows,
+            size_bits,
+            predictor_data,
+        );
     }
 }
 
-/// Coalesced dispatch (for correctness tests — matches the production path).
-#[cfg(test)]
-fn apply_predictor_body_coalesced(
-    image_data: &mut [u8],
-    width: usize,
-    height: usize,
+#[cfg(target_arch = "wasm32")]
+fn apply_predictor_strip_impl_wasm128_t(
+    token: Wasm128Token,
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
     size_bits: u8,
-    predictor_data: &[u8],
+    predictor_data: &[u32],
 ) {
-    let block_xsize = usize::from(subsample_size(width as u16, size_bits));
-    for y in 1..height {
-        let row_block_base = (y >> size_bits) * block_xsize;
+    let w = usize::from(width);
+    if let Some(src) = in_rows {
+        strip_buf[w..w + src.len()].copy_from_slice(src);
+    }
+    super::lossless_transform_simd::apply_predictor_strip_wasm128_entry(
+        token,
+        strip_buf,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        predictor_data,
+    );
+}
+
+// =============================================================================
+// Scalar predictor row-run kernels (used by scalar tier & fallback tails)
+// =============================================================================
+
+#[inline(always)]
+pub(crate) fn pred_0_scalar(out: &mut [u32]) {
+    for px in out.iter_mut() {
+        *px = add_pixels_u32(*px, 0xff00_0000);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_1_scalar(out: &mut [u32], mut left: u32) {
+    for px in out.iter_mut() {
+        left = add_pixels_u32(*px, left);
+        *px = left;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_add_scalar(out: &mut [u32], pred: &[u32]) {
+    for (dst, &p) in out.iter_mut().zip(pred.iter()) {
+        *dst = add_pixels_u32(*dst, p);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_5_scalar(out: &mut [u32], t: &[u32], tr: &[u32], mut left: u32) {
+    for ((dst, &tv), &trv) in out.iter_mut().zip(t.iter()).zip(tr.iter()) {
+        left = add_pixels_u32(*dst, average3_u32(left, tv, trv));
+        *dst = left;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_6_scalar(out: &mut [u32], tl: &[u32], mut left: u32) {
+    for (dst, &tlv) in out.iter_mut().zip(tl.iter()) {
+        left = add_pixels_u32(*dst, average2_u32(left, tlv));
+        *dst = left;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_7_scalar(out: &mut [u32], t: &[u32], mut left: u32) {
+    for (dst, &tv) in out.iter_mut().zip(t.iter()) {
+        left = add_pixels_u32(*dst, average2_u32(left, tv));
+        *dst = left;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_avg_scalar(out: &mut [u32], a: &[u32], b: &[u32]) {
+    for ((dst, &av), &bv) in out.iter_mut().zip(a.iter()).zip(b.iter()) {
+        *dst = add_pixels_u32(*dst, average2_u32(av, bv));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_10_scalar(out: &mut [u32], tl: &[u32], t: &[u32], tr: &[u32], mut left: u32) {
+    for (((dst, &tlv), &tv), &trv) in out.iter_mut().zip(tl.iter()).zip(t.iter()).zip(tr.iter()) {
+        left = add_pixels_u32(*dst, average4_u32(left, tlv, tv, trv));
+        *dst = left;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_11_scalar(out: &mut [u32], tl: &[u32], t: &[u32], mut left: u32) {
+    for ((dst, &tlv), &tv) in out.iter_mut().zip(tl.iter()).zip(t.iter()) {
+        left = add_pixels_u32(*dst, select_u32(tv, left, tlv));
+        *dst = left;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_12_scalar(out: &mut [u32], tl: &[u32], t: &[u32], mut left: u32) {
+    for ((dst, &tlv), &tv) in out.iter_mut().zip(tl.iter()).zip(t.iter()) {
+        left = add_pixels_u32(*dst, clamped_add_subtract_full_u32(left, tv, tlv));
+        *dst = left;
+    }
+}
+
+#[inline(always)]
+pub(crate) fn pred_13_scalar(out: &mut [u32], tl: &[u32], t: &[u32], mut left: u32) {
+    for ((dst, &tlv), &tv) in out.iter_mut().zip(tl.iter()).zip(t.iter()) {
+        left = add_pixels_u32(*dst, clamped_add_subtract_half_u32(left, tv, tlv));
+        *dst = left;
+    }
+}
+
+#[inline(always)]
+fn dispatch_predictor_run_scalar(
+    predictor: u8,
+    out: &mut [u32],
+    tl: &[u32],
+    t: &[u32],
+    tr: &[u32],
+    left: u32,
+) {
+    match predictor {
+        0 => pred_0_scalar(out),
+        1 => pred_1_scalar(out, left),
+        2 => pred_add_scalar(out, t),
+        3 => pred_add_scalar(out, tr),
+        4 => pred_add_scalar(out, tl),
+        5 => pred_5_scalar(out, t, tr, left),
+        6 => pred_6_scalar(out, tl, left),
+        7 => pred_7_scalar(out, t, left),
+        8 => pred_avg_scalar(out, tl, t),
+        9 => pred_avg_scalar(out, t, tr),
+        10 => pred_10_scalar(out, tl, t, tr, left),
+        11 => pred_11_scalar(out, tl, t, left),
+        12 => pred_12_scalar(out, tl, t, left),
+        13 => pred_13_scalar(out, tl, t, left),
+        _ => {}
+    }
+}
+
+pub(crate) fn apply_predictor_strip_impl_scalar_t(
+    _token: ScalarToken,
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    predictor_data: &[u32],
+) {
+    let bx_count = block_xsize(width, size_bits);
+    let w = usize::from(width);
+    if let Some(src) = in_rows {
+        strip_buf[w..w + src.len()].copy_from_slice(src);
+    }
+    let mut r_start = 0usize;
+
+    if y_start == 0 {
+        let row0 = &mut strip_buf[w..2 * w];
+        row0[0] = add_pixels_u32(row0[0], 0xff00_0000);
+        if w > 1 {
+            let left0 = row0[0];
+            pred_1_scalar(&mut row0[1..], left0);
+        }
+        r_start = 1;
+    }
+
+    for r in r_start..num_rows {
+        let y = y_start + r;
+        let row_off = (r + 1) * w;
+        // Left border pixel (col 0) uses Top predictor (mode 2).
+        strip_buf[row_off] = add_pixels_u32(strip_buf[row_off], strip_buf[row_off - w]);
+        if w <= 1 {
+            continue;
+        }
+        let (prev_and_col0, cur_rest) = strip_buf.split_at_mut(row_off + 1);
+        let upper = &prev_and_col0[row_off - w..row_off + 1];
+        let left0 = prev_and_col0[row_off];
+        let cur_tail = &mut cur_rest[..w - 1];
+
+        let row_block_base = (y >> size_bits) * bx_count;
         let mut run_start = 0usize;
         let mut run_end = 0usize;
         let mut run_pred = 255u8;
 
-        for block_x in 0..block_xsize {
-            let predictor = predictor_data[(row_block_base + block_x) * 4 + 1];
-            let start_index = (y * width + (block_x << size_bits).max(1)) * 4;
-            let end_index = (y * width + ((block_x + 1) << size_bits).min(width)) * 4;
-
-            if predictor == run_pred && start_index == run_end {
-                run_end = end_index;
+        for bx in 0..bx_count {
+            let pred = ((predictor_data[row_block_base + bx] >> 8) & 0xf) as u8;
+            let xs = (bx << size_bits).max(1);
+            let xe = ((bx + 1) << size_bits).min(w);
+            if pred == run_pred && xs == run_end {
+                run_end = xe;
             } else {
                 if run_start < run_end {
-                    let _ =
-                        dispatch_predictor_scalar(run_pred, image_data, run_start, run_end, width);
+                    let left = if run_start == 1 {
+                        left0
+                    } else {
+                        cur_tail[run_start - 2]
+                    };
+                    dispatch_predictor_run_scalar(
+                        run_pred,
+                        &mut cur_tail[run_start - 1..run_end - 1],
+                        &upper[run_start - 1..run_end - 1],
+                        &upper[run_start..run_end],
+                        &upper[run_start + 1..run_end + 1],
+                        left,
+                    );
                 }
-                run_pred = predictor;
-                run_start = start_index;
-                run_end = end_index;
+                run_pred = pred;
+                run_start = xs;
+                run_end = xe;
             }
         }
         if run_start < run_end {
-            let _ = dispatch_predictor_scalar(run_pred, image_data, run_start, run_end, width);
+            let left = if run_start == 1 {
+                left0
+            } else {
+                cur_tail[run_start - 2]
+            };
+            dispatch_predictor_run_scalar(
+                run_pred,
+                &mut cur_tail[run_start - 1..run_end - 1],
+                &upper[run_start - 1..run_end - 1],
+                &upper[run_start..run_end],
+                &upper[run_start + 1..run_end + 1],
+                left,
+            );
         }
     }
 }
 
-#[cfg(test)]
-mod coalesce_tests {
-    extern crate alloc;
-    use alloc::vec;
-    use alloc::vec::Vec;
+// =============================================================================
+// Strip-based inverse cross-color transform
+// =============================================================================
 
-    /// Verify coalesced dispatch produces identical output to per-block dispatch.
-    #[test]
-    fn coalesced_matches_per_block() {
-        let width: usize = 128;
-        let height: usize = 64;
-        let size_bits: u8 = 3;
-        let block_xsize = width >> size_bits;
-        let block_ysize = height >> size_bits;
+/// Apply inverse cross-color transform to `num_rows` starting at `y_start`.
+///
+/// Reads from `in_rows` when `Some` (out-of-place into `out_rows`), or mutates
+/// `out_rows` in-place when `None`.
+pub(crate) fn apply_color_transform_strip(
+    in_rows: Option<&[u32]>,
+    out_rows: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    let w = usize::from(width);
+    if w == 0 || num_rows == 0 {
+        return;
+    }
+    let len = num_rows * w;
+    if let Some(src) = in_rows {
+        attuned!(
+            apply_color_strip_src_impl(
+                &src[..len],
+                &mut out_rows[..len],
+                width,
+                y_start,
+                num_rows,
+                size_bits,
+                transform_data
+            ),
+            [_v3, _v1, _neon, _wasm128, _scalar]
+        );
+    } else {
+        attuned!(
+            apply_color_strip_inplace_impl(
+                &mut out_rows[..len],
+                width,
+                y_start,
+                num_rows,
+                size_bits,
+                transform_data
+            ),
+            [_v3, _v1, _neon, _wasm128, _scalar]
+        );
+    }
+}
 
-        let mut predictor_data = vec![0u8; block_xsize * block_ysize * 4];
-        let modes = [0, 1, 2, 3, 5, 7, 11, 12, 13, 2, 2, 2, 4, 8, 9, 10];
-        for by in 0..block_ysize {
-            for bx in 0..block_xsize {
-                predictor_data[(by * block_xsize + bx) * 4 + 1] =
-                    modes[(by * block_xsize + bx) % modes.len()];
+#[cfg(target_arch = "x86_64")]
+fn apply_color_strip_src_impl_v3_t(
+    token: X64V3Token,
+    src: &[u32],
+    dst: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    super::lossless_transform_simd::transform_color_strip_src_v3_entry(
+        token,
+        src,
+        dst,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_color_strip_inplace_impl_v3_t(
+    token: X64V3Token,
+    data: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    super::lossless_transform_simd::transform_color_strip_inplace_v3_entry(
+        token,
+        data,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_color_strip_src_impl_v1_t(
+    token: X64V1Token,
+    src: &[u32],
+    dst: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    super::lossless_transform_simd::transform_color_strip_src_sse2_entry(
+        token,
+        src,
+        dst,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_color_strip_inplace_impl_v1_t(
+    token: X64V1Token,
+    data: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    super::lossless_transform_simd::transform_color_strip_inplace_sse2_entry(
+        token,
+        data,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_color_strip_src_impl_neon_t(
+    _token: NeonToken,
+    src: &[u32],
+    dst: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    #[cfg(target_endian = "little")]
+    {
+        dst.copy_from_slice(src);
+        super::lossless_transform_simd::transform_color_strip_inplace_le(
+            dst,
+            width,
+            y_start,
+            num_rows,
+            size_bits,
+            transform_data,
+        );
+    }
+    #[cfg(target_endian = "big")]
+    apply_color_strip_src_impl_scalar_t(
+        ScalarToken,
+        src,
+        dst,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_color_strip_inplace_impl_neon_t(
+    _token: NeonToken,
+    data: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    #[cfg(target_endian = "little")]
+    super::lossless_transform_simd::transform_color_strip_inplace_le(
+        data,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+    #[cfg(target_endian = "big")]
+    apply_color_strip_inplace_impl_scalar_t(
+        ScalarToken,
+        data,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_color_strip_src_impl_wasm128_t(
+    _token: Wasm128Token,
+    src: &[u32],
+    dst: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    dst.copy_from_slice(src);
+    super::lossless_transform_simd::transform_color_strip_inplace_le(
+        dst,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_color_strip_inplace_impl_wasm128_t(
+    _token: Wasm128Token,
+    data: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    super::lossless_transform_simd::transform_color_strip_inplace_le(
+        data,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+fn apply_color_strip_src_impl_scalar_t(
+    _token: ScalarToken,
+    src: &[u32],
+    dst: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    let bx_count = block_xsize(width, size_bits);
+    let w = usize::from(width);
+    let tile_w = 1usize << size_bits;
+
+    for r in 0..num_rows {
+        let y = y_start + r;
+        let tf_row = &transform_data[(y >> size_bits) * bx_count..];
+        let src_row = &src[r * w..(r + 1) * w];
+        let dst_row = &mut dst[r * w..(r + 1) * w];
+
+        for ((sb, db), &tf) in src_row
+            .chunks(tile_w)
+            .zip(dst_row.chunks_mut(tile_w))
+            .zip(tf_row.iter())
+        {
+            let g2r = tf as u8 as i8;
+            let g2b = (tf >> 8) as u8 as i8;
+            let r2b = (tf >> 16) as u8 as i8;
+            for (&s, d) in sb.iter().zip(db.iter_mut()) {
+                *d = transform_color_inverse_pixel(s, g2r, g2b, r2b);
             }
         }
-
-        let base: Vec<u8> = (0..width * height * 4)
-            .map(|i| (i * 37 + 13) as u8)
-            .collect();
-
-        let mut data_block = base.clone();
-        let _ = super::predictor_transform_borders(&mut data_block, width, height);
-        super::apply_predictor_body_per_block(
-            &mut data_block,
-            width,
-            height,
-            size_bits,
-            &predictor_data,
-        );
-
-        let mut data_coal = base;
-        let _ = super::predictor_transform_borders(&mut data_coal, width, height);
-        super::apply_predictor_body_coalesced(
-            &mut data_coal,
-            width,
-            height,
-            size_bits,
-            &predictor_data,
-        );
-
-        assert_eq!(
-            data_block, data_coal,
-            "coalesced output differs from per-block"
-        );
     }
+}
 
-    /// Same test but with uniform predictors (maximum coalescing).
-    #[test]
-    fn coalesced_matches_per_block_uniform() {
-        let width: usize = 256;
-        let height: usize = 32;
-        let size_bits: u8 = 4;
-        let block_xsize = width >> size_bits;
-        let block_ysize = height >> size_bits;
+fn apply_color_strip_inplace_impl_scalar_t(
+    _token: ScalarToken,
+    data: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    let bx_count = block_xsize(width, size_bits);
+    let w = usize::from(width);
+    let tile_w = 1usize << size_bits;
 
-        for mode in 0..14u8 {
-            let mut predictor_data = vec![0u8; block_xsize * block_ysize * 4];
-            for i in 0..block_xsize * block_ysize {
-                predictor_data[i * 4 + 1] = mode;
+    for r in 0..num_rows {
+        let y = y_start + r;
+        let tf_row = &transform_data[(y >> size_bits) * bx_count..];
+        let row = &mut data[r * w..(r + 1) * w];
+
+        for (block, &tf) in row.chunks_mut(tile_w).zip(tf_row.iter()) {
+            let g2r = tf as u8 as i8;
+            let g2b = (tf >> 8) as u8 as i8;
+            let r2b = (tf >> 16) as u8 as i8;
+            for px in block.iter_mut() {
+                *px = transform_color_inverse_pixel(*px, g2r, g2b, r2b);
             }
-
-            let base: Vec<u8> = (0..width * height * 4)
-                .map(|i| (i * 53 + 7) as u8)
-                .collect();
-
-            let mut data_block = base.clone();
-            let _ = super::predictor_transform_borders(&mut data_block, width, height);
-            super::apply_predictor_body_per_block(
-                &mut data_block,
-                width,
-                height,
-                size_bits,
-                &predictor_data,
-            );
-
-            let mut data_coal = base;
-            let _ = super::predictor_transform_borders(&mut data_coal, width, height);
-            super::apply_predictor_body_coalesced(
-                &mut data_coal,
-                width,
-                height,
-                size_bits,
-                &predictor_data,
-            );
-
-            assert_eq!(
-                data_block, data_coal,
-                "coalesced output differs for predictor mode {mode}"
-            );
         }
     }
 }
 
-#[cfg(all(test, feature = "_benchmarks"))]
-mod benches {
-    use rand::RngExt;
-    use test::{Bencher, black_box};
+// =============================================================================
+// Strip-based inverse subtract-green transform
+// =============================================================================
 
-    fn measure_predictor(b: &mut Bencher, predictor: fn(&mut [u8], std::ops::Range<usize>, usize)) {
-        let width = 256;
-        let mut data = vec![0u8; width * 8];
-        rand::rng().fill(&mut data[..]);
-        b.bytes = 4 * width as u64 - 4;
-        b.iter(|| {
-            predictor(
-                black_box(&mut data),
-                black_box(width * 4 + 4..width * 8),
-                black_box(width),
-            )
-        });
-    }
-
-    type PredictorResultFn =
-        fn(&mut [u8], std::ops::Range<usize>, usize) -> Result<(), super::InternalDecodeError>;
-
-    fn measure_predictor_result(b: &mut Bencher, predictor: PredictorResultFn) {
-        let width = 256;
-        let mut data = vec![0u8; width * 8];
-        rand::rng().fill(&mut data[..]);
-        b.bytes = 4 * width as u64 - 4;
-        b.iter(|| {
-            predictor(
-                black_box(&mut data),
-                black_box(width * 4 + 4..width * 8),
-                black_box(width),
-            )
-            .unwrap()
-        });
-    }
-
-    #[bench]
-    fn predictor00(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_0);
-    }
-    #[bench]
-    fn predictor01(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_1);
-    }
-    #[bench]
-    fn predictor02(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_2);
-    }
-    #[bench]
-    fn predictor03(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_3);
-    }
-    #[bench]
-    fn predictor04(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_4);
-    }
-    #[bench]
-    fn predictor05(b: &mut Bencher) {
-        measure_predictor(b, super::apply_predictor_transform_5);
-    }
-    #[bench]
-    fn predictor06(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_6);
-    }
-    #[bench]
-    fn predictor07(b: &mut Bencher) {
-        measure_predictor(b, super::apply_predictor_transform_7);
-    }
-    #[bench]
-    fn predictor08(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_8);
-    }
-    #[bench]
-    fn predictor09(b: &mut Bencher) {
-        measure_predictor_result(b, super::apply_predictor_transform_9);
-    }
-    #[bench]
-    fn predictor10(b: &mut Bencher) {
-        measure_predictor(b, super::apply_predictor_transform_10);
-    }
-    #[bench]
-    fn predictor11(b: &mut Bencher) {
-        measure_predictor(b, super::apply_predictor_transform_11);
-    }
-    #[bench]
-    fn predictor12(b: &mut Bencher) {
-        measure_predictor(b, super::apply_predictor_transform_12);
-    }
-    #[bench]
-    fn predictor13(b: &mut Bencher) {
-        measure_predictor(b, super::apply_predictor_transform_13);
-    }
-
-    #[bench]
-    fn color_transform(b: &mut Bencher) {
-        let width = 256;
-        let height = 256;
-        let size_bits = 3;
-        let mut data = vec![0u8; width * height * 4];
-        let mut transform_data = vec![0u8; (width * height * 4) >> (size_bits * 2)];
-        rand::rng().fill(&mut data[..]);
-        rand::rng().fill(&mut transform_data[..]);
-        b.bytes = 4 * width as u64 * height as u64;
-        b.iter(|| {
-            super::apply_color_transform(
-                black_box(&mut data),
-                black_box(width as u16),
-                black_box(size_bits),
-                black_box(&transform_data),
-            );
-        });
-    }
-
-    #[bench]
-    fn subtract_green(b: &mut Bencher) {
-        let mut data = vec![0u8; 1024 * 4];
-        rand::rng().fill(&mut data[..]);
-        b.bytes = data.len() as u64;
-        b.iter(|| {
-            super::apply_subtract_green_transform(black_box(&mut data));
-        });
+/// Apply inverse subtract-green transform (`AddGreenToBlueAndRed`) to a strip.
+pub(crate) fn apply_subtract_green_strip(in_rows: Option<&[u32]>, out_rows: &mut [u32]) {
+    if let Some(src) = in_rows {
+        let n = out_rows.len();
+        attuned!(
+            apply_subtract_green_src_impl(&src[..n], out_rows),
+            [_v3, _v1, _neon, _wasm128, _scalar]
+        );
+    } else {
+        attuned!(
+            apply_subtract_green_inplace_impl(out_rows),
+            [_v3, _v1, _neon, _wasm128, _scalar]
+        );
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+fn apply_subtract_green_src_impl_v3_t(token: X64V3Token, src: &[u32], dst: &mut [u32]) {
+    super::lossless_transform_simd::add_green_src_v3_entry(token, src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_subtract_green_inplace_impl_v3_t(token: X64V3Token, data: &mut [u32]) {
+    super::lossless_transform_simd::add_green_inplace_v3_entry(token, data);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_subtract_green_src_impl_v1_t(token: X64V1Token, src: &[u32], dst: &mut [u32]) {
+    dst.copy_from_slice(src);
+    super::lossless_transform_simd::add_green_inplace_sse2_entry(token, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn apply_subtract_green_inplace_impl_v1_t(token: X64V1Token, data: &mut [u32]) {
+    super::lossless_transform_simd::add_green_inplace_sse2_entry(token, data);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_subtract_green_src_impl_neon_t(token: NeonToken, src: &[u32], dst: &mut [u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        dst.copy_from_slice(src);
+        super::lossless_transform_simd::add_green_inplace_portable(token, dst);
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let _ = token;
+        apply_subtract_green_src_impl_scalar_t(ScalarToken, src, dst);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn apply_subtract_green_inplace_impl_neon_t(token: NeonToken, data: &mut [u32]) {
+    #[cfg(target_endian = "little")]
+    super::lossless_transform_simd::add_green_inplace_portable(token, data);
+    #[cfg(target_endian = "big")]
+    {
+        let _ = token;
+        apply_subtract_green_inplace_impl_scalar_t(ScalarToken, data);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_subtract_green_src_impl_wasm128_t(token: Wasm128Token, src: &[u32], dst: &mut [u32]) {
+    dst.copy_from_slice(src);
+    super::lossless_transform_simd::add_green_inplace_portable(token, dst);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_subtract_green_inplace_impl_wasm128_t(token: Wasm128Token, data: &mut [u32]) {
+    super::lossless_transform_simd::add_green_inplace_portable(token, data);
+}
+
+fn apply_subtract_green_src_impl_scalar_t(_token: ScalarToken, src: &[u32], dst: &mut [u32]) {
+    for (&s, d) in src.iter().zip(dst.iter_mut()) {
+        *d = add_green_pixel(s);
+    }
+}
+
+fn apply_subtract_green_inplace_impl_scalar_t(_token: ScalarToken, data: &mut [u32]) {
+    for px in data.iter_mut() {
+        *px = add_green_pixel(*px);
+    }
+}
+
+// =============================================================================
+// Strip-based inverse color-indexing transform
+// =============================================================================
+
+/// Unpack a strip of color-indexed pixels from `in_rows` (or in-place in `out_rows`).
+///
+/// When `in_rows` is `None` and pixel-bundling is active (`bits > 0`), the
+/// packed pixels at `out_rows[0..num_rows * sub_w]` are first shifted to the
+/// tail of `out_rows[..num_rows * final_w]` and then expanded forward without
+/// overlap (same strategy as libwebp's `VP8LInverseTransform`).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(crate) fn apply_color_indexing_strip(
+    in_rows: Option<&[u32]>,
+    out_rows: &mut [u32],
+    final_width: u16,
+    num_rows: usize,
+    table: &ColorIndexTable,
+) {
+    let w = usize::from(final_width);
+    if w == 0 || num_rows == 0 {
+        return;
+    }
+    let out_len = num_rows * w;
+    let out_slice = &mut out_rows[..out_len];
+
+    match table {
+        ColorIndexTable::Bits0(tbl) => {
+            if let Some(src) = in_rows {
+                for (dst, &s) in out_slice.iter_mut().zip(src[..out_len].iter()) {
+                    *dst = tbl[((s >> 8) & 0xff) as usize];
+                }
+            } else {
+                for px in out_slice.iter_mut() {
+                    *px = tbl[((*px >> 8) & 0xff) as usize];
+                }
+            }
+        }
+        ColorIndexTable::Bits1(tbl) => {
+            expand_bundled_flat(in_rows, out_slice, w, num_rows, 1, tbl.as_flattened());
+        }
+        ColorIndexTable::Bits2(tbl) => {
+            expand_bundled_flat(in_rows, out_slice, w, num_rows, 2, tbl.as_flattened());
+        }
+        ColorIndexTable::Bits3(tbl) => {
+            expand_bundled_flat(in_rows, out_slice, w, num_rows, 3, tbl.as_flattened());
+        }
+    }
+}
+
+/// Non-generic bundled palette expansion (`k = 1 << bits` in `{2, 4, 8}`).
+/// Keeping one shared loop avoids 3×2 monomorphization bloat on Wasm.
+fn expand_bundled_flat(
+    in_rows: Option<&[u32]>,
+    out_slice: &mut [u32],
+    final_width: usize,
+    num_rows: usize,
+    bits: u8,
+    tbl_flat: &[u32],
+) {
+    let k = 1usize << bits;
+    let sub_w = usize::from(subsample_size(final_width as u16, bits));
+    let full_blocks = final_width / k;
+    let tail_pixels = final_width - full_blocks * k;
+
+    if let Some(src) = in_rows {
+        for r in 0..num_rows {
+            let src_row = &src[r * sub_w..(r + 1) * sub_w];
+            let dst_row = &mut out_slice[r * final_width..(r + 1) * final_width];
+            for b in 0..full_blocks {
+                let idx = ((src_row[b] >> 8) & 0xff) as usize;
+                let off = idx << bits;
+                dst_row[b * k..b * k + k].copy_from_slice(&tbl_flat[off..off + k]);
+            }
+            if tail_pixels > 0 {
+                let idx = ((src_row[full_blocks] >> 8) & 0xff) as usize;
+                let off = idx << bits;
+                dst_row[full_blocks * k..full_blocks * k + tail_pixels]
+                    .copy_from_slice(&tbl_flat[off..off + tail_pixels]);
+            }
+        }
+    } else {
+        // Move packed rows to the end of `out_slice`, then expand forward.
+        let in_len = num_rows * sub_w;
+        let out_len = num_rows * final_width;
+        let src_base = out_len - in_len;
+        out_slice.copy_within(0..in_len, src_base);
+
+        for r in 0..num_rows {
+            let mut read_pos = src_base + r * sub_w;
+            let mut write_pos = r * final_width;
+            for _ in 0..full_blocks {
+                let idx = ((out_slice[read_pos] >> 8) & 0xff) as usize;
+                read_pos += 1;
+                let off = idx << bits;
+                out_slice[write_pos..write_pos + k].copy_from_slice(&tbl_flat[off..off + k]);
+                write_pos += k;
+            }
+            if tail_pixels > 0 {
+                let idx = ((out_slice[read_pos] >> 8) & 0xff) as usize;
+                let off = idx << bits;
+                out_slice[write_pos..write_pos + tail_pixels]
+                    .copy_from_slice(&tbl_flat[off..off + tail_pixels]);
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Byte-slice subtract-green wrapper (used by benches/kernel_tiers.rs)
+// =============================================================================
 
 /// Dev-only per-kernel access for `benches/kernel_tiers.rs`. NOT public API.
 #[cfg(feature = "_dev")]
 #[doc(hidden)]
 pub mod __bench_kernels {
     /// Inverse subtract-green transform (decode side), dispatched.
+    ///
+    /// Note: byte-wise `b0 += b1, b2 += b1` is identical for RGBA and BGRA
+    /// byte layouts, so this operates directly on RGBA byte slices.
     pub fn apply_subtract_green_transform(image_data: &mut [u8]) {
-        super::apply_subtract_green_transform(image_data)
+        #[cfg(target_endian = "little")]
+        {
+            if let Ok(u32s) = bytemuck::try_cast_slice_mut::<u8, u32>(image_data) {
+                super::apply_subtract_green_strip(None, u32s);
+                return;
+            }
+        }
+        for pixel in image_data.as_chunks_mut::<4>().0 {
+            pixel[0] = pixel[0].wrapping_add(pixel[1]);
+            pixel[2] = pixel[2].wrapping_add(pixel[1]);
+        }
+    }
+}
+
+// =============================================================================
+// Unit tests: strip transforms & SIMD parity against scalar reference
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    /// Apply a predictor transform across a full image using 16-row strips,
+    /// returning the reconstructed ARGB u32 pixels.
+    fn run_predictor_strips(
+        input: &[u32],
+        width: u16,
+        height: u16,
+        size_bits: u8,
+        predictor_data: &[u32],
+        scalar_only: bool,
+    ) -> Vec<u32> {
+        let w = usize::from(width);
+        let h = usize::from(height);
+        let mut strip_buf = vec![0u32; (NUM_STRIP_ROWS + 1) * w];
+        let mut out = vec![0u32; w * h];
+        let mut y = 0usize;
+        while y < h {
+            let n = (h - y).min(NUM_STRIP_ROWS);
+            let src = &input[y * w..(y + n) * w];
+            if scalar_only {
+                apply_predictor_strip_impl_scalar_t(
+                    ScalarToken,
+                    Some(src),
+                    &mut strip_buf,
+                    width,
+                    y,
+                    n,
+                    size_bits,
+                    predictor_data,
+                );
+                strip_buf.copy_within(n * w..(n + 1) * w, 0);
+            } else {
+                apply_predictor_transform_strip(
+                    Some(src),
+                    &mut strip_buf,
+                    width,
+                    y,
+                    n,
+                    size_bits,
+                    predictor_data,
+                );
+            }
+            out[y * w..(y + n) * w].copy_from_slice(&strip_buf[w..w + n * w]);
+            y += n;
+        }
+        out
+    }
+
+    #[test]
+    fn all_14_predictors_match_scalar_across_widths_and_strips() {
+        for &w in &[1u16, 2, 3, 7, 8, 15, 16, 17, 31, 33, 64, 97] {
+            let h = 35u16; // crosses multiple 16-row strips
+            let size_bits = 3u8;
+            let bx = block_xsize(w, size_bits);
+            let by = usize::from(subsample_size(h, size_bits));
+
+            let input: Vec<u32> = (0..usize::from(w) * usize::from(h))
+                .map(|i| {
+                    let x = (i as u32)
+                        .wrapping_mul(0x9e37_79b1)
+                        .wrapping_add(0x1357_9bdf);
+                    x ^ (x >> 13)
+                })
+                .collect();
+
+            // Mixed modes across tiles
+            let mut pred_data = vec![0u32; bx * by];
+            for (i, slot) in pred_data.iter_mut().enumerate() {
+                let mode = (i % 14) as u32;
+                *slot = mode << 8;
+            }
+            let expected = run_predictor_strips(&input, w, h, size_bits, &pred_data, true);
+            let actual = run_predictor_strips(&input, w, h, size_bits, &pred_data, false);
+            assert_eq!(actual, expected, "mixed predictor mismatch for width={w}");
+
+            // Uniform per-mode (exercises maximum block coalescing)
+            for mode in 0..14u32 {
+                pred_data.fill(mode << 8);
+                let expected = run_predictor_strips(&input, w, h, size_bits, &pred_data, true);
+                let actual = run_predictor_strips(&input, w, h, size_bits, &pred_data, false);
+                assert_eq!(
+                    actual, expected,
+                    "uniform mode {mode} mismatch for width={w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn color_transform_strip_matches_scalar() {
+        for &w in &[1u16, 3, 7, 8, 15, 16, 17, 33, 64] {
+            let h = 21u16;
+            let size_bits = 3u8;
+            let bx = block_xsize(w, size_bits);
+            let by = usize::from(subsample_size(h, size_bits));
+            let input: Vec<u32> = (0..usize::from(w) * usize::from(h))
+                .map(|i| (i as u32).wrapping_mul(0x27d4_eb2d))
+                .collect();
+            let tf_data: Vec<u32> = (0..bx * by)
+                .map(|i| {
+                    let g2r = ((i * 53 + 17) & 0xff) as u32;
+                    let g2b = ((i * 97 + 201) & 0xff) as u32;
+                    let r2b = ((i * 131 + 128) & 0xff) as u32;
+                    g2r | (g2b << 8) | (r2b << 16)
+                })
+                .collect();
+
+            let mut expected = vec![0u32; input.len()];
+            apply_color_strip_src_impl_scalar_t(
+                ScalarToken,
+                &input,
+                &mut expected,
+                w,
+                0,
+                usize::from(h),
+                size_bits,
+                &tf_data,
+            );
+
+            // Out-of-place
+            let mut out_src = vec![0u32; input.len()];
+            apply_color_transform_strip(
+                Some(&input),
+                &mut out_src,
+                w,
+                0,
+                usize::from(h),
+                size_bits,
+                &tf_data,
+            );
+            assert_eq!(out_src, expected, "color src mismatch width={w}");
+
+            // In-place
+            let mut out_ip = input.clone();
+            apply_color_transform_strip(
+                None,
+                &mut out_ip,
+                w,
+                0,
+                usize::from(h),
+                size_bits,
+                &tf_data,
+            );
+            assert_eq!(out_ip, expected, "color inplace mismatch width={w}");
+        }
+    }
+
+    #[test]
+    fn subtract_green_strip_matches_scalar() {
+        for &len in &[0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 65] {
+            let input: Vec<u32> = (0..len)
+                .map(|i| (i as u32).wrapping_mul(0x1656_67b1) ^ 0xa5a5_5a5a)
+                .collect();
+            let mut expected = input.clone();
+            apply_subtract_green_inplace_impl_scalar_t(ScalarToken, &mut expected);
+
+            let mut out_src = vec![0u32; len];
+            apply_subtract_green_strip(Some(&input), &mut out_src);
+            assert_eq!(out_src, expected, "add_green src len={len}");
+
+            let mut out_ip = input.clone();
+            apply_subtract_green_strip(None, &mut out_ip);
+            assert_eq!(out_ip, expected, "add_green inplace len={len}");
+        }
+    }
+
+    #[test]
+    fn color_indexing_strip_inplace_matches_out_of_place() {
+        for &table_size in &[1u16, 2, 3, 4, 5, 16, 17, 256] {
+            let map: Vec<u32> = (0..usize::from(table_size))
+                .map(|i| 0xff00_0000 | (i as u32).wrapping_mul(0x0103_0507))
+                .collect();
+            let table = ColorIndexTable::build(table_size, &map).unwrap();
+            let bits = table.bits();
+            for &w in &[1u16, 2, 3, 5, 7, 8, 9, 15, 16, 17, 33] {
+                let num_rows = 5usize;
+                let sub_w = usize::from(subsample_size(w, bits));
+                let packed: Vec<u32> = (0..num_rows * sub_w)
+                    .map(|i| (((i * 73 + 11) & 0xff) as u32) << 8)
+                    .collect();
+
+                let mut out_oop = vec![0u32; num_rows * usize::from(w)];
+                apply_color_indexing_strip(Some(&packed), &mut out_oop, w, num_rows, &table);
+
+                let mut out_ip = vec![0u32; num_rows * usize::from(w)];
+                out_ip[..packed.len()].copy_from_slice(&packed);
+                apply_color_indexing_strip(None, &mut out_ip, w, num_rows, &table);
+
+                assert_eq!(
+                    out_ip, out_oop,
+                    "color_indexing mismatch table_size={table_size} w={w}"
+                );
+            }
+        }
     }
 }

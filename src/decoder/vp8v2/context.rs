@@ -14,16 +14,6 @@ use crate::decoder::bit_reader::{VP8HeaderBitReader, VP8Partitions};
 use crate::decoder::dither::VP8Random;
 use crate::decoder::loop_filter::MbFilterParams;
 
-/// Maximum stride supported for bounds-check-free loop filtering.
-/// WebP max dimension is 16383, rounded up to MB boundary = 16384.
-const MAX_FILTER_STRIDE: usize = 16384;
-
-/// Y-channel padding for bounds-check-free loop filtering.
-const FILTER_PADDING_Y: usize = 15 * MAX_FILTER_STRIDE + 16;
-
-/// UV-channel padding for bounds-check-free loop filtering.
-const FILTER_PADDING_UV: usize = 7 * MAX_FILTER_STRIDE + 16;
-
 /// Info from a previously decoded macroblock needed for future predictions.
 /// For top MBs this stores the bottom edge; for the left MB the right edge.
 #[derive(Default, Clone, Copy)]
@@ -52,7 +42,7 @@ pub struct DecoderContext {
     pub(super) chroma_v_ws: [u8; CHROMA_BLOCK_SIZE],
 
     // ---- Coefficient storage (cleared per MB) ----
-    pub(super) coeff_blocks: [i32; MB_COEFF_SIZE],
+    pub(super) coeff_blocks: [i16; MB_COEFF_SIZE],
 
     // ---- Per-row buffers (reused, resized by ensure_capacity) ----
     pub(super) mb_filter_params: Vec<MbFilterParams>,
@@ -135,7 +125,7 @@ impl DecoderContext {
             chroma_u_ws: [0u8; CHROMA_BLOCK_SIZE],
             chroma_v_ws: [0u8; CHROMA_BLOCK_SIZE],
 
-            coeff_blocks: [0i32; MB_COEFF_SIZE],
+            coeff_blocks: [0i16; MB_COEFF_SIZE],
 
             mb_filter_params: Vec::new(),
             mb_dither_buf: Vec::new(),
@@ -249,14 +239,19 @@ impl DecoderContext {
         mbwidth: u16,
         mbheight: u16,
         extra_y_rows: usize,
-    ) -> Result<(), crate::decoder::api::DecodeError> {
+    ) -> Result<(), whereat::At<crate::decoder::api::DecodeError>> {
         use crate::decoder::api::DecodeError;
+        use whereat::at;
         let mbw = usize::from(mbwidth);
         let _mbh = usize::from(mbheight);
 
         // Cache strides — checked to reject overflow from malicious dimensions
-        self.cache_y_stride = mbw.checked_mul(16).ok_or(DecodeError::ImageTooLarge)?;
-        self.cache_uv_stride = mbw.checked_mul(8).ok_or(DecodeError::ImageTooLarge)?;
+        self.cache_y_stride = mbw
+            .checked_mul(16)
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        self.cache_uv_stride = mbw
+            .checked_mul(8)
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
 
         let extra_uv_rows = extra_y_rows / 2;
         let cache_y_rows = extra_y_rows + 16;
@@ -264,12 +259,10 @@ impl DecoderContext {
 
         let cache_y_size = cache_y_rows
             .checked_mul(self.cache_y_stride)
-            .and_then(|n| n.checked_add(FILTER_PADDING_Y))
-            .ok_or(DecodeError::ImageTooLarge)?;
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
         let cache_uv_size = cache_uv_rows
             .checked_mul(self.cache_uv_stride)
-            .and_then(|n| n.checked_add(FILTER_PADDING_UV))
-            .ok_or(DecodeError::ImageTooLarge)?;
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
 
         // Cache buffers: resize only grows (no fill needed — all data is
         // overwritten during prediction before it is read). Only the extra
@@ -281,11 +274,11 @@ impl DecoderContext {
         // that already have the capacity allocate nothing on either path.
         use crate::decoder::alloc_util::try_resize_zeroed;
         try_resize_zeroed(self.alloc_pref, true, &mut self.cache_y, cache_y_size)
-            .map_err(|_| DecodeError::MemoryLimitExceeded)?;
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
         try_resize_zeroed(self.alloc_pref, true, &mut self.cache_u, cache_uv_size)
-            .map_err(|_| DecodeError::MemoryLimitExceeded)?;
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
         try_resize_zeroed(self.alloc_pref, true, &mut self.cache_v, cache_uv_size)
-            .map_err(|_| DecodeError::MemoryLimitExceeded)?;
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
 
         // Initialize extra rows region (filter context for first MB row).
         // Only fills the small extra region, not the entire cache.
@@ -332,7 +325,7 @@ impl DecoderContext {
         self.left = PreviousMacroBlock::default();
 
         // Clear coefficient blocks and workspaces
-        self.coeff_blocks = [0i32; MB_COEFF_SIZE];
+        self.coeff_blocks = [0i16; MB_COEFF_SIZE];
 
         self.last_mbwidth = mbwidth;
         self.last_mbheight = mbheight;
@@ -406,8 +399,8 @@ mod tests {
         let mut ctx = DecoderContext::new();
         ctx.ensure_capacity(10, 10, 0).unwrap();
 
-        // With extra_y_rows=0: cache is just 16 rows + padding
-        let expected_y = 16 * 160 + FILTER_PADDING_Y;
+        // With extra_y_rows=0: cache is just 16 rows
+        let expected_y = 16 * 160;
         assert_eq!(ctx.cache_y.len(), expected_y);
     }
 }

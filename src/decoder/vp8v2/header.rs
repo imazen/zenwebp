@@ -1,11 +1,8 @@
 //! Frame header parsing for the v2 VP8 decoder.
 //!
 //! Reads the VP8 keyframe header from the bitstream and populates
-//! `FrameTables` and `DecoderContext` buffers. Reuses the existing
-//! `VP8HeaderBitReader` from `bit_reader.rs`.
-
-use alloc::vec;
-use alloc::vec::Vec;
+//! `FrameTables` and `DecoderContext` buffers using zero-copy borrowed
+//! `VP8SliceBitReader` / `VP8BorrowedPartitions` from `bit_reader.rs`.
 
 #[allow(unused_imports)]
 use whereat::at;
@@ -14,22 +11,35 @@ use super::context::DecoderContext;
 use super::tables::{DequantPair, PrecomputedFilterParams};
 use crate::common::types::*;
 use crate::decoder::api::DecodeError;
-use crate::decoder::bit_reader::VP8HeaderBitReader;
+use crate::decoder::bit_reader::{VP8BorrowedPartitions, VP8SliceBitReader};
 use crate::slice_reader::SliceReader;
 
 impl DecoderContext {
-    /// Parse the VP8 keyframe header and prepare the decoder context.
-    ///
-    /// This reads the frame tag, dimensions, partition layout, segment
-    /// parameters, quantization indices, filter settings, and token
-    /// probabilities. On success, all buffers are sized for the frame
-    /// and `self.tables` is fully populated.
+    /// Parse the VP8 keyframe header and prepare the decoder context, copying
+    /// partition bytes into `self` for streaming decoders that do not retain
+    /// the input slice across calls.
     pub(crate) fn read_frame_header(
         &mut self,
         data: &[u8],
     ) -> Result<(), whereat::At<DecodeError>> {
+        let (b, parts) = self.parse_header_borrowed(data)?;
+        let part0_owned = b.data().to_vec();
+        self.header_reader
+            .init_with_state(part0_owned, b.into_state());
+        self.partitions.init(
+            parts.data.to_vec(),
+            &parts.boundaries[..parts.num_partitions],
+        );
+        Ok(())
+    }
+
+    /// Parse the VP8 keyframe header without copying partition 0 or token
+    /// partition bytes. Returns zero-copy readers borrowing from `data`.
+    pub(crate) fn parse_header_borrowed<'a>(
+        &mut self,
+        data: &'a [u8],
+    ) -> Result<(VP8SliceBitReader<'a>, VP8BorrowedPartitions<'a>), whereat::At<DecodeError>> {
         let mut r = SliceReader::new(data);
-        let mut b = VP8HeaderBitReader::new();
 
         // ---- Frame tag (3 bytes) ----
         let tag = r.read_u24_le()?;
@@ -82,12 +92,16 @@ impl DecoderContext {
             return Err(at!(DecodeError::ImageTooLarge));
         }
 
-        // ---- Read partition 0 data into the boolean decoder ----
+        // ---- Borrow partition 0 slice directly (zero-copy) ----
         // first_partition_size is at most 19 bits (u24 >> 5), always fits usize.
         let size = first_partition_size as usize;
-        let mut part0_data = vec![0u8; size];
-        r.read_exact(&mut part0_data)?;
-        b.init(part0_data)?;
+        let part0_start = r.position() as usize;
+        let part0_end = part0_start
+            .checked_add(size)
+            .filter(|&end| end <= data.len())
+            .ok_or_else(|| at!(DecodeError::BitStreamError))?;
+        let mut b = VP8SliceBitReader::new(&data[part0_start..part0_end])?;
+        let token_rest = &data[part0_end..];
 
         // ---- Color space & pixel type ----
         let color_space = b.read_literal(1);
@@ -135,8 +149,8 @@ impl DecoderContext {
             self.tables.extra_y_rows,
         )?;
 
-        // ---- Initialize token partitions ----
-        self.init_partitions(&mut r, num_partitions)?;
+        // ---- Initialize borrowed token partitions (zero-copy) ----
+        let parts = Self::init_partitions_borrowed(token_rest, num_partitions)?;
 
         // ---- Quantization ----
         self.read_quantization_indices(&mut b)?;
@@ -174,15 +188,12 @@ impl DecoderContext {
             self.dither_amp = [0; MAX_SEGMENTS];
         }
 
-        // Store the header reader for per-MB mode parsing during decode
-        self.header_reader = b;
-
-        Ok(())
+        Ok((b, parts))
     }
 
     fn read_segment_updates(
         &mut self,
-        b: &mut VP8HeaderBitReader,
+        b: &mut VP8SliceBitReader<'_>,
     ) -> Result<(), whereat::At<DecodeError>> {
         self.tables.segments_update_map = b.read_flag();
         let update_segment_feature_data = b.read_flag();
@@ -217,7 +228,7 @@ impl DecoderContext {
 
     fn read_loop_filter_adjustments(
         &mut self,
-        b: &mut VP8HeaderBitReader,
+        b: &mut VP8SliceBitReader<'_>,
     ) -> Result<(), whereat::At<DecodeError>> {
         if b.read_flag() {
             for i in 0..4 {
@@ -231,57 +242,44 @@ impl DecoderContext {
         b.check(()).map_err(|e| at!(DecodeError::from(e)))
     }
 
-    fn init_partitions(
-        &mut self,
-        r: &mut SliceReader<'_>,
+    fn init_partitions_borrowed<'a>(
+        rem: &'a [u8],
         n: usize,
-    ) -> Result<(), whereat::At<DecodeError>> {
+    ) -> Result<VP8BorrowedPartitions<'a>, whereat::At<DecodeError>> {
         use byteorder_lite::{ByteOrder, LittleEndian};
 
-        let remaining = r.remaining();
-        let mut all_data = Vec::new();
-        let mut boundaries = Vec::with_capacity(n);
-
-        if n > 1 {
-            // Partition size table: 3 bytes per partition for n-1 partitions
-            let size_table_bytes = 3 * (n - 1);
-            if size_table_bytes > remaining {
-                return Err(at!(DecodeError::BitStreamError));
-            }
-            let mut sizes = vec![0u8; size_table_bytes];
-            r.read_exact(sizes.as_mut_slice())?;
-
-            for s in sizes.chunks(3) {
-                // u24 max is 16_777_215, always fits usize.
-                let size = LittleEndian::read_u24(s) as usize;
-                // Validate partition size against remaining data
-                if size > r.remaining() {
-                    return Err(at!(DecodeError::BitStreamError));
-                }
-                let start = all_data.len();
-                all_data.resize(start + size, 0);
-                r.read_exact(&mut all_data[start..start + size])?;
-                boundaries.push((start, size));
-            }
-        }
-
-        // Last partition: read to end
-        let start = all_data.len();
-        r.read_to_end(&mut all_data)?;
-        let size = all_data.len() - start;
-        if size == 0 {
+        let mut boundaries = [(0usize, 0usize); 8];
+        let size_table_bytes = if n > 1 { 3 * (n - 1) } else { 0 };
+        if size_table_bytes > rem.len() {
             return Err(at!(DecodeError::BitStreamError));
         }
-        boundaries.push((start, size));
+        let (size_table, part_data) = rem.split_at(size_table_bytes);
+        let mut offset = 0usize;
 
-        self.partitions.init(all_data, &boundaries);
+        for (i, s) in size_table.as_chunks::<3>().0.iter().enumerate() {
+            let size = LittleEndian::read_u24(s) as usize;
+            if size > part_data.len() - offset {
+                return Err(at!(DecodeError::BitStreamError));
+            }
+            boundaries[i] = (offset, size);
+            offset += size;
+        }
 
-        Ok(())
+        let last_size = part_data.len() - offset;
+        if last_size == 0 {
+            return Err(at!(DecodeError::BitStreamError));
+        }
+        boundaries[n - 1] = (offset, last_size);
+
+        Ok(VP8BorrowedPartitions::init_from_slice(
+            part_data,
+            &boundaries[..n],
+        ))
     }
 
     fn read_quantization_indices(
         &mut self,
-        b: &mut VP8HeaderBitReader,
+        b: &mut VP8SliceBitReader<'_>,
     ) -> Result<(), whereat::At<DecodeError>> {
         fn dc_quant(index: i32) -> i16 {
             DC_QUANT[index.clamp(0, 127) as usize]
@@ -345,7 +343,7 @@ impl DecoderContext {
 
     fn update_token_probabilities(
         &mut self,
-        b: &mut VP8HeaderBitReader,
+        b: &mut VP8SliceBitReader<'_>,
     ) -> Result<(), whereat::At<DecodeError>> {
         // Start from the default probabilities on each frame
         // (matching v1 which initializes from COEFF_PROBS at construction)
@@ -464,7 +462,7 @@ impl DecoderContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
     /// Build a minimal VP8 keyframe bitstream for testing header parsing.
     ///
