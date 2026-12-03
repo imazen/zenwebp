@@ -308,15 +308,19 @@ fn animation_encode_serializes_structured_orientation() {
     let mut encoder = WebpEncoderConfig::lossless()
         .job()
         .with_unfiltered_metadata(
-            zencodec::Metadata::none()
-                .with_orientation(Orientation::Rotate90)
-                .filtered(&zencodec::MetadataPolicy::PreserveExact),
+            zencodec::Metadata::none().with_orientation(Orientation::Rotate90),
         )
         .animation_frame_encoder()
         .unwrap();
     for bytes in [[20, 40, 60, 80, 100, 120], [121, 101, 81, 61, 41, 21]] {
         let view = PixelView::from_bytes(&bytes, 2, 1, &zenpixels::formats::RGB8_SRGB).unwrap();
-        encoder.push_frame(view, 15, None).unwrap();
+        encoder
+            .push_frame(
+                view,
+                zencodec::animation::FrameDuration::from_millis(15),
+                None,
+            )
+            .unwrap();
     }
     let output = encoder.finish(None).unwrap();
     let demux = zenwebp::mux::WebPDemuxer::new(output.data()).unwrap();
@@ -375,10 +379,10 @@ fn assert_frame_pixels(
 
 #[test]
 fn true_animation_applies_orientation_at_all_delivery_boundaries() {
+    use zencodec::Metadata;
     use zencodec::animation::FrameDuration;
     use zencodec::decode::AnimationFrameDecoder;
     use zencodec::encode::{AnimationFrameEncoder, EncodeJob, EncoderConfig};
-    use zencodec::{Metadata, MetadataPolicy};
     use zenwebp::zencodec::WebpEncoderConfig;
 
     let profile = zenpixels_convert::icc_profiles::DISPLAY_P3_V4;
@@ -389,8 +393,7 @@ fn true_animation_applies_orientation_at_all_delivery_boundaries() {
         .with_unfiltered_metadata(
             Metadata::none()
                 .with_exif(complete_exif(6))
-                .with_icc(profile)
-                .filtered(&MetadataPolicy::PreserveExact),
+                .with_icc(profile),
         )
         .animation_frame_encoder()
         .unwrap();
@@ -403,7 +406,7 @@ fn true_animation_applies_orientation_at_all_delivery_boundaries() {
         )
         .unwrap();
         encoder
-            .push_frame_timed(view, FrameDuration::from_millis(duration), None)
+            .push_frame(view, FrameDuration::from_millis(duration), None)
             .unwrap();
     }
     let encoded = encoder.finish(None).unwrap();
@@ -582,11 +585,7 @@ fn correct_decode_reencode_reconciles_exif_and_keeps_icc_and_display_pixels() {
     assert_frame_pixels(&decoded.pixels(), (2, 3), &expected, profile);
     let output = WebpEncoderConfig::lossless()
         .job()
-        .with_unfiltered_metadata(
-            decoded
-                .metadata()
-                .filtered(&zencodec::MetadataPolicy::PreserveExact),
-        )
+        .with_unfiltered_metadata(decoded.metadata())
         .encoder()
         .unwrap()
         .encode(decoded.pixels())

@@ -30,7 +30,7 @@ fn ordinary_timing_and_exact_admission_match_encoded_frames() {
         }
         expected.push(
             encoder
-                .push_frame_timed(pixels(), FrameDuration::new(1, 30).unwrap(), None)
+                .push_frame(pixels(), FrameDuration::new(1, 30).unwrap(), None)
                 .unwrap(),
         );
     }
@@ -134,7 +134,7 @@ mod native_contract {
                     .animation_frame_encoder()
                     .unwrap();
                 encoder
-                    .push_frame_timed(
+                    .push_frame(
                         pixels.as_view(),
                         FrameDuration::from_millis(milliseconds),
                         None,
@@ -216,7 +216,7 @@ mod native_contract {
         }
         for milliseconds in [0, 1, 10] {
             encoder
-                .push_frame_timed(
+                .push_frame(
                     pixels.as_view(),
                     FrameDuration::from_millis(milliseconds),
                     None,
@@ -357,9 +357,7 @@ mod native_contract {
             }
             let mut encoder = WebpEncoderConfig::lossless()
                 .job()
-                .with_unfiltered_metadata(
-                    metadata.filtered(&zencodec::MetadataPolicy::PreserveExact),
-                )
+                .with_unfiltered_metadata(metadata)
                 .animation_frame_encoder()
                 .unwrap();
             let spec = PixelFormat::new(
@@ -370,7 +368,7 @@ mod native_contract {
             for bytes in [&first, &second] {
                 let view = zenpixels::PixelView::from_bytes(bytes, 2, 2, &spec).unwrap();
                 encoder
-                    .push_frame_timed(view, FrameDuration::from_millis(10), None)
+                    .push_frame(view, FrameDuration::from_millis(10), None)
                     .unwrap();
             }
             let output = encoder.finish(None).unwrap();
@@ -404,17 +402,29 @@ mod native_contract {
             .with_limits(zencodec::ResourceLimits::none().with_max_frames(1))
             .animation_frame_encoder()
             .unwrap();
-        encoder.push_frame(pixels.as_view(), 10, None).unwrap();
-        assert!(encoder.push_frame(pixels.as_view(), 20, None).is_err());
+        encoder
+            .push_frame(pixels.as_view(), FrameDuration::from_millis(10), None)
+            .unwrap();
+        assert!(
+            encoder
+                .push_frame(pixels.as_view(), FrameDuration::from_millis(20), None)
+                .is_err()
+        );
         let output = encoder.finish(None).unwrap();
         assert_eq!(WebPDemuxer::new(output.data()).unwrap().frames().count(), 1);
         let mut encoder = WebpEncoderConfig::lossless()
             .job()
             .animation_frame_encoder()
             .unwrap();
-        encoder.push_frame(pixels.as_view(), 10, None).unwrap();
+        encoder
+            .push_frame(pixels.as_view(), FrameDuration::from_millis(10), None)
+            .unwrap();
         let mismatch = PixelBuf::from_bytes(vec![0; 4], 1, 1, PixelFormat::RGBA8_SRGB).unwrap();
-        assert!(encoder.push_frame(mismatch.as_view(), 20, None).is_err());
+        assert!(
+            encoder
+                .push_frame(mismatch.as_view(), FrameDuration::from_millis(20), None)
+                .is_err()
+        );
         let output = encoder.finish(None).unwrap();
         assert_eq!(WebPDemuxer::new(output.data()).unwrap().frames().count(), 1);
     }
@@ -456,7 +466,9 @@ mod native_contract {
                 Some(&per_call_pulse as &dyn zencodec::Pulse)
             };
             assert!(
-                encoder.push_frame(pixels.as_view(), 10, stop).is_err(),
+                encoder
+                    .push_frame(pixels.as_view(), FrameDuration::from_millis(10), stop)
+                    .is_err(),
                 "job_stop={job_stop}: encoder ignored cancellation"
             );
             assert!(

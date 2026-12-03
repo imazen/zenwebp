@@ -318,7 +318,7 @@ fn zencodec_jobs_report_through_with_pulse() {
         .animation_frame_encoder()
         .unwrap();
     for _ in 0..3 {
-        enc.push_frame_timed(
+        enc.push_frame(
             px.as_view(),
             zencodec::animation::FrameDuration::from_millis(20),
             None,

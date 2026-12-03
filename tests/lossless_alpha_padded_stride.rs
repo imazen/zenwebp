@@ -104,7 +104,7 @@ impl DecodeRowSink for CollectSink {
     fn provide_next_buffer(
         &mut self,
         strip: zencodec::decode::RowStrip,
-        descriptor: PixelFormat,
+        descriptor: &PixelFormat,
     ) -> Result<PixelViewMut<'_>, SinkError> {
         assert!(self.began);
         let bpp = descriptor.layout().bytes_per_pixel();
@@ -116,7 +116,7 @@ impl DecodeRowSink for CollectSink {
             strip.width,
             strip.height,
             row_bytes,
-            zenpixels::FormatCow::from_owned(descriptor),
+            zenpixels::FormatCow::from_owned(descriptor.clone()),
         )
         .map_err(|e| SinkError::from(format!("slice: {e}")))
     }

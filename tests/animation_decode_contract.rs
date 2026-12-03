@@ -36,14 +36,18 @@ fn encode(lossy: bool, icc: bool) -> Vec<u8> {
     let mut job = config.job();
     if icc {
         job = job.with_unfiltered_metadata(
-            zencodec::Metadata::none()
-                .with_icc(zenpixels_convert::icc_profiles::DISPLAY_P3_V4)
-                .filtered(&zencodec::MetadataPolicy::PreserveExact),
+            zencodec::Metadata::none().with_icc(zenpixels_convert::icc_profiles::DISPLAY_P3_V4),
         );
     }
     let mut encoder = job.animation_frame_encoder().unwrap();
     for _ in 0..3 {
-        encoder.push_frame(pixels.as_view(), 10, None).unwrap();
+        encoder
+            .push_frame(
+                pixels.as_view(),
+                zencodec::animation::FrameDuration::from_millis(10),
+                None,
+            )
+            .unwrap();
     }
     encoder.finish(None).unwrap().into_vec()
 }
@@ -93,7 +97,7 @@ fn decoded_color_context_can_be_reencoded_without_relabeling_samples() {
             zenpixels::Primaries::DisplayP3
         );
         encoder
-            .push_frame_timed(frame.pixels().clone(), frame.duration(), None)
+            .push_frame(frame.pixels().clone(), frame.duration(), None)
             .unwrap();
     }
     let output = encoder.finish(None).unwrap();
@@ -175,11 +179,7 @@ fn still_decoder_views_keep_icc_context_and_bgra_pixels() {
         };
         let output = config
             .job()
-            .with_unfiltered_metadata(
-                zencodec::Metadata::none()
-                    .with_icc(icc)
-                    .filtered(&zencodec::MetadataPolicy::PreserveExact),
-            )
+            .with_unfiltered_metadata(zencodec::Metadata::none().with_icc(icc))
             .encoder()
             .unwrap()
             .encode(pixels.as_view())

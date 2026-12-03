@@ -967,7 +967,9 @@ fn probe_details(info: &zencodec::ImageInfo) -> zenwebp::detect::WebPProbe {
     webp_probe(info.source_encoding_details())
 }
 
-fn webp_probe(d: Option<&dyn zencodec::SourceEncodingDetails>) -> zenwebp::detect::WebPProbe {
+fn webp_probe(
+    d: Option<&dyn zencodec::decode::SourceEncodingDetails>,
+) -> zenwebp::detect::WebPProbe {
     d.and_then(|d| d.codec_details::<zenwebp::detect::WebPProbe>())
         .cloned()
         .expect("WebPProbe details")

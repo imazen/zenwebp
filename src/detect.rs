@@ -106,14 +106,13 @@ impl std::error::Error for ProbeError {}
 // reshape). Maps every `ProbeError` variant to exactly one coarse
 // `ErrorCategory` so consumers can route on the category without naming this
 // enum.
-impl zencodec::CategorizedError for ProbeError {
+impl zencodec::errors::CategorizedError for ProbeError {
     fn codec_name(&self) -> Option<&'static str> {
         Some("zenwebp")
     }
 
     fn category(&self) -> zencodec::ErrorCategory {
-        use zencodec::ErrorCategory as C;
-        use zencodec::{ImageError as IE, UnsupportedImageKind as UIK};
+        use zencodec::errors::{ErrorCategory as C, ImageError as IE, UnsupportedImageKind as UIK};
         match self {
             // Not enough bytes / truncated header — the input ended early.
             ProbeError::TooShort | ProbeError::Truncated => C::Image(IE::UnexpectedEof),
@@ -589,7 +588,7 @@ impl<'a> MiniBoolReader<'a> {
     }
 }
 
-impl zencodec::SourceEncodingDetails for WebPProbe {
+impl zencodec::decode::SourceEncodingDetails for WebPProbe {
     fn source_generic_quality(&self) -> Option<f32> {
         self.estimated_quality()
     }
@@ -645,7 +644,7 @@ mod tests {
 #[cfg(test)]
 mod probe_category_tests {
     use super::ProbeError;
-    use zencodec::{
+    use zencodec::errors::{
         CategorizedError, ErrorCategory as C, ImageError as IE, UnsupportedImageKind as UIK,
     };
 

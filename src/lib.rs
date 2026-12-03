@@ -236,7 +236,8 @@ mod whole_file;
 pub mod zencodec {
     pub use crate::codec::{
         WebpAnimationFrameDecoder, WebpAnimationFrameEncoder, WebpDecodeJob, WebpDecoder,
-        WebpDecoderConfig, WebpEncodeJob, WebpEncoder, WebpEncoderConfig, WebpStreamingDecoder,
+        WebpDecoderConfig, WebpEncodeJob, WebpEncoder, WebpEncoderConfig, WebpRowEncoder,
+        WebpStreamingDecoder,
     };
 }
 

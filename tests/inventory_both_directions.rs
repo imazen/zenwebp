@@ -443,7 +443,7 @@ fn h<T: Hash + ?Sized>(t: &T) -> u64 {
 /// Everything the caller can observe, as one string.
 fn signature(d: &[u8]) -> String {
     let mut out = String::new();
-    let wp = |sed: Option<&dyn zencodec::SourceEncodingDetails>| -> String {
+    let wp = |sed: Option<&dyn zencodec::decode::SourceEncodingDetails>| -> String {
         match sed.and_then(|s| s.codec_details::<zenwebp::detect::WebPProbe>()) {
             None => "wp:none".into(),
             Some(p) => format!(

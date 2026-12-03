@@ -280,9 +280,7 @@ fn a_linear_cicp_on_f32_input_is_written_as_srgb() {
     let out = WebpEncoderConfig::lossless()
         .job()
         .with_unfiltered_metadata(
-            zencodec::Metadata::none()
-                .with_cicp(zencodec::Cicp::new(12, 8, 0, true))
-                .filtered(&zencodec::MetadataPolicy::PreserveExact),
+            zencodec::Metadata::none().with_cicp(zencodec::Cicp::new(12, 8, 0, true)),
         )
         .encoder()
         .unwrap()

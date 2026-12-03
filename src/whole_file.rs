@@ -5,7 +5,8 @@ use whereat::{At, at};
 use zencodec::decode::{
     DecodeJob, DecodeRowSink, Event, IncrementalDecode, Input, InputRequest, Progress, StepError,
 };
-use zencodec::{CategorizedError, CodecError, ImageInfo, LimitExceeded, ResourceLimits};
+use zencodec::errors::CategorizedError;
+use zencodec::{CodecError, ImageInfo, LimitExceeded, ResourceLimits};
 use zenpixels::PixelFormat;
 
 pub(crate) struct LimitedWholeFile<J> {
@@ -124,5 +125,9 @@ where
         // No bytes are consumed before the full-file decode; the driver keeps
         // the unconsumed prefix, and never has to replay consumed input.
         zencodec::source::AccessPattern::Sequential
+    }
+
+    fn streams_before_eof(&self) -> Option<bool> {
+        self.inner.streams_before_eof()
     }
 }
