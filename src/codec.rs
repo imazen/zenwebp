@@ -691,10 +691,15 @@ fn upsert_classic_tiff_orientation(data: &[u8], orientation: Orientation) -> Opt
     if !inserted {
         rebuilt.push(orient_entry);
     }
+    if rebuilt.len() > usize::from(MAX_IFD_ENTRIES) {
+        return None;
+    }
     let new_count = u16::try_from(rebuilt.len()).ok()?;
 
     let extra = 1 + 2 + rebuilt.len() * 12 + 4;
-    let mut out = Vec::with_capacity(data.len().checked_add(extra)?);
+    let out_cap = data.len().checked_add(extra)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_cap).ok()?;
     out.extend_from_slice(data);
     if !(out.len() - tiff.prefix_len).is_multiple_of(2) {
         out.push(0);
@@ -5581,6 +5586,45 @@ mod tests {
             job.build_inner_config().to_params().alloc_pref,
             Internal::CodecDefault
         );
+    }
+
+    #[test]
+    fn exif_orientation_insertion_respects_reader_ifd_limit() {
+        for count in [999u16, 1000] {
+            let mut tiff = b"II*\0".to_vec();
+            tiff.extend_from_slice(&8u32.to_le_bytes());
+            tiff.extend_from_slice(&count.to_le_bytes());
+            for tag in 0x0200..0x0200 + count {
+                tiff.extend_from_slice(&tag.to_le_bytes());
+                tiff.extend_from_slice(&3u16.to_le_bytes());
+                tiff.extend_from_slice(&1u32.to_le_bytes());
+                tiff.extend_from_slice(&0u32.to_le_bytes());
+            }
+            tiff.extend_from_slice(&0u32.to_le_bytes());
+            let job = WebpEncoderConfig::lossless()
+                .job()
+                .with_unfiltered_metadata(
+                    Metadata::none()
+                        .with_exif(tiff)
+                        .with_orientation(Orientation::Rotate90),
+                );
+
+            if count == 999 {
+                let exif = job.prepared_exif().unwrap().unwrap();
+                assert_eq!(
+                    zencodec::helpers::parse_exif_orientation(&exif),
+                    Some(Orientation::Rotate90),
+                );
+            } else {
+                let error = job.prepared_exif().unwrap_err();
+                assert_eq!(
+                    error.error().category(),
+                    zencodec::ErrorCategory::Request(zencodec::errors::RequestError::Invalid(
+                        zencodec::errors::InvalidKind::Parameters
+                    )),
+                );
+            }
+        }
     }
 
     /// Verify `WebpEncodeJob::prepared_exif` synthesizes, patches in place,
