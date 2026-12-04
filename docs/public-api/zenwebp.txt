@@ -6,21 +6,21 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1004 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 960 lines (1152 hidden + 270 excluded-feature)
+# files: zenwebp.txt 1007 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 963 lines (1169 hidden + 256 excluded-feature)
 
 ## summary
 #
 #   pub modules                                17
-#   pub types (struct/enum/trait/alias)        83
+#   pub types (struct/enum/trait/alias)        84
 #   pub consts/statics                         19
 #   free functions                             78
 #   inherent methods                          288
 #   struct fields                             280
 #   enum variants                             197
 #   re-exports                                 18
-#   trait roster entries (type × trait)       179
+#   trait roster entries (type × trait)       180
 #   auto-trait-complete types                  41
-#   auto-trait exceptions                      14
+#   auto-trait exceptions                      15
 #
 # per-module pub lines:
 #   (root)                          334
@@ -32,9 +32,9 @@
 #   mux                             144
 #   oneshot                          16
 #   pixel                            11
-#   zencodec                         41
+#   zencodec                         42
 
-## items (933 lines)
+## items (934 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -71,7 +71,7 @@ pub decoder::DecodeError::InvalidChunkSize
 pub decoder::DecodeError::InvalidColorCacheBits(u8)
 pub decoder::DecodeError::InvalidCompressionMethod
 pub decoder::DecodeError::InvalidParameter(alloc::string::String)
-pub decoder::DecodeError::IoError(core::io::error::Error)
+pub decoder::DecodeError::IoError(std::io::error::Error)
 pub decoder::DecodeError::LosslessSignatureInvalid(u8)
 pub decoder::DecodeError::LumaPredictionModeInvalid(i8)
 pub decoder::DecodeError::MemoryLimitExceeded
@@ -399,7 +399,7 @@ pub encoder::EncodeError::Cancelled(enough::reason::StopReason)
 pub encoder::EncodeError::IccSynthesisUnavailable(alloc::string::String)
 pub encoder::EncodeError::InvalidBufferSize(alloc::string::String)
 pub encoder::EncodeError::InvalidDimensions
-pub encoder::EncodeError::IoError(core::io::error::Error)
+pub encoder::EncodeError::IoError(std::io::error::Error)
 pub encoder::EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
 pub encoder::EncodeError::Partition0Overflow
 pub encoder::EncodeError::Partition0Overflow::max: u32
@@ -475,7 +475,7 @@ pub encoder::ClassifierDiag::low_frac: f32
 pub encoder::ClassifierDiag::uniformity: f32
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
-pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -744,6 +744,7 @@ pub fn zencodec::WebpEncoderConfig::with_segments(self, u8) -> Self
 pub fn zencodec::WebpEncoderConfig::with_sns_strength(self, u8) -> Self
 pub fn zencodec::WebpEncoderConfig::with_target_psnr(self, f32) -> Self
 pub fn zencodec::WebpEncoderConfig::with_target_size(self, u32) -> Self
+pub struct zencodec::WebpRowEncoder
 pub struct zencodec::WebpStreamingDecoder
 pub enum CostModel [also: encoder]
 pub CostModel::StrictLibwebpParity
@@ -766,7 +767,7 @@ pub DecodeError::InvalidChunkSize
 pub DecodeError::InvalidColorCacheBits(u8)
 pub DecodeError::InvalidCompressionMethod
 pub DecodeError::InvalidParameter(alloc::string::String)
-pub DecodeError::IoError(core::io::error::Error)
+pub DecodeError::IoError(std::io::error::Error)
 pub DecodeError::LosslessSignatureInvalid(u8)
 pub DecodeError::LumaPredictionModeInvalid(i8)
 pub DecodeError::MemoryLimitExceeded
@@ -784,7 +785,7 @@ pub EncodeError::Cancelled(enough::reason::StopReason)
 pub EncodeError::IccSynthesisUnavailable(alloc::string::String)
 pub EncodeError::InvalidBufferSize(alloc::string::String)
 pub EncodeError::InvalidDimensions
-pub EncodeError::IoError(core::io::error::Error)
+pub EncodeError::IoError(std::io::error::Error)
 pub EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
 pub EncodeError::Partition0Overflow
 pub EncodeError::Partition0Overflow::max: u32
@@ -874,7 +875,7 @@ pub fn DecodeRequest<'a>::stride(self, u32) -> Self
 pub struct EncodeRequest<'a> [also: encoder]
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
-pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -970,12 +971,12 @@ pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Op
 pub type DecodeResult<T> = core::result::Result<T, whereat::at::At<DecodeError>> [also: decoder]
 pub type EncodeResult<T> = core::result::Result<T, whereat::at::At<EncodeError>> [also: encoder]
 
-## trait impls (56 types)
+## trait impls (57 types)
 
 CostModel: Clone, Copy, Debug, Default, Eq, PartialEq
 DecodeConfig: Clone, Debug, Default, PartialEq
-DecodeError: Debug, Display, Error, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
-EncodeError: Debug, Display, Error, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
+DecodeError: Debug, Display, Error, From<enough::reason::StopReason>, From<std::io::error::Error>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
+EncodeError: Debug, Display, Error, From<enough::reason::StopReason>, From<std::io::error::Error>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
 ImageInfo: Clone, Debug
 ImageMetadata<'a>: Clone, Copy, Debug, Default
 Limits: Clone, Debug, Default, PartialEq
@@ -1027,6 +1028,7 @@ zencodec::WebpDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::
 zencodec::WebpEncodeJob: zencodec::traits::encoding::EncodeJob
 zencodec::WebpEncoder: zencodec::traits::encoder::Encoder
 zencodec::WebpEncoderConfig: Clone, Debug, zencodec::traits::encoding::EncoderConfig
+zencodec::WebpRowEncoder: zencodec::traits::encoder::RowEncoder
 zencodec::WebpStreamingDecoder: zencodec::traits::decoder::StreamingDecode
 
 ## auto traits
@@ -1045,4 +1047,5 @@ zencodec::WebpDecodeJob: !RefUnwindSafe !UnwindSafe
 zencodec::WebpDecoder<'a>: !RefUnwindSafe !UnwindSafe
 zencodec::WebpEncodeJob: !RefUnwindSafe !UnwindSafe
 zencodec::WebpEncoder: !RefUnwindSafe !UnwindSafe
+zencodec::WebpRowEncoder: !RefUnwindSafe !UnwindSafe
 zencodec::WebpStreamingDecoder: !RefUnwindSafe !UnwindSafe
