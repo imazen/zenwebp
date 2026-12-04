@@ -33,9 +33,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use butteraugli::{ButteraugliParams, butteraugli};
-use fast_ssim2::{
-    ColorPrimaries, Rgb as SsimRgb, TransferCharacteristic, compute_frame_ssimulacra2,
-};
+#[path = "../tests/support/ssim2.rs"]
+mod ssim2_metric;
 use imgref::Img;
 use rgb::RGB8;
 
@@ -179,64 +178,9 @@ fn time_encode_lib(
     Some((last?, median))
 }
 
-fn srgb_to_linear(v: u8) -> f32 {
-    let v = v as f32 / 255.0;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// SSIMULACRA2 score (higher = better). Returns NaN on failure.
 fn compute_ssim2(orig: &[u8], decoded: &[u8], width: u32, height: u32) -> f64 {
-    let w = width as usize;
-    let h = height as usize;
-    let orig_rgb: Vec<[f32; 3]> = orig
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect();
-    let dec_rgb: Vec<[f32; 3]> = decoded
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect();
-    let orig_img = match SsimRgb::new(
-        orig_rgb,
-        w,
-        h,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    ) {
-        Ok(i) => i,
-        Err(_) => return f64::NAN,
-    };
-    let dec_img = match SsimRgb::new(
-        dec_rgb,
-        w,
-        h,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    ) {
-        Ok(i) => i,
-        Err(_) => return f64::NAN,
-    };
-    compute_frame_ssimulacra2(orig_img, dec_img).unwrap_or(f64::NAN)
+    ssim2_metric::score_rgb8(orig, decoded, width, height).unwrap_or(f64::NAN)
 }
 
 /// Butteraugli score (lower = better). Returns NaN on failure.

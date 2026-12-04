@@ -11,7 +11,8 @@
 //!
 //! Run with: cargo test --release --test edge_tile_ssim2_comparison -- --nocapture --ignored
 
-use fast_ssim2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
+#[path = "support/ssim2.rs"]
+mod ssim2_metric;
 use std::path::{Path, PathBuf};
 use zenwebp::{EncodeRequest, EncoderConfig, PixelLayout};
 
@@ -138,58 +139,15 @@ fn decode_webp(data: &[u8]) -> Vec<u8> {
         .to_vec()
 }
 
-/// sRGB to linear conversion
-fn srgb_to_linear(v: u8) -> f32 {
-    let v = v as f32 / 255.0;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
 /// Calculate SSIMULACRA2 between two RGB images
 fn calculate_ssim2(rgb1: &[u8], rgb2: &[u8], width: usize, height: usize) -> f64 {
-    let src: Vec<[f32; 3]> = rgb1
-        .chunks(3)
-        .map(|c| {
-            [
-                srgb_to_linear(c[0]),
-                srgb_to_linear(c[1]),
-                srgb_to_linear(c[2]),
-            ]
-        })
-        .collect();
-    let dst: Vec<[f32; 3]> = rgb2
-        .chunks(3)
-        .map(|c| {
-            [
-                srgb_to_linear(c[0]),
-                srgb_to_linear(c[1]),
-                srgb_to_linear(c[2]),
-            ]
-        })
-        .collect();
-
-    let src_img = Rgb::new(
-        src,
-        width,
-        height,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
+    ssim2_metric::score_rgb8(
+        rgb1,
+        rgb2,
+        u32::try_from(width).unwrap(),
+        u32::try_from(height).unwrap(),
     )
-    .unwrap();
-
-    let dst_img = Rgb::new(
-        dst,
-        width,
-        height,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-
-    compute_frame_ssimulacra2(src_img, dst_img).unwrap_or(-1.0)
+    .unwrap_or(-1.0)
 }
 
 #[test]

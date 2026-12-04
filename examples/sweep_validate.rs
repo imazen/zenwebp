@@ -41,20 +41,13 @@ struct Image {
     rgb: Vec<u8>,
 }
 
-fn srgb_to_linear(v: u8) -> f32 {
-    let f = f32::from(v) / 255.0;
-    if f <= 0.04045 {
-        f / 12.92
-    } else {
-        ((f + 0.055) / 1.055).powf(2.4)
-    }
-}
+#[path = "../tests/support/ssim2.rs"]
+mod ssim2_metric;
 
 /// Decode the cell and score it. `Err` = the stream did not decode —
 /// a HARD failure at any quality (pattern 14). `Ok(None)` = decoded
 /// but ssim2 skipped (tiny image below metric minimum).
 fn decode_and_score(img: &Image, webp: &[u8]) -> Result<(Vec<u8>, Option<f64>), String> {
-    use fast_ssim2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
     let (decoded, dw, dh) =
         zenwebp::decoder::decode_rgb(webp).map_err(|e| format!("decode failed: {e:?}"))?;
     if (dw, dh) != (img.w, img.h) {
@@ -63,32 +56,8 @@ fn decode_and_score(img: &Image, webp: &[u8]) -> Result<(Vec<u8>, Option<f64>), 
     if img.w < 64 || img.h < 64 {
         return Ok((decoded, None));
     }
-    let lin = |bytes: &[u8]| -> Vec<[f32; 3]> {
-        bytes
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .map(|p| {
-                [
-                    srgb_to_linear(p[0]),
-                    srgb_to_linear(p[1]),
-                    srgb_to_linear(p[2]),
-                ]
-            })
-            .collect()
-    };
-    let mk = |px: Vec<[f32; 3]>| {
-        Rgb::new(
-            px,
-            img.w as usize,
-            img.h as usize,
-            TransferCharacteristic::Linear,
-            ColorPrimaries::BT709,
-        )
-        .map_err(|e| format!("ssim2 frame: {e:?}"))
-    };
-    let score = compute_frame_ssimulacra2(mk(lin(&img.rgb))?, mk(lin(&decoded))?)
-        .map_err(|e| format!("ssim2: {e:?}"))?;
+    let score = ssim2_metric::score_rgb8(&img.rgb, &decoded, img.w, img.h)
+        .map_err(|e| format!("ssim2: {e}"))?;
     Ok((decoded, Some(score)))
 }
 

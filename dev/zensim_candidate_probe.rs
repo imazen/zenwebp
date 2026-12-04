@@ -14,8 +14,18 @@ use zenwebp::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+fn digest_hex(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(digest.len() * 2);
+    for &byte in digest {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    output
+}
+
 fn sha(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    digest_hex(&Sha256::digest(bytes))
 }
 fn file_sha(path: &Path) -> Result<String> {
     let mut f = File::open(path)?;
@@ -28,7 +38,7 @@ fn file_sha(path: &Path) -> Result<String> {
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("{:x}", hash.finalize()))
+    Ok(digest_hex(&hash.finalize()))
 }
 fn load_png(path: &Path) -> Result<(Vec<u8>, u32, u32)> {
     let mut reader = png::Decoder::new(BufReader::new(File::open(path)?)).read_info()?;
