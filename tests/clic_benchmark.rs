@@ -5,7 +5,8 @@
 //!
 //! Run with: cargo test --release clic_benchmark -- --nocapture --ignored
 
-use fast_ssim2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
+#[path = "support/ssim2.rs"]
+mod ssim2_metric;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -65,52 +66,7 @@ fn load_png(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 fn compute_ssim2(original: &[u8], decoded: &[u8], width: u32, height: u32) -> f64 {
-    // Convert u8 RGB to Vec<[f32; 3]>
-    let orig_f32: Vec<[f32; 3]> = original
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                p[0] as f32 / 255.0,
-                p[1] as f32 / 255.0,
-                p[2] as f32 / 255.0,
-            ]
-        })
-        .collect();
-
-    let dec_f32: Vec<[f32; 3]> = decoded
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                p[0] as f32 / 255.0,
-                p[1] as f32 / 255.0,
-                p[2] as f32 / 255.0,
-            ]
-        })
-        .collect();
-
-    let orig_img = Rgb::new(
-        orig_f32,
-        width as usize,
-        height as usize,
-        TransferCharacteristic::SRGB,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-
-    let dec_img = Rgb::new(
-        dec_f32,
-        width as usize,
-        height as usize,
-        TransferCharacteristic::SRGB,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-
-    compute_frame_ssimulacra2(orig_img, dec_img).unwrap()
+    ssim2_metric::score_rgb8(original, decoded, width, height).unwrap()
 }
 
 fn decode_webp(data: &[u8]) -> Option<Vec<u8>> {

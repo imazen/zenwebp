@@ -4,7 +4,8 @@
 
 #![cfg(feature = "_corpus_tests")]
 
-use fast_ssim2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
+#[path = "support/ssim2.rs"]
+mod ssim2_metric;
 use std::fs;
 use std::io::BufReader;
 use zenwebp::encoder::analysis::{ImageContentType, analyze_image, classify_image_type_diag};
@@ -50,54 +51,10 @@ fn encode_wpx_bytes(rgb: &[u8], w: u32, h: u32, preset: webpx::Preset) -> Vec<u8
         .unwrap()
 }
 
-fn srgb_to_linear(v: u8) -> f32 {
-    let x = v as f32 / 255.0;
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn rgb8_to_linear(rgb: &[u8]) -> Vec<[f32; 3]> {
-    rgb.as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect()
-}
-
 fn ssim2(original_rgb: &[u8], webp_bytes: &[u8], w: u32, h: u32) -> f64 {
     let (decoded, dw, dh) = zenwebp::oneshot::decode_rgb(webp_bytes).unwrap();
     assert_eq!((dw, dh), (w, h));
-
-    let orig_linear = rgb8_to_linear(original_rgb);
-    let dec_linear = rgb8_to_linear(&decoded);
-
-    let orig = Rgb::new(
-        orig_linear,
-        w as usize,
-        h as usize,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-    let dec = Rgb::new(
-        dec_linear,
-        w as usize,
-        h as usize,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-
-    compute_frame_ssimulacra2(orig, dec).unwrap()
+    ssim2_metric::score_rgb8(original_rgb, &decoded, w, h).unwrap()
 }
 
 fn butteraugli_score(original_rgb: &[u8], webp_bytes: &[u8], w: u32, h: u32) -> f64 {

@@ -8,7 +8,8 @@
 //!
 //! Measures: PSNR, SSIMULACRA2, file size, and per-pixel YUV plane differences.
 
-use fast_ssim2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
+#[path = "support/ssim2.rs"]
+mod ssim2_metric;
 use std::time::Instant;
 
 /// Generate a photographic-style test image with gradients, texture, and color variety.
@@ -85,57 +86,7 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 
 /// SSIMULACRA2 between two same-size RGB8 buffers
 fn ssimulacra2(a: &[u8], b: &[u8], w: usize, h: usize) -> f64 {
-    fn srgb_to_linear(v: u8) -> f32 {
-        let x = v as f32 / 255.0;
-        if x <= 0.04045 {
-            x / 12.92
-        } else {
-            ((x + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    let a_rgb: Vec<[f32; 3]> = a
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect();
-    let b_rgb: Vec<[f32; 3]> = b
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect();
-
-    let a_img = Rgb::new(
-        a_rgb,
-        w,
-        h,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-    let b_img = Rgb::new(
-        b_rgb,
-        w,
-        h,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-
-    compute_frame_ssimulacra2(a_img, b_img).unwrap()
+    ssim2_metric::score_rgb8(a, b, u32::try_from(w).unwrap(), u32::try_from(h).unwrap()).unwrap()
 }
 
 /// Encode RGB with zenwebp at given quality, return encoded bytes

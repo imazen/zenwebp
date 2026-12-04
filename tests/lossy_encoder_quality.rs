@@ -16,7 +16,8 @@
 //! quantization and skip detection for zero macroblocks.
 
 use dssim_core::Dssim;
-use fast_ssim2::{ColorPrimaries, Rgb, TransferCharacteristic, compute_frame_ssimulacra2};
+#[path = "support/ssim2.rs"]
+mod ssim2_metric;
 use imgref::ImgVec;
 use rgb::RGBA;
 use zenwebp::{EncodeRequest, EncoderConfig, PixelLayout};
@@ -102,63 +103,7 @@ fn calculate_dssim(original: &[u8], decoded: &[u8], width: u32, height: u32) -> 
 /// Returns score where: 90+ = excellent, 70-90 = good, 50-70 = acceptable, <50 = poor
 /// Higher is better (opposite of DSSIM)
 fn calculate_ssimulacra2(original: &[u8], decoded: &[u8], width: u32, height: u32) -> f64 {
-    let w = width as usize;
-    let h = height as usize;
-
-    // sRGB gamma decode
-    fn srgb_to_linear(v: u8) -> f32 {
-        let x = v as f32 / 255.0;
-        if x <= 0.04045 {
-            x / 12.92
-        } else {
-            ((x + 0.055) / 1.055).powf(2.4)
-        }
-    }
-
-    // Convert to linear RGB f32 format for fast-ssim2
-    let orig_rgb: Vec<[f32; 3]> = original
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect();
-    let dec_rgb: Vec<[f32; 3]> = decoded
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|p| {
-            [
-                srgb_to_linear(p[0]),
-                srgb_to_linear(p[1]),
-                srgb_to_linear(p[2]),
-            ]
-        })
-        .collect();
-
-    let orig_img = Rgb::new(
-        orig_rgb,
-        w,
-        h,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-    let dec_img = Rgb::new(
-        dec_rgb,
-        w,
-        h,
-        TransferCharacteristic::Linear,
-        ColorPrimaries::BT709,
-    )
-    .unwrap();
-
-    compute_frame_ssimulacra2(orig_img, dec_img).unwrap()
+    ssim2_metric::score_rgb8(original, decoded, width, height).unwrap()
 }
 
 /// Helper to create lossy encoder params
