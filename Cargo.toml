@@ -140,7 +140,7 @@ yuv = "0.8"
 zenresize = "0.3"
 serde_json = "1"
 sha2 = "0.10"
-zenbench = { version = "0.1.2", features = ["criterion-compat"] }
+zenbench = { version = "0.1.12", features = ["criterion-compat"] }
 zensim = "0.2"
 zensim-regress = "0.3.0"
 
