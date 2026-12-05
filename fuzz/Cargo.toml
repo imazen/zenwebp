@@ -21,7 +21,7 @@ version = ">=0.2.0, <0.4.0"
 [patch.crates-io]
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
 zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "08f3753ff9a776c84a38269a6b750316946c6d14" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "41b7999542b8f3cbb34e0230139ae4c59e237e0c" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "57620c6a3f2667e0194813f37dc0e6672321712b" }
 
 # Prevent this from interfering with workspaces
 [workspace]
