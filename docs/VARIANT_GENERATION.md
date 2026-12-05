@@ -23,12 +23,18 @@ Written 2026-06-11. Codec-neutral patterns:
    Lossy: everything pixel-affecting (method, sns, filter, segments,
    sharp-yuv, cost model) is metric-class; no further dominance cases
    found beyond what the encoder already does unconditionally.
-3. **Resolution**: holds trivially — `SweepVariant::build()` constructs
-   the literal config; no hidden resolution layer exists (presets are
-   excluded), so there is no second implementation to drift.
-4. **Fingerprints**: every field hashed (resolved internal params, not
-   the label). No exclusions to prove wrong. 0 aliases in the curated
-   space (no anchor clamps/plateaus in webp's quality chain).
+3. **Resolution**: `SweepVariant::build()` constructs the native config.
+   Sweep cells and zencodec operating points feed the same native lowering
+   into the fingerprint.
+4. **Fingerprints**: the digest uses effective encoder settings, including
+   rounded quality and expanded preset defaults. Equivalent settings merge,
+   including multipass stats outside method 4 and segment smoothing with
+   a single fixed segment. Alpha settings remain in the digest for every
+   image layout so sweep plans can be built before an image is available.
+   Partition retry policy, all SharpYUV parameters, and active quality
+   targets remain distinguishable. The encoder is serial. Input pixels,
+   metadata, and limits belong to the job. Existing cell IDs retain their
+   grammar, and older digest values need recomputing.
 5. **Planner**: rd_core / modes_full, main-effects-first,
    lossy-before-lossless per deviation class, one-value-at-a-time budget
    ladder with floors (methods ≥2 lossy / ≥1 lossless).
@@ -61,11 +67,9 @@ Closes the zenmetrics `docs/PLAN_SWEEPS.md` §5 zenwebp gaps for
   Live structurally: the level is written as 3 frame-header bits AND
   feeds the in-loop filter thresholds (reconstruction → prediction).
 
-The no-preset defaults (sns 50, filter 60, sharpness 0) are deliberately
-not spelled as `Some(...)` — the fingerprint hashes the Option, so
-`Some(default)` would be a distinct-fingerprint byte-alias of the `None`
-stratum (the under-merge trap). Pinned by
-`scalar_ladders_pinned_distinct_and_roundtrip`. Harness re-run: ALL HARD
+The curated ladders spell the default only once (SNS 50, filter 60,
+sharpness 0). Explicit defaults alias their implicit equivalents.
+`scalar_ladders_pinned_distinct_and_roundtrip` pins the ladder. Harness re-run: ALL HARD
 CHECKS PASSED, 0 warnings; every new step diffs 100 % of its 21 cells
 (`benchmarks/sweep_validate_webp_2026-06-12.tsv`). Notable: sns25
 +1.9 % bytes / sns80 −0.3 %, filter mid-steps ≤0.1 % size movement but

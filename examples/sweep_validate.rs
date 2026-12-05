@@ -19,7 +19,11 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 
-use zenwebp::sweep::{QualityGrid, SweepAxes, SweepBuilder, SweepVariant};
+use zencodec::encode::EncoderConfig as _;
+use zencodec::estimate::ImageCharacteristics;
+use zenpixels::PixelFormat;
+use zenwebp::sweep::{QualityGrid, SweepAxes, SweepBuilder, SweepCell, SweepVariant};
+use zenwebp::zencodec::WebpEncoderConfig;
 use zenwebp::{EncodeRequest, PixelLayout};
 
 const DEFAULT_BASE: &str = "vp8-m4_def";
@@ -61,9 +65,21 @@ fn decode_and_score(img: &Image, webp: &[u8]) -> Result<(Vec<u8>, Option<f64>), 
     Ok((decoded, Some(score)))
 }
 
-fn encode_cell(v: &SweepVariant, img: &Image) -> Result<Vec<u8>, String> {
-    let cfg = v.build();
-    EncodeRequest::new(&cfg, &img.rgb, PixelLayout::Rgb8, img.w, img.h)
+fn encode_cell(cell: &SweepCell, img: &Image) -> Result<Vec<u8>, String> {
+    let mut config = WebpEncoderConfig::lossy();
+    *config.inner_mut() = cell.variant.build();
+    let image = ImageCharacteristics::new(img.w, img.h, PixelFormat::RGB8_SRGB);
+    let point = config
+        .try_resolve_operating_point(&image)
+        .map_err(|e| format!("resolve operating point: {e}"))?;
+    if point.resolved_fingerprint() != Some(cell.fingerprint) {
+        return Err(format!(
+            "sweep fingerprint {:016x} differs from operating point {:?}",
+            cell.fingerprint,
+            point.resolved_fingerprint()
+        ));
+    }
+    EncodeRequest::new(config.inner(), &img.rgb, PixelLayout::Rgb8, img.w, img.h)
         .encode()
         .map_err(|e| format!("encode failed: {e:?}"))
 }
@@ -233,7 +249,7 @@ fn main() {
     for (ii, img) in images.iter().enumerate() {
         for &ci in &subset {
             let cell = &plan.cells[ci];
-            let webp = match encode_cell(&cell.variant, img) {
+            let webp = match encode_cell(cell, img) {
                 Ok(b) => b,
                 Err(e) => {
                     hard_failures.push(format!("ENCODE FAILED: {} on {}: {e}", cell.id, img.name));

@@ -764,3 +764,43 @@ fn adaptive_animation_uses_the_resolved_method_and_decode_tools() {
         checked_pixels(&still);
     }
 }
+
+#[test]
+fn quality_search_targets_have_distinct_fingerprints() {
+    use zenwebp::{EncoderConfig as NativeConfig, ZensimTarget};
+
+    let resolve = |native| {
+        let mut config = WebpEncoderConfig::lossy();
+        *config.inner_mut() = NativeConfig::Lossy(native);
+        config
+            .try_resolve_operating_point(&image())
+            .unwrap()
+            .resolved_fingerprint()
+            .unwrap()
+    };
+    let base = LossyConfig::new();
+    let target = ZensimTarget::new(80.0);
+    let fixed = resolve(base.clone());
+    let targeted = resolve(base.clone().with_target_zensim(target));
+    assert_ne!(fixed, targeted);
+    assert_ne!(targeted, resolve(base.clone().with_target_zensim(40.0)));
+
+    // With scoring disabled, the target still changes the starting quality.
+    // Pass count only affects measured search.
+    let one_pass = resolve(base.clone().with_target_zensim(target.with_max_passes(1)));
+    assert_eq!(targeted != one_pass, cfg!(feature = "target-zensim"));
+
+    #[cfg(not(feature = "target-zensim"))]
+    {
+        let raw = fixture();
+        let encode = |cfg: &LossyConfig| {
+            EncodeRequest::lossy(cfg, &raw, PixelLayout::Rgb8, W, H)
+                .encode()
+                .unwrap()
+        };
+        let single_pass = encode(&base.clone().with_target_zensim(40.0));
+        let higher = encode(&base.with_target_zensim(80.0));
+        assert_ne!(single_pass, higher);
+        assert_ne!(checked_pixels(&single_pass), checked_pixels(&higher));
+    }
+}

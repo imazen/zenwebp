@@ -1,7 +1,6 @@
 //! WebP's native controls and the zencodec operating-point transaction.
 
 use alloc::{borrow::Cow, vec, vec::Vec};
-use core::hash::{Hash, Hasher};
 
 use zencodec::ImageFormat;
 use zencodec::encode::{
@@ -746,13 +745,13 @@ impl WebpEncoderConfig {
         let requested_effort = requested
             .and_then(EncodeParams::effort)
             .or(self.effort_request);
-        let native = inner.to_params();
+        let method = i32::from(inner.get_method());
         let effective_effort = match self.effort_request {
             Some(Effort::Fixed(level)) if level > 1.0 => Effort::ARCHIVAL,
-            Some(Effort::Fixed(_) | Effort::Adaptive(_)) => Effort::Fixed(
-                Effort::normalize_from_range(i32::from(native.method), METHOD_RANGE),
-            ),
-            _ => Effort::CodecSpecific(i32::from(native.method)),
+            Some(Effort::Fixed(_) | Effort::Adaptive(_)) => {
+                Effort::Fixed(Effort::normalize_from_range(method, METHOD_RANGE))
+            }
+            _ => Effort::CodecSpecific(method),
         };
         if let (Some(Effort::Fixed(level)), Effort::Fixed(effective)) =
             (self.effort_request, effective_effort)
@@ -769,9 +768,9 @@ impl WebpEncoderConfig {
         resolve_offered_preset(&mut inner, image);
         let native = inner.to_params();
         let mut point = OperatingPoint::new(option.map_or(tier, DecodeComplexityOption::tier))
-            .with_resolved_fingerprint(fingerprint(&inner, image))
+            .with_resolved_fingerprint(crate::encoder::resolved_state::fingerprint(&inner))
             .with_effective_effort(effective_effort)
-            .with_effective_native_effort(i32::from(native.method))
+            .with_effective_native_effort(method)
             .with_resolved_custom(resolved_custom(&inner))
             .with_adjustments(adjustments);
         if let Some(tier) = requested
@@ -972,111 +971,5 @@ fn relative_file_size(
             _ => 1.05,
         }),
         _ => None,
-    }
-}
-
-/// Hash the native settings after default/preset lowering and adaptive effort
-/// selection. Operation metadata and resource limits are supplied separately.
-fn fingerprint(inner: &EncoderConfig, image: &ImageCharacteristics) -> u64 {
-    let mut hash = FingerprintHasher(0xcbf2_9ce4_8422_2325);
-    let crate::encoder::EncoderParams {
-        use_lossy,
-        lossy_quality,
-        method,
-        sns_strength,
-        filter_strength,
-        filter_sharpness,
-        num_segments,
-        preset,
-        target_size,
-        target_psnr,
-        sharp_yuv,
-        alpha_quality,
-        alpha_effort,
-        partition_limit,
-        exact,
-        near_lossless,
-        smooth_segment_map,
-        cost_model,
-        multi_pass_stats,
-        segment_quant_overrides,
-        alloc_pref: _,
-    } = inner.to_params();
-
-    (use_lossy, lossy_quality, method).hash(&mut hash);
-    if use_lossy {
-        // Concrete presets are just defaults for these fields. Auto still
-        // changes the encode pipeline and must be distinguished.
-        (
-            preset == Preset::Auto,
-            sns_strength,
-            filter_strength,
-            filter_sharpness,
-            num_segments,
-        )
-            .hash(&mut hash);
-        (target_size, float_bits(target_psnr), partition_limit).hash(&mut hash);
-        sharp_yuv
-            .map(|config| {
-                (
-                    config.max_iterations,
-                    float_bits(config.convergence_threshold),
-                    config.refine_y,
-                )
-            })
-            .hash(&mut hash);
-        (image
-            .pixel_format()
-            .layout()
-            .order()
-            .has_alpha_slot()
-            .then_some((alpha_quality, alpha_effort.unwrap_or(method))))
-        .hash(&mut hash);
-        (
-            smooth_segment_map && (num_segments > 1 || preset == Preset::Auto),
-            cost_model as u8,
-            multi_pass_stats && method == 4,
-            segment_quant_overrides,
-        )
-            .hash(&mut hash);
-        #[cfg(feature = "target-zensim")]
-        inner
-            .as_lossy()
-            .and_then(|vp8| vp8.target_zensim)
-            .map(|target| {
-                (
-                    float_bits(target.target),
-                    target.max_overshoot.map(float_bits),
-                    target.max_undershoot_ship.map(float_bits),
-                    target.max_undershoot.map(float_bits),
-                    target.max_passes,
-                )
-            })
-            .hash(&mut hash);
-    } else {
-        (
-            exact && image.pixel_format().layout().order().has_alpha_slot(),
-            near_lossless,
-        )
-            .hash(&mut hash);
-    }
-    hash.finish()
-}
-
-fn float_bits(value: f32) -> u32 {
-    if value == 0.0 { 0 } else { value.to_bits() }
-}
-
-struct FingerprintHasher(u64);
-
-impl Hasher for FingerprintHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
     }
 }
