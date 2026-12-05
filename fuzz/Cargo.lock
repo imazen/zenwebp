@@ -347,7 +347,7 @@ checksum = "d107c80dd656e1a2c254dfb1d57ece73b7f515b8a8684c270c23cab68f4a440d"
 [[package]]
 name = "zencodec"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=41b7999542b8f3cbb34e0230139ae4c59e237e0c#41b7999542b8f3cbb34e0230139ae4c59e237e0c"
+source = "git+https://github.com/imazen/zencodec?rev=57620c6a3f2667e0194813f37dc0e6672321712b#57620c6a3f2667e0194813f37dc0e6672321712b"
 dependencies = [
  "bytemuck",
  "enough",

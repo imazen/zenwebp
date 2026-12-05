@@ -3116,9 +3116,8 @@ fn resolve_auto_preset_via_analyzer(
     stride: usize,
     color: PixelLayout,
 ) -> Option<super::api::EncoderParams> {
-    use crate::encoder::analysis::content_type_to_tuning;
     use crate::encoder::analysis::{
-        classifier::classify_image_type_rgb8, classifier::rgba8_to_rgb8,
+        analyzer_preset_tuning, classifier::classify_image_type_rgb8, classifier::rgba8_to_rgb8,
     };
     if params.preset != super::api::Preset::Auto {
         return None;
@@ -3154,23 +3153,14 @@ fn resolve_auto_preset_via_analyzer(
     // (sns, filter, sharpness, segments) tuple. (The former feature-gated
     // v0.1 MLP picker override that sat here was removed — it was a
     // pre-A research spike with no A-era retrain.)
-    let (sns, filter, sharp, segs) = content_type_to_tuning(bucket);
-
+    let (preset, (sns, filter, sharp, segs)) = analyzer_preset_tuning(bucket);
     let mut p = params.clone();
     p.sns_strength = sns;
     p.filter_strength = filter;
     p.filter_sharpness = sharp;
     p.num_segments = segs;
-    // Map the bucket back to a concrete preset so the inner classifier
-    // path short-circuits. Photo bucket -> Preset::Photo, Drawing/Text
-    // -> Default (Drawing/Text presets compress worse — see the inner
-    // classifier's notes), Icon -> Preset::Icon.
-    p.preset = match bucket {
-        crate::encoder::analysis::ImageContentType::Photo => super::api::Preset::Photo,
-        crate::encoder::analysis::ImageContentType::Drawing
-        | crate::encoder::analysis::ImageContentType::Text => super::api::Preset::Default,
-        crate::encoder::analysis::ImageContentType::Icon => super::api::Preset::Icon,
-    };
+    // A concrete preset keeps the inner classifier from running again.
+    p.preset = preset;
     Some(p)
 }
 
