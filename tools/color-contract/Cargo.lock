@@ -371,25 +371,25 @@ checksum = "d107c80dd656e1a2c254dfb1d57ece73b7f515b8a8684c270c23cab68f4a440d"
 [[package]]
 name = "zencodec"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=41b7999542b8f3cbb34e0230139ae4c59e237e0c#41b7999542b8f3cbb34e0230139ae4c59e237e0c"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 dependencies = [
  "bytemuck",
  "enough",
  "how-far",
  "spin",
  "whereat",
- "zenpixels 0.5.0",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
 name = "zencodec-io"
 version = "0.1.0"
-source = "git+https://github.com/imazen/zencodec?rev=41b7999542b8f3cbb34e0230139ae4c59e237e0c#41b7999542b8f3cbb34e0230139ae4c59e237e0c"
+source = "git+https://github.com/imazen/zencodec?rev=c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43#c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43"
 dependencies = [
  "enough",
  "how-far",
  "zencodec",
- "zenpixels 0.5.0",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
@@ -404,8 +404,8 @@ dependencies = [
 
 [[package]]
 name = "zenpixels"
-version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=08f3753ff9a776c84a38269a6b750316946c6d14#08f3753ff9a776c84a38269a6b750316946c6d14"
+version = "0.6.0"
+source = "git+https://github.com/imazen/zenpixels?rev=15c63d8191fb44dbbdceb780bff405e540d08ab0#15c63d8191fb44dbbdceb780bff405e540d08ab0"
 dependencies = [
  "bytemuck",
  "whereat",
@@ -413,8 +413,8 @@ dependencies = [
 
 [[package]]
 name = "zenpixels-convert"
-version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=08f3753ff9a776c84a38269a6b750316946c6d14#08f3753ff9a776c84a38269a6b750316946c6d14"
+version = "0.6.0"
+source = "git+https://github.com/imazen/zenpixels?rev=15c63d8191fb44dbbdceb780bff405e540d08ab0#15c63d8191fb44dbbdceb780bff405e540d08ab0"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -428,7 +428,7 @@ dependencies = [
  "magetypes",
  "once_cell",
  "whereat",
- "zenpixels 0.5.0",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
@@ -449,7 +449,7 @@ dependencies = [
  "thiserror",
  "whereat",
  "zencodec",
- "zenpixels 0.5.0",
+ "zenpixels 0.6.0",
  "zenpixels-convert",
  "zenyuv",
 ]
@@ -461,7 +461,7 @@ dependencies = [
  "webpx",
  "zencodec",
  "zencodec-io",
- "zenpixels 0.5.0",
+ "zenpixels 0.6.0",
  "zenwebp",
 ]
 

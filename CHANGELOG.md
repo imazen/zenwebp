@@ -7,7 +7,7 @@ earlier history lives in git log and LOG.md.)
 
 ## [Unreleased]
 
-- Use zenpixels 0.5 and zencodec 0.2 for the shared WebP adapter.
+- Use zenpixels 0.6 and zencodec 0.2 for the shared WebP adapter.
   Honor orientation hints on composited animation frames and retain the ICC
   origin and source frame durations in all delivery forms.
 - Keep rendered RGB ICC bytes verbatim through lossless still and animation
