@@ -35,7 +35,7 @@ zensim = { git = "https://github.com/imazen/zensimx", rev = "f3bc01a9ac8fd664c47
     "deprecated-profiles",
 ] }
 zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2", default-features = false }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "d60e1abe71d6dbdab84b7872efc3214544797220", default-features = false }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127", default-features = false }
 
 enough = { version = "0.4", default-features = false, features = ["std"] }
 thiserror = { version = "2.0", default-features = false }
@@ -122,7 +122,10 @@ zenwebp = { workspace = true, features = ["std"] }
 # Cargo does not inherit the parent package's patch table into this workspace.
 # Keep the unpublished contract revision aligned with the root: the zencodec 0.2 family.
 [patch.crates-io]
+# The pinned analyzer and metrics still use the 0.3 API.
+zenpixels-legacy = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
+zenpixels-convert-legacy = { package = "zenpixels-convert", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
 # Merged pixel-context bridge; keep root, fuzz and recompress on one revision.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "d60e1abe71d6dbdab84b7872efc3214544797220" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "d60e1abe71d6dbdab84b7872efc3214544797220" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "ee51c5c1ee44f2aae41a028a19b66c11ccba872a" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "693964e95c08f8fa5599fb8691a64a7e550dbf51" }

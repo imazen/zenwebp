@@ -611,14 +611,14 @@ dependencies = [
 [[package]]
 name = "zencodec"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zencodec?rev=57620c6a3f2667e0194813f37dc0e6672321712b#57620c6a3f2667e0194813f37dc0e6672321712b"
+source = "git+https://github.com/imazen/zencodec?rev=693964e95c08f8fa5599fb8691a64a7e550dbf51#693964e95c08f8fa5599fb8691a64a7e550dbf51"
 dependencies = [
  "bytemuck",
  "enough",
  "how-far",
  "spin",
  "whereat",
- "zenpixels 0.5.0",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
@@ -634,8 +634,8 @@ dependencies = [
 
 [[package]]
 name = "zenpixels"
-version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=08f3753ff9a776c84a38269a6b750316946c6d14#08f3753ff9a776c84a38269a6b750316946c6d14"
+version = "0.6.0"
+source = "git+https://github.com/imazen/zenpixels?rev=060f89ce8cb7be40be0db0ecfe585ca1dfd07127#060f89ce8cb7be40be0db0ecfe585ca1dfd07127"
 dependencies = [
  "bytemuck",
  "whereat",
@@ -660,8 +660,8 @@ dependencies = [
 
 [[package]]
 name = "zenpixels-convert"
-version = "0.5.0"
-source = "git+https://github.com/imazen/zenpixels?rev=08f3753ff9a776c84a38269a6b750316946c6d14#08f3753ff9a776c84a38269a6b750316946c6d14"
+version = "0.6.0"
+source = "git+https://github.com/imazen/zenpixels?rev=060f89ce8cb7be40be0db0ecfe585ca1dfd07127#060f89ce8cb7be40be0db0ecfe585ca1dfd07127"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -674,7 +674,7 @@ dependencies = [
  "magetypes",
  "once_cell",
  "whereat",
- "zenpixels 0.5.0",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
@@ -740,8 +740,8 @@ dependencies = [
  "thiserror",
  "whereat",
  "zencodec",
- "zenpixels 0.5.0",
- "zenpixels-convert 0.5.0",
+ "zenpixels 0.6.0",
+ "zenpixels-convert 0.6.0",
  "zenyuv",
 ]
 
@@ -754,7 +754,7 @@ dependencies = [
  "rayon",
  "thiserror",
  "zenanalyze",
- "zenpixels 0.3.1",
+ "zenpixels 0.6.0",
  "zensim",
  "zenwebp",
 ]

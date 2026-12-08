@@ -25,6 +25,7 @@ mod operating_point;
 pub use operating_point::WebpCustomParams;
 
 use alloc::borrow::Cow;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -5897,6 +5898,7 @@ mod tests {
 #[cfg(test)]
 mod webp_negotiate_tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn negotiate_rgb8_expands_to_rgba8_and_bgra8_and_swizzles_display_p3() {
