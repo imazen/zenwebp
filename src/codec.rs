@@ -1212,7 +1212,7 @@ impl WebpEncoder {
 fn supports_still_input(spec: &PixelFormat) -> bool {
     match spec.layout().sample() {
         SampleType::U8 => {
-            color_range(spec.color()) == SignalRange::Full
+            spec.range().unwrap_or(SignalRange::Full) == SignalRange::Full
                 && spec.color().alpha() != AlphaMode::Premultiplied
                 && (spec.layout() == SampleLayout::GRAYA8
                     || ENCODE_DESCRIPTORS
@@ -1264,24 +1264,36 @@ fn pixels_to_webp_input<'a>(
             byte_stride::whole_pixel_rows(pixels).map_err(encode_buffer_error)?;
         Ok((bytes, PixelLayout::Rgba8, w, h, stride_pixels))
     } else if desc.layout() == SampleLayout::BGRA8 {
-        let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
-        let mut rgba = alloc::vec![0u8; raw.len()];
-        crate::packed_pixels::bgra_to_rgba(&raw, &mut rgba)
-            .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
+        let row_bytes = (w as usize) * 4;
+        let mut rgba = alloc::vec![0u8; row_bytes * (h as usize)];
+        for y in 0..h {
+            let dst = &mut rgba[(y as usize) * row_bytes..(y as usize + 1) * row_bytes];
+            crate::packed_pixels::bgra_to_rgba(pixels.row(y), dst).map_err(|e| {
+                EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}"))
+            })?;
+        }
         Ok((Cow::Owned(rgba), PixelLayout::Rgba8, w, h, w as usize))
     } else if desc.layout() == SampleLayout::RGBX8 {
-        // Byte 3 is padding — strip to 3-channel RGB.
-        let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
-        let mut rgb = alloc::vec![0u8; (w as usize) * (h as usize) * 3];
-        crate::packed_pixels::rgba_to_rgb(&raw, &mut rgb)
-            .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
+        // Byte 3 is padding — strip row-by-row to 3-channel RGB.
+        let row_bytes = (w as usize) * 3;
+        let mut rgb = alloc::vec![0u8; row_bytes * (h as usize)];
+        for y in 0..h {
+            let dst = &mut rgb[(y as usize) * row_bytes..(y as usize + 1) * row_bytes];
+            crate::packed_pixels::rgba_to_rgb(pixels.row(y), dst).map_err(|e| {
+                EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}"))
+            })?;
+        }
         Ok((Cow::Owned(rgb), PixelLayout::Rgb8, w, h, w as usize))
     } else if desc.layout() == SampleLayout::BGRX8 {
-        // BGRA layout with padding byte — strip to 3-channel RGB via swap.
-        let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
-        let mut rgb = alloc::vec![0u8; (w as usize) * (h as usize) * 3];
-        crate::packed_pixels::bgra_to_rgb(&raw, &mut rgb)
-            .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
+        // BGRA layout with padding byte — strip row-by-row to 3-channel RGB via swap.
+        let row_bytes = (w as usize) * 3;
+        let mut rgb = alloc::vec![0u8; row_bytes * (h as usize)];
+        for y in 0..h {
+            let dst = &mut rgb[(y as usize) * row_bytes..(y as usize + 1) * row_bytes];
+            crate::packed_pixels::bgra_to_rgb(pixels.row(y), dst).map_err(|e| {
+                EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}"))
+            })?;
+        }
         Ok((Cow::Owned(rgb), PixelLayout::Rgb8, w, h, w as usize))
     } else if desc.layout() == SampleLayout::GRAY8 {
         let (bytes, stride_pixels) =
@@ -1623,7 +1635,7 @@ impl WebpAnimationFrameEncoder {
         }
         let desc = pixels.format();
         if desc.layout().sample() != SampleType::U8
-            || color_range(desc.color()) != zenpixels::SignalRange::Full
+            || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
             || matches!(
                 desc.color().alpha(),
                 AlphaMode::Premultiplied | AlphaMode::Undefined
@@ -2963,14 +2975,9 @@ fn negotiated_target_spec(
         claims,
         zencodec::decode::DecodeNegotiationPolicy::PreferLosslessThenRequested,
     )?;
-    let alpha =
-        if target.layout().order().has_alpha_slot() && !source.layout().order().has_alpha_slot() {
-            AlphaMode::Opaque
-        } else {
-            target.color().alpha()
-        };
-    let color = source.color().clone().with_alpha(alpha);
-    PixelFormat::new(target.layout(), color).ok()
+    source
+        .with_layout_adapting_alpha(target.layout(), AlphaMode::Opaque)
+        .ok()
 }
 
 /// Apply source-aware preferred format negotiation to decoded output.
@@ -4023,13 +4030,6 @@ impl enough::Stop for AnimationStops<'_> {
             s.check()?;
         }
         Ok(())
-    }
-}
-
-fn color_range(color: &ColorSpace) -> SignalRange {
-    match color {
-        ColorSpace::Rgb { range, .. } | ColorSpace::Gray { range, .. } => *range,
-        _ => SignalRange::Full,
     }
 }
 
@@ -5918,5 +5918,59 @@ mod webp_negotiate_tests {
             PixelFormat::RGBA8_DISPLAY_P3.color()
         );
         assert_eq!(p3_bgra.row(0), &[30, 20, 10, 128]);
+    }
+
+    #[test]
+    fn banded_encode_rgb8_rgba8_bgra8_matches_single_slab_bit_for_bit() {
+        use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+        let (w, h) = (32u32, 24u32);
+        for (name, fmt) in [
+            ("rgb8", PixelFormat::RGB8_SRGB),
+            ("rgba8", PixelFormat::RGBA8_SRGB),
+            ("bgra8", PixelFormat::BGRA8_SRGB),
+        ] {
+            let bpp = fmt.bytes_per_pixel();
+            let row_bytes = (w as usize) * bpp;
+            let mut slab = PixelBuf::new(w, h, fmt.clone()).unwrap();
+            let mut banded =
+                PixelBuf::new_banded(w, h, fmt, zenpixels::BandSizing::RowsPerBand(7)).unwrap();
+            assert!(
+                banded.as_strided().is_none(),
+                "{name}: expected multi-band buf"
+            );
+            for y in 0..h {
+                let mut row = alloc::vec![0u8; row_bytes];
+                for x in 0..(w as usize) {
+                    let base = x * bpp;
+                    row[base] = ((x * 7 + y as usize * 13) & 0xff) as u8;
+                    row[base + 1] = ((x * 11 + y as usize * 5) & 0xff) as u8;
+                    row[base + 2] = ((x * 3 + y as usize * 17) & 0xff) as u8;
+                    if bpp == 4 {
+                        row[base + 3] = if (x + y as usize) % 3 == 0 { 255 } else { 180 };
+                    }
+                }
+                slab.as_view_mut().row_mut(y).copy_from_slice(&row);
+                banded.as_view_mut().row_mut(y).copy_from_slice(&row);
+            }
+            let cfg = WebpEncoderConfig::lossy().with_quality(82.0);
+            let out_slab = cfg
+                .clone()
+                .job()
+                .encoder()
+                .unwrap()
+                .encode(slab.as_view())
+                .unwrap();
+            let out_banded = cfg
+                .job()
+                .encoder()
+                .unwrap()
+                .encode(banded.as_view())
+                .unwrap();
+            assert_eq!(
+                out_slab.data(),
+                out_banded.data(),
+                "{name}: banded WebP output must be bit-identical to single-slab"
+            );
+        }
     }
 }

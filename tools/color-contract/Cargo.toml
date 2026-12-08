@@ -18,7 +18,7 @@ zencodec-io = { version = "0.1.0", features = ["std"] }
 webpx = { version = "0.4.0", features = ["animation", "icc"] }
 
 [patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "693964e95c08f8fa5599fb8691a64a7e550dbf51" }
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "693964e95c08f8fa5599fb8691a64a7e550dbf51" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "52d4042aa341d08cd59bdefe504f350493092282" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "52d4042aa341d08cd59bdefe504f350493092282" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "0d2cdd1e2f222749215a0435166d3d2ee1125cb1" }
+zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "0d2cdd1e2f222749215a0435166d3d2ee1125cb1" }
