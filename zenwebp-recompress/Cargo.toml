@@ -34,7 +34,7 @@ zenwebp = { path = "..", default-features = false, features = ["std"] }
 zensim = { git = "https://github.com/imazen/zensimx", rev = "f3bc01a9ac8fd664c4798250aab628c6e050243c", default-features = false, features = [
     "deprecated-profiles",
 ] }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2", default-features = false }
+zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "45c9fd3bbe1393a62ae2314a54841a8f479d6771", default-features = false }
 zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "060f89ce8cb7be40be0db0ecfe585ca1dfd07127", default-features = false }
 
 enough = { version = "0.4", default-features = false, features = ["std"] }

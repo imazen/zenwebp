@@ -515,12 +515,9 @@ required-features = ["_dev"]
 # The dev-only resampler shares the converged pixel type identity.
 zenresize = { git = "https://github.com/imazen/zenresize", rev = "766718c658d1fde9ec2ffdc622e2bd62011a6c94" }
 
-zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "0bc01d3f4d366029d8103fc3e5fc4341f4fce012" }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "0bc01d3f4d366029d8103fc3e5fc4341f4fce012" }
+zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "45c9fd3bbe1393a62ae2314a54841a8f479d6771" }
+zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "45c9fd3bbe1393a62ae2314a54841a8f479d6771" }
 
-# The pinned analyzer and metrics still use the 0.3 API.
-zenpixels-legacy = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zenpixels-convert-legacy = { package = "zenpixels-convert", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
 
 # Unreleased zencodec 0.2 + zenpixels 0.6 integration cohort.
 # Repeat runtime pins in fuzz/ and tools/color-contract/ until the paired 0.6 / framework releases publish.

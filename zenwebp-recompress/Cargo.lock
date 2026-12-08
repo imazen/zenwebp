@@ -349,12 +349,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "paste"
-version = "1.0.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
-
-[[package]]
 name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -403,9 +397,6 @@ name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
-dependencies = [
- "bytemuck",
-]
 
 [[package]]
 name = "rustversion"
@@ -587,14 +578,14 @@ dependencies = [
 [[package]]
 name = "zenanalyze"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenanalyze?rev=9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2#9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2"
+source = "git+https://github.com/imazen/zenanalyze?rev=45c9fd3bbe1393a62ae2314a54841a8f479d6771#45c9fd3bbe1393a62ae2314a54841a8f479d6771"
 dependencies = [
  "archmage",
  "garb",
  "linear-srgb",
  "magetypes",
- "zenpixels 0.3.1",
- "zenpixels-convert 0.3.1",
+ "zenpixels 0.6.0",
+ "zenpixels-convert",
 ]
 
 [[package]]
@@ -627,8 +618,6 @@ version = "0.3.1"
 source = "git+https://github.com/imazen/zenpixels?rev=fa836abf72afe9826e866dc25712b7c800323962#fa836abf72afe9826e866dc25712b7c800323962"
 dependencies = [
  "bytemuck",
- "imgref",
- "rgb",
  "whereat",
 ]
 
@@ -639,23 +628,6 @@ source = "git+https://github.com/imazen/zenpixels?rev=060f89ce8cb7be40be0db0ecfe
 dependencies = [
  "bytemuck",
  "whereat",
-]
-
-[[package]]
-name = "zenpixels-convert"
-version = "0.3.1"
-source = "git+https://github.com/imazen/zenpixels?rev=fa836abf72afe9826e866dc25712b7c800323962#fa836abf72afe9826e866dc25712b7c800323962"
-dependencies = [
- "archmage",
- "bytemuck",
- "garb",
- "libm",
- "linear-srgb",
- "magetypes",
- "once_cell",
- "paste",
- "whereat",
- "zenpixels 0.3.1",
 ]
 
 [[package]]
@@ -741,7 +713,7 @@ dependencies = [
  "whereat",
  "zencodec",
  "zenpixels 0.6.0",
- "zenpixels-convert 0.6.0",
+ "zenpixels-convert",
  "zenyuv",
 ]
 
@@ -793,3 +765,8 @@ dependencies = [
  "zenwebp",
  "zenwebp-recompress",
 ]
+
+[[patch.unused]]
+name = "zenpixels-convert"
+version = "0.3.1"
+source = "git+https://github.com/imazen/zenpixels?rev=fa836abf72afe9826e866dc25712b7c800323962#fa836abf72afe9826e866dc25712b7c800323962"
