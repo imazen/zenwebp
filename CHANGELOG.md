@@ -8,6 +8,12 @@ earlier history lives in git log and LOG.md.)
 ## [Unreleased]
 
 - Use zenpixels 0.6 and zencodec 0.2 for the shared WebP adapter.
+- Add zencodec effort, decode-complexity, and typed WebP parameter selection
+  for still, row, and animation jobs. VP8 and VP8L expose their own operating
+  points, including the VP8L exhaustive search and VP8 filter-off tiers. Resolved
+  points report adjustments and can replay through erased encoders and CodecSet.
+
+- Use zenpixels 0.5 and zencodec 0.2 for the shared WebP adapter.
   Honor orientation hints on composited animation frames and retain the ICC
   origin and source frame durations in all delivery forms.
 - Keep rendered RGB ICC bytes verbatim through lossless still and animation

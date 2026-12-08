@@ -498,3 +498,16 @@ pub(crate) fn analyze_image_with_hint_gate(
         },
     }
 }
+
+#[cfg(feature = "analyzer")]
+pub(crate) fn analyzer_preset_tuning(
+    content: ImageContentType,
+) -> (super::Preset, (u8, u8, u8, u8)) {
+    use super::Preset;
+    let preset = match content {
+        ImageContentType::Photo => Preset::Photo,
+        ImageContentType::Drawing | ImageContentType::Text => Preset::Default,
+        ImageContentType::Icon => Preset::Icon,
+    };
+    (preset, content_type_to_tuning(content))
+}

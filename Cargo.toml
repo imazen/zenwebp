@@ -524,12 +524,12 @@ zenpixels-convert-legacy = { package = "zenpixels-convert", git = "https://githu
 
 # Unreleased zencodec 0.2 + zenpixels 0.6 integration cohort.
 # Repeat runtime pins in fuzz/ and tools/color-contract/ until the paired 0.6 / framework releases publish.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "15c63d8191fb44dbbdceb780bff405e540d08ab0" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "c01e2aa8b7ed53c1b4cc0c198f12f6b1c0e62e43" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "d60e1abe71d6dbdab84b7872efc3214544797220" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "d60e1abe71d6dbdab84b7872efc3214544797220" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "ee51c5c1ee44f2aae41a028a19b66c11ccba872a" }
+zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "ee51c5c1ee44f2aae41a028a19b66c11ccba872a" }
+zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "ee51c5c1ee44f2aae41a028a19b66c11ccba872a" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "ee51c5c1ee44f2aae41a028a19b66c11ccba872a" }
 
 # Wide-corpus decoder parity sweep vs libwebp (rgba/rgb/nofancy/yuv/anim,
 # tolerance 0) over existing .webp files plus libwebp- and zenwebp-encoded

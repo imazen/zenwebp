@@ -232,8 +232,9 @@ recompress-contract-check:
 
 # Each standalone workspace must resolve the same unpublished interface source.
 sync-wholefile-locks:
-    cargo update -p zencodec
+    cargo update -p zencodec -p zencodec-io -p zencodec-testkit -p zenmeta
     cargo update --manifest-path fuzz/Cargo.toml -p zencodec
+    cargo update --manifest-path tools/color-contract/Cargo.toml -p zencodec -p zencodec-io
     cargo update --manifest-path zenwebp-recompress/Cargo.toml -p zencodec
 
 wholefile-lock-check:
@@ -248,18 +249,21 @@ wholefile-lock-sources:
     root = tomllib.loads(Path("Cargo.toml").read_text())
     revision = root["patch"]["crates-io"]["zencodec"]["rev"]
     shared = {"zencodec", "zencodec-io", "zencodec-testkit", "zenmeta"}
-    pixel_revision = root["patch"]["crates-io"]["zenpixels"]["rev"]
-    for path in ["Cargo.lock", "fuzz/Cargo.lock", "zenwebp-recompress/Cargo.lock"]:
+    patches = root["patch"]["crates-io"]
+    pixel_revision = patches["zenpixels"]["rev"]
+    legacy_revision = patches["zenpixels-legacy"]["rev"]
+    for path in ["Cargo.lock", "fuzz/Cargo.lock", "tools/color-contract/Cargo.lock", "zenwebp-recompress/Cargo.lock"]:
         packages = tomllib.loads(Path(path).read_text())["package"]
         assert sum(p["name"] == "zencodec" for p in packages) == 1, path
+        assert sum(p["name"] == "zenpixels" and p["version"].startswith("0.5.") for p in packages) == 1, path
         for package in packages:
+            source = package.get("source", "")
             if package["name"] in shared:
-                assert f"rev={revision}#{revision}" in package.get("source", ""), (path, package)
-        assert sum(p["name"] == "zenpixels" for p in packages) == 1, path
-        for package in packages:
-            if package["name"] in {"zenpixels", "zenpixels-convert"}:
-                assert f"rev={pixel_revision}#{pixel_revision}" in package.get("source", ""), (path, package)
-        print(f"{path}: one zencodec source at {revision}; one pixel source at {pixel_revision}")
+                assert f"rev={revision}#{revision}" in source, (path, package)
+            if package["name"] in {"zenpixels", "zenpixels-convert"} and package["version"].startswith(("0.3.", "0.5.")):
+                expected = legacy_revision if package["version"].startswith("0.3.") else pixel_revision
+                assert f"rev={expected}#{expected}" in source, (path, package)
+        print(f"{path}: zencodec at {revision}, WebP pixels at {pixel_revision}")
 
 # New shared contracts, with inventory both enabled and absent.
 shared-contract-check:

@@ -7,9 +7,7 @@ use zencodec::animation::FrameDuration;
 use zencodec::encode::{AnimationFrameEncoder, EncodeJob, Encoder, EncoderConfig, RowEncodeStart};
 use zencodec::errors::RequestError;
 use zencodec::{CodecErrorExt, ErrorCategory, Metadata};
-use zenpixels::{
-    AlphaMode, ColorSpace, FormatCow, PixelFormat, PixelView, RenderingIntent, SampleLayout,
-};
+use zenpixels::{AlphaMode, ColorSpace, PixelFormat, PixelView, RenderingIntent, SampleLayout};
 use zenwebp::zencodec::WebpEncoderConfig;
 
 const FIRST: [u8; 18] = [
@@ -20,12 +18,12 @@ const SECOND: [u8; 18] = [
 ];
 
 fn rgb(bytes: &[u8], color: ColorSpace) -> PixelView<'_> {
-    PixelView::new_with_format_cow(
+    PixelView::new(
         bytes,
         3,
         2,
         9,
-        FormatCow::from_owned(PixelFormat::new(SampleLayout::RGB8, color).unwrap()),
+        PixelFormat::new(SampleLayout::RGB8, color).unwrap(),
     )
     .unwrap()
 }

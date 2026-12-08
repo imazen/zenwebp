@@ -6,24 +6,24 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1007 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 963 lines (1169 hidden + 256 excluded-feature)
+# files: zenwebp.txt 1028 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 949 lines (1153 hidden + 258 excluded-feature)
 
 ## summary
 #
 #   pub modules                                17
-#   pub types (struct/enum/trait/alias)        84
-#   pub consts/statics                         19
+#   pub types (struct/enum/trait/alias)        85
+#   pub consts/statics                         28
 #   free functions                             78
-#   inherent methods                          288
+#   inherent methods                          298
 #   struct fields                             280
 #   enum variants                             197
 #   re-exports                                 18
-#   trait roster entries (type × trait)       180
-#   auto-trait-complete types                  41
+#   trait roster entries (type × trait)       186
+#   auto-trait-complete types                  42
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          334
+#   (root)                          343
 #   decoder                          95
 #   detect                           25
 #   encoder                         290
@@ -32,9 +32,9 @@
 #   mux                             144
 #   oneshot                          16
 #   pixel                            11
-#   zencodec                         42
+#   zencodec                         53
 
-## items (934 lines)
+## items (954 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -71,7 +71,7 @@ pub decoder::DecodeError::InvalidChunkSize
 pub decoder::DecodeError::InvalidColorCacheBits(u8)
 pub decoder::DecodeError::InvalidCompressionMethod
 pub decoder::DecodeError::InvalidParameter(alloc::string::String)
-pub decoder::DecodeError::IoError(std::io::error::Error)
+pub decoder::DecodeError::IoError(core::io::error::Error)
 pub decoder::DecodeError::LosslessSignatureInvalid(u8)
 pub decoder::DecodeError::LumaPredictionModeInvalid(i8)
 pub decoder::DecodeError::MemoryLimitExceeded
@@ -399,7 +399,7 @@ pub encoder::EncodeError::Cancelled(enough::reason::StopReason)
 pub encoder::EncodeError::IccSynthesisUnavailable(alloc::string::String)
 pub encoder::EncodeError::InvalidBufferSize(alloc::string::String)
 pub encoder::EncodeError::InvalidDimensions
-pub encoder::EncodeError::IoError(std::io::error::Error)
+pub encoder::EncodeError::IoError(core::io::error::Error)
 pub encoder::EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
 pub encoder::EncodeError::Partition0Overflow
 pub encoder::EncodeError::Partition0Overflow::max: u32
@@ -475,7 +475,7 @@ pub encoder::ClassifierDiag::low_frac: f32
 pub encoder::ClassifierDiag::uniformity: f32
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
-pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -706,6 +706,26 @@ pub fn pixel::encode<P: pixel::EncodePixel>(&[P], u32, u32) -> EncodeResult<allo
 pub mod zencodec
 pub struct zencodec::WebpAnimationFrameDecoder
 pub struct zencodec::WebpAnimationFrameEncoder
+#[non_exhaustive] pub struct zencodec::WebpCustomParams
+pub const fn zencodec::WebpCustomParams::exact(&self) -> core::option::Option<bool>
+pub const fn zencodec::WebpCustomParams::filter_sharpness(&self) -> core::option::Option<u8>
+pub const fn zencodec::WebpCustomParams::filter_strength(&self) -> core::option::Option<u8>
+pub const fn zencodec::WebpCustomParams::method(&self) -> core::option::Option<u8>
+pub const fn zencodec::WebpCustomParams::native_quality(&self) -> core::option::Option<u8>
+pub const fn zencodec::WebpCustomParams::near_lossless(&self) -> core::option::Option<u8>
+pub fn zencodec::WebpCustomParams::new() -> Self
+pub const fn zencodec::WebpCustomParams::preset(&self) -> core::option::Option<Preset>
+pub const fn zencodec::WebpCustomParams::segments(&self) -> core::option::Option<u8>
+pub const fn zencodec::WebpCustomParams::sns_strength(&self) -> core::option::Option<u8>
+pub fn zencodec::WebpCustomParams::with_exact(self, bool) -> Self
+pub fn zencodec::WebpCustomParams::with_filter_sharpness(self, u8) -> Self
+pub fn zencodec::WebpCustomParams::with_filter_strength(self, u8) -> Self
+pub fn zencodec::WebpCustomParams::with_method(self, u8) -> Self
+pub fn zencodec::WebpCustomParams::with_native_quality(self, u8) -> Self
+pub fn zencodec::WebpCustomParams::with_near_lossless(self, u8) -> Self
+pub fn zencodec::WebpCustomParams::with_preset(self, Preset) -> Self
+pub fn zencodec::WebpCustomParams::with_segments(self, u8) -> Self
+pub fn zencodec::WebpCustomParams::with_sns_strength(self, u8) -> Self
 pub struct zencodec::WebpDecodeJob
 pub fn zencodec::WebpDecodeJob::with_preferred(self, &[zenpixels::color::PixelFormat]) -> Self
 pub struct zencodec::WebpDecoder<'a>
@@ -722,7 +742,7 @@ pub struct zencodec::WebpEncodeJob
 pub struct zencodec::WebpEncoder
 pub struct zencodec::WebpEncoderConfig
 pub fn zencodec::WebpEncoderConfig::calibrated_quality(&self) -> core::option::Option<f32>
-pub fn zencodec::WebpEncoderConfig::effort(&self) -> core::option::Option<i32>
+pub fn zencodec::WebpEncoderConfig::generic_effort(&self) -> core::option::Option<i32>
 pub fn zencodec::WebpEncoderConfig::inner(&self) -> &EncoderConfig
 pub fn zencodec::WebpEncoderConfig::inner_mut(&mut self) -> &mut EncoderConfig
 pub fn zencodec::WebpEncoderConfig::lossless() -> Self
@@ -767,7 +787,7 @@ pub DecodeError::InvalidChunkSize
 pub DecodeError::InvalidColorCacheBits(u8)
 pub DecodeError::InvalidCompressionMethod
 pub DecodeError::InvalidParameter(alloc::string::String)
-pub DecodeError::IoError(std::io::error::Error)
+pub DecodeError::IoError(core::io::error::Error)
 pub DecodeError::LosslessSignatureInvalid(u8)
 pub DecodeError::LumaPredictionModeInvalid(i8)
 pub DecodeError::MemoryLimitExceeded
@@ -785,7 +805,7 @@ pub EncodeError::Cancelled(enough::reason::StopReason)
 pub EncodeError::IccSynthesisUnavailable(alloc::string::String)
 pub EncodeError::InvalidBufferSize(alloc::string::String)
 pub EncodeError::InvalidDimensions
-pub EncodeError::IoError(std::io::error::Error)
+pub EncodeError::IoError(core::io::error::Error)
 pub EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
 pub EncodeError::Partition0Overflow
 pub EncodeError::Partition0Overflow::max: u32
@@ -875,7 +895,7 @@ pub fn DecodeRequest<'a>::stride(self, u32) -> Self
 pub struct EncodeRequest<'a> [also: encoder]
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
-pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -971,12 +991,12 @@ pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Op
 pub type DecodeResult<T> = core::result::Result<T, whereat::at::At<DecodeError>> [also: decoder]
 pub type EncodeResult<T> = core::result::Result<T, whereat::at::At<EncodeError>> [also: encoder]
 
-## trait impls (57 types)
+## trait impls (58 types)
 
 CostModel: Clone, Copy, Debug, Default, Eq, PartialEq
 DecodeConfig: Clone, Debug, Default, PartialEq
-DecodeError: Debug, Display, Error, From<enough::reason::StopReason>, From<std::io::error::Error>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
-EncodeError: Debug, Display, Error, From<enough::reason::StopReason>, From<std::io::error::Error>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
+DecodeError: Debug, Display, Error, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
+EncodeError: Debug, Display, Error, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
 ImageInfo: Clone, Debug
 ImageMetadata<'a>: Clone, Copy, Debug, Default
 Limits: Clone, Debug, Default, PartialEq
@@ -1022,6 +1042,7 @@ rgb::formats::rgba::Rgba<u8>: pixel::DecodePixel, pixel::EncodePixel
 whereat::at::At<zencodec::error::CodecError>: From<DecodeError>, From<EncodeError>
 zencodec::WebpAnimationFrameDecoder: zencodec::traits::decoder::AnimationFrameDecoder
 zencodec::WebpAnimationFrameEncoder: zencodec::traits::encoder::AnimationFrameEncoder
+zencodec::WebpCustomParams: Clone, Debug, Default, Eq, PartialEq, zencodec::operating_point::CustomCodecParams
 zencodec::WebpDecodeJob: Clone, zencodec::traits::decoding::DecodeJob<'a>
 zencodec::WebpDecoder<'_>: zencodec::traits::decoder::Decode
 zencodec::WebpDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::DecoderConfig
@@ -1033,7 +1054,7 @@ zencodec::WebpStreamingDecoder: zencodec::traits::decoder::StreamingDecode
 
 ## auto traits
 
-41 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+42 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 DecodeError: !RefUnwindSafe !UnwindSafe
 DecodeRequest<'a>: !RefUnwindSafe !UnwindSafe
 EncodeError: !RefUnwindSafe !UnwindSafe

@@ -260,12 +260,12 @@ impl zencodec::decode::DecodeRowSink for CollectSink {
     ) -> Result<zenpixels::PixelViewMut<'_>, zencodec::decode::SinkError> {
         let row = strip.width as usize * descriptor.layout().bytes_per_pixel();
         let start = strip.y as usize * row;
-        zenpixels::PixelViewMut::new_with_format_cow(
+        zenpixels::PixelViewMut::new(
             &mut self.buf[start..start + strip.height as usize * row],
             strip.width,
             strip.height,
             row,
-            zenpixels::FormatCow::from_owned(descriptor.clone()),
+            descriptor.clone(),
         )
         .map_err(|x| zencodec::decode::SinkError::from(format!("{x}")))
     }
