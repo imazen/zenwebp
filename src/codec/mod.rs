@@ -21,12 +21,12 @@
 
 mod animation_decode;
 mod animation_encode;
-mod byte_stride;
 mod color;
 mod decode;
 mod encode;
 mod operating_point;
 mod orientation;
+mod row_encode;
 mod streaming;
 #[cfg(test)]
 mod tests;
@@ -34,8 +34,9 @@ mod tests;
 pub use animation_decode::WebpAnimationFrameDecoder;
 pub use animation_encode::WebpAnimationFrameEncoder;
 pub use decode::{WebpDecodeJob, WebpDecoder, WebpDecoderConfig};
-pub use encode::{WebpEncodeJob, WebpEncoder, WebpEncoderConfig, WebpRowEncoder};
+pub use encode::{WebpEncodeJob, WebpEncoder, WebpEncoderConfig};
 pub use operating_point::WebpCustomParams;
+pub use row_encode::WebpRowEncoder;
 pub use streaming::WebpStreamingDecoder;
 
 use whereat::{At, at};

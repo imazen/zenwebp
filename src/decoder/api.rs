@@ -2137,7 +2137,7 @@ impl<'a> WebPDecoder<'a> {
 
     /// True if this is a static (non-animated) VP8L lossless image.
     #[inline]
-    fn is_static_lossless(&self) -> bool {
+    pub(crate) fn is_static_lossless(&self) -> bool {
         !self.is_animated() && self.chunks.contains_key(&WebPRiffChunk::VP8L)
     }
 
@@ -2249,6 +2249,39 @@ impl<'a> WebPDecoder<'a> {
                 .decode_frame_into(width, height, false, output, stride_bytes, emit_rows)
                 .at_named("decode VP8L image")?;
             Ok(())
+        })
+    }
+
+    /// Decode a static VP8L image directly to 16-row ARGB strips via `on_strip`,
+    /// without allocating a full-frame RGB/RGBA output buffer.
+    ///
+    /// Returns `Ok(true)` if all rows completed, or `Ok(false)` if `on_strip`
+    /// aborted early (e.g. on sink error).
+    pub(crate) fn read_lossless_to_strips(
+        &mut self,
+        on_strip: super::lossless::LosslessStripCallback<'_>,
+    ) -> DecodeResult<bool> {
+        let range = self
+            .chunks
+            .get(&WebPRiffChunk::VP8L)
+            .ok_or_else(|| at!(DecodeError::ChunkMissing))?
+            .clone();
+        let data_slice = self.chunk_slice(&range)?;
+        let width = self.width;
+        let height = self.height;
+        let limits = &self.limits;
+        crate::pulse::with_pulse_opt(self.pulse, self.stop, |stop, pulse| {
+            if let Some(pulse) = pulse {
+                crate::pulse::declare_total(pulse, u64::from(height));
+            }
+            let report = pulse.map(|p| p as &dyn how_far::Report);
+            let mut decoder = LosslessDecoder::new(data_slice);
+            decoder.set_stop(stop);
+            decoder.set_report(report);
+            decoder.set_limits(Some(limits));
+            decoder
+                .decode_frame_to_strips(width, height, false, on_strip)
+                .at_named("decode VP8L image")
         })
     }
 }
@@ -2804,6 +2837,68 @@ pub struct YuvPlanes {
     pub uv_height: u32,
 }
 
+impl YuvPlanes {
+    /// Borrow these planes as a zero-copy [`zenpixels::PlanarView`].
+    ///
+    /// Tags the view with WebP VP8's native YCbCr 4:2:0 metadata:
+    /// [`ChromaSiting::Center`](zenpixels::ChromaSiting::Center),
+    /// [`MatrixCoefficients::BT601`](zenpixels::MatrixCoefficients::BT601), and
+    /// [`SignalRange::Narrow`](zenpixels::SignalRange::Narrow).
+    pub fn as_planar_view(
+        &self,
+    ) -> core::result::Result<zenpixels::PlanarView<'_>, whereat::At<zenpixels::BufferError>> {
+        use zenpixels::{
+            ChromaSiting, MatrixCoefficients, PlanarView, PlaneFormat, PlaneRole, PlaneView,
+            SampleType, SignalRange,
+        };
+        let y_fmt = PlaneFormat::new(PlaneRole::Y, SampleType::U8);
+        let u_fmt = PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420();
+        let v_fmt = PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420();
+        let y = PlaneView::from_bytes(&self.y, self.y_width, self.y_height, y_fmt)?;
+        let u = PlaneView::from_bytes(&self.u, self.uv_width, self.uv_height, u_fmt)?;
+        let v = PlaneView::from_bytes(&self.v, self.uv_width, self.uv_height, v_fmt)?;
+        Ok(PlanarView::new_with_crop_origin(
+            self.y_width,
+            self.y_height,
+            (0, 0),
+            ChromaSiting::Center,
+            &[y, u, v],
+        )?
+        .with_matrix_coefficients(MatrixCoefficients::BT601)
+        .with_range_override(SignalRange::Narrow))
+    }
+
+    /// Move these planes into an owned [`zenpixels::PlanarBuf`] without copying pixel data.
+    ///
+    /// Tags the buffer with WebP VP8's native YCbCr 4:2:0 metadata:
+    /// [`ChromaSiting::Center`](zenpixels::ChromaSiting::Center),
+    /// [`MatrixCoefficients::BT601`](zenpixels::MatrixCoefficients::BT601), and
+    /// [`SignalRange::Narrow`](zenpixels::SignalRange::Narrow).
+    pub fn into_planar_buf(
+        self,
+    ) -> core::result::Result<zenpixels::PlanarBuf, whereat::At<zenpixels::BufferError>> {
+        use zenpixels::{
+            ChromaSiting, MatrixCoefficients, PlanarBuf, PlaneBuf, PlaneFormat, PlaneRole,
+            SampleType, SignalRange,
+        };
+        let y_fmt = PlaneFormat::new(PlaneRole::Y, SampleType::U8);
+        let u_fmt = PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420();
+        let v_fmt = PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420();
+        let y = PlaneBuf::from_samples(self.y, self.y_width, self.y_height, y_fmt)?;
+        let u = PlaneBuf::from_samples(self.u, self.uv_width, self.uv_height, u_fmt)?;
+        let v = PlaneBuf::from_samples(self.v, self.uv_width, self.uv_height, v_fmt)?;
+        Ok(PlanarBuf::new_with_crop_origin(
+            self.y_width,
+            self.y_height,
+            (0, 0),
+            ChromaSiting::Center,
+            alloc::vec![y, u, v],
+        )?
+        .with_matrix_coefficients(MatrixCoefficients::BT601)
+        .with_range_override(SignalRange::Narrow))
+    }
+}
+
 /// Decode WebP data to BGRA pixels (blue, green, red, alpha order).
 ///
 /// Returns the decoded pixels and dimensions.
@@ -3065,7 +3160,7 @@ fn decode_yuv420_with_config(
         if let Some(range) = decoder.chunks.get(&WebPRiffChunk::VP8) {
             let data_slice = decoder.chunk_slice(range)?;
             let mut ctx = super::vp8v2::DecoderContext::new();
-            let frame = ctx.decode_to_frame_with_stop(data_slice, stop)?;
+            let mut frame = ctx.decode_to_frame_with_stop(data_slice, stop)?;
 
             let w = u32::from(frame.width);
             let h = u32::from(frame.height);
@@ -3081,6 +3176,24 @@ fn decode_yuv420_with_config(
                 }
             };
             let chroma_bw = buffer_width / 2;
+
+            // Zero-copy fast path: when width is MB-aligned (multiple of 16),
+            // each plane already has tight row stride (`w` and `w/2`). Truncate
+            // any trailing vertical MB padding and move the decoded Vecs out.
+            if buffer_width == w as usize {
+                frame.ybuf.truncate((w as usize) * (h as usize));
+                frame.ubuf.truncate((uv_w as usize) * (uv_h as usize));
+                frame.vbuf.truncate((uv_w as usize) * (uv_h as usize));
+                return Ok(YuvPlanes {
+                    y: frame.ybuf,
+                    u: frame.ubuf,
+                    v: frame.vbuf,
+                    y_width: w,
+                    y_height: h,
+                    uv_width: uv_w,
+                    uv_height: uv_h,
+                });
+            }
 
             // Plane buffers sized from the frame header → fallible by
             // default (#63).
@@ -3123,7 +3236,7 @@ fn decode_yuv420_with_config(
     // alpha-weighted chroma). Byte-exact with libwebp main on 897 lossless
     // files, alpha included; 1.6.0 used an older conversion.
     let (rgb, w, h) = DecodeRequest::new(config, data).decode_rgb()?;
-    let (y_bytes, u_bytes, v_bytes) = super::yuv::convert_image_yuv_fast(
+    let (mut y_bytes, mut u_bytes, mut v_bytes) = super::yuv::convert_image_yuv_fast(
         &rgb,
         crate::encoder::PixelLayout::Rgb8,
         w as u16,
@@ -3138,6 +3251,21 @@ fn decode_yuv420_with_config(
 
     let luma_width = 16 * mb_width;
     let chroma_width = 8 * mb_width;
+
+    if luma_width == w as usize {
+        y_bytes.truncate((w as usize) * (h as usize));
+        u_bytes.truncate((uv_w as usize) * (uv_h as usize));
+        v_bytes.truncate((uv_w as usize) * (uv_h as usize));
+        return Ok(YuvPlanes {
+            y: y_bytes,
+            u: u_bytes,
+            v: v_bytes,
+            y_width: w,
+            y_height: h,
+            uv_width: uv_w,
+            uv_height: uv_h,
+        });
+    }
 
     // Tight plane buffers sized from the decoded dimensions → fallible by
     // default, same policy as the lossy branch above (#63).

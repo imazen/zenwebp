@@ -50,8 +50,8 @@ use crate::common::types::Frame;
 use crate::common::types::*;
 // VP8_AC_TABLE2 is pulled in via the `common::types::*` glob above so the
 // decoder can share the same definition without depending on the encoder.
-// convert_image_sharp_yuv_with_config is called via full path below
-use crate::decoder::yuv::convert_image_y;
+// convert_image_sharp_yuv_with_config_strided_bytes is called via full path below
+use crate::decoder::yuv::convert_image_y_strided_bytes;
 
 mod header;
 pub(crate) mod mode_selection;
@@ -1246,22 +1246,23 @@ impl<'a> Vp8Encoder<'a> {
     /// sanity check, then forwards into [`Self::setup_encoding`] which fills
     /// `self.frame.{ybuf,ubuf,vbuf}` and initialises per-segment quant /
     /// filter state.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_input_for_encoding(
         &mut self,
         data: &[u8],
         color: PixelLayout,
         width: u16,
         height: u16,
-        stride: usize,
+        stride_bytes: usize,
+        force_opaque: bool,
         params: &super::api::EncoderParams,
     ) -> super::api::EncodeResult<()> {
         // For ARGB input, convert to RGBA so the standard RGBA code path handles it.
         let argb_converted;
-        let (data, color) = if color == PixelLayout::Argb8 {
+        let (data, color, stride_bytes) = if color == PixelLayout::Argb8 {
             let w = usize::from(width);
             let h = usize::from(height);
             let bpp = 4usize;
-            let stride_bytes = stride * bpp;
             let row_bytes = w * bpp;
             // Top-level O(pixels) buffer: infallible by default, `try_reserve`
             // under `AllocPreference::Fallible` (#63).
@@ -1276,9 +1277,9 @@ impl<'a> Vp8Encoder<'a> {
                 .expect("validated buffer sizes");
             }
             argb_converted = out;
-            (argb_converted.as_slice(), PixelLayout::Rgba8)
+            (argb_converted.as_slice(), PixelLayout::Rgba8, w * 4)
         } else {
-            (data, color)
+            (data, color, stride_bytes)
         };
 
         let (mut y_bytes, mut u_bytes, mut v_bytes) = if color == PixelLayout::Yuv420 {
@@ -1300,44 +1301,42 @@ impl<'a> Vp8Encoder<'a> {
             && (params.cost_model == super::api::CostModel::StrictLibwebpParity
                 || params.sharp_yuv == Some(zenyuv::SharpYuvConfig::default()))
         {
-            // libwebp's SharpYUV algorithm, byte-exact port. Used under
-            // parity AND as the tuned `.sharp_yuv(true)` default — measured
-            // +1.0..+1.8 zsim over standard conversion (4-6x zenyuv's
-            // Newton refinement) at +2-5% bytes, and 1.5x faster than
-            // libwebp's own SSE2 build; see
-            // `benchmarks/sharpyuv_port_2026-07-16.md`. A custom
-            // `sharp_yuv_config(..)` still selects zenyuv's converter below.
             if width >= 4 && height >= 4 {
-                crate::encoder::sharpyuv::convert_image_sharp_libwebp(
-                    data, color, width, height, stride,
+                crate::encoder::sharpyuv::convert_image_sharp_libwebp_strided_bytes(
+                    data,
+                    color,
+                    width,
+                    height,
+                    stride_bytes,
                 )
             } else {
-                // libwebp disables iterative conversion below
-                // kMinDimensionIterativeConversion (4) — standard path.
                 let prec = if params.cost_model == super::api::CostModel::StrictLibwebpParity {
                     crate::decoder::yuv::ChromaPrec::LibwebpExact
                 } else {
                     crate::decoder::yuv::ChromaPrec::TunedByteRound
                 };
-                crate::decoder::yuv::convert_image_yuv_fast(
-                    data, color, width, height, stride, prec,
+                crate::decoder::yuv::convert_image_yuv_fast_strided_bytes(
+                    data,
+                    color,
+                    width,
+                    height,
+                    stride_bytes,
+                    force_opaque,
+                    prec,
                 )
             }
         } else if let Some(sharp_cfg) = &params.sharp_yuv {
-            crate::decoder::yuv::convert_image_sharp_yuv_with_config(
-                data, color, width, height, stride, *sharp_cfg,
+            crate::decoder::yuv::convert_image_sharp_yuv_with_config_strided_bytes(
+                data,
+                color,
+                width,
+                height,
+                stride_bytes,
+                force_opaque,
+                *sharp_cfg,
             )
         } else {
             match color {
-                // zenyuv (SIMD Y) + libwebp-exact chroma at m1+ / parity.
-                // The tuned byte-rounded chroma survives only at m0: on the
-                // 15-image real-content corpus the libwebp-exact YUV_FIX+2
-                // chroma is a matched-zsim win at EVERY method (m1 -0.15%,
-                // m2 -0.30%, m4 -0.24%, m6 -0.04%; low-q m4 -0.68%), while at
-                // m0 it is neutral (0.9996) AND the byte-rounded path is what
-                // holds the synthetic gradient m0-q10 zensim floor (69.29 vs
-                // 70 with exact chroma). See
-                // benchmarks/rd_round3_2026-07-16.md.
                 PixelLayout::Rgb8 | PixelLayout::Rgba8 | PixelLayout::Bgr8 | PixelLayout::Bgra8 => {
                     let prec = if params.cost_model == super::api::CostModel::StrictLibwebpParity
                         || params.method >= 1
@@ -1346,12 +1345,22 @@ impl<'a> Vp8Encoder<'a> {
                     } else {
                         crate::decoder::yuv::ChromaPrec::TunedByteRound
                     };
-                    crate::decoder::yuv::convert_image_yuv_fast(
-                        data, color, width, height, stride, prec,
+                    crate::decoder::yuv::convert_image_yuv_fast_strided_bytes(
+                        data,
+                        color,
+                        width,
+                        height,
+                        stride_bytes,
+                        force_opaque,
+                        prec,
                     )
                 }
-                PixelLayout::L8 => convert_image_y::<1>(data, width, height, stride),
-                PixelLayout::La8 => convert_image_y::<2>(data, width, height, stride),
+                PixelLayout::L8 => {
+                    convert_image_y_strided_bytes::<1>(data, width, height, stride_bytes)
+                }
+                PixelLayout::La8 => {
+                    convert_image_y_strided_bytes::<2>(data, width, height, stride_bytes)
+                }
                 PixelLayout::Yuv420 | PixelLayout::Argb8 => unreachable!(),
             }
         };
@@ -1367,29 +1376,24 @@ impl<'a> Vp8Encoder<'a> {
             let w = usize::from(width);
             let h = usize::from(height);
             let min_size = if h > 0 {
-                stride * bpp * (h - 1) + w * bpp
+                stride_bytes * (h - 1) + w * bpp
             } else {
                 0
             };
             assert!(
                 data.len() >= min_size,
-                "buffer too small: got {}, need at least {} for {}x{} stride={} {:?}",
+                "buffer too small: got {}, need at least {} for {}x{} stride_bytes={} {:?}",
                 data.len(),
                 min_size,
                 w,
                 h,
-                stride,
+                stride_bytes,
                 color
             );
         }
 
-        // libwebp default (`exact=0`): after conversion, smoothen/flatten the
-        // Y/U/V under transparent alpha so invisible pixels compress to
-        // nothing (`WebPCleanupTransparentArea`, YUV flavor — run at the
-        // same point in the flow as libwebp's lossy encode). `exact(true)`
-        // opts out. The ALPH plane reads the ORIGINAL data; alpha is
-        // untouched here.
-        if !params.exact
+        if !force_opaque
+            && !params.exact
             && matches!(
                 color,
                 PixelLayout::Rgba8 | PixelLayout::Bgra8 | PixelLayout::La8
@@ -1404,44 +1408,18 @@ impl<'a> Vp8Encoder<'a> {
             let h = usize::from(height);
             let alpha_plane: alloc::vec::Vec<u8> = (0..h)
                 .flat_map(|y| {
-                    let row = y * stride * bpp;
+                    let row = y * stride_bytes;
                     data[row..row + w * bpp].chunks_exact(bpp).map(|p| p[a_off])
                 })
                 .collect();
-            if alpha_plane.contains(&0) {
-                let y_stride = usize::from(width.div_ceil(16)) * 16;
-                let uv_stride = usize::from(width.div_ceil(16)) * 8;
-                Self::cleanup_transparent_area_yuv(
-                    &alpha_plane,
-                    w,
-                    &mut y_bytes,
-                    y_stride,
-                    &mut u_bytes,
-                    &mut v_bytes,
-                    uv_stride,
-                    w,
-                    h,
-                );
-                // The MB-alignment padding was replicated from the
-                // PRE-cleanup edges; refresh it so padded columns/rows
-                // extend the cleaned pixels (libwebp replicates from its
-                // tight planes at import time, i.e. post-cleanup).
-                let repad = |plane: &mut [u8], tw: usize, th: usize, pw: usize| {
-                    for y in 0..th {
-                        let last = plane[y * pw + tw - 1];
-                        plane[y * pw + tw..(y + 1) * pw].fill(last);
-                    }
-                    let (filled, rest) = plane.split_at_mut(th * pw);
-                    let last_row = &filled[(th - 1) * pw..];
-                    for chunk in rest.chunks_exact_mut(pw) {
-                        chunk.copy_from_slice(last_row);
-                    }
-                };
-                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-                repad(&mut y_bytes, w, h, y_stride);
-                repad(&mut u_bytes, cw, ch, uv_stride);
-                repad(&mut v_bytes, cw, ch, uv_stride);
-            }
+            Self::cleanup_transparent_and_repad(
+                &alpha_plane,
+                &mut y_bytes,
+                &mut u_bytes,
+                &mut v_bytes,
+                w,
+                h,
+            );
         }
 
         // ZYUVDUMP=<path>: dump the tight Y/U/V region of the encoder input
@@ -1477,18 +1455,38 @@ impl<'a> Vp8Encoder<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn encode_image(
-        &mut self,
-        data: &[u8],
-        color: PixelLayout,
-        width: u16,
-        height: u16,
-        stride: usize,
-        params: &super::api::EncoderParams,
-        stop: &dyn enough::Stop,
-        progress: &dyn super::api::EncodeProgress,
-    ) -> super::api::EncodeResult<super::api::EncodeStats> {
+    fn cleanup_transparent_and_repad(
+        alpha_plane: &[u8],
+        y_bytes: &mut [u8],
+        u_bytes: &mut [u8],
+        v_bytes: &mut [u8],
+        w: usize,
+        h: usize,
+    ) {
+        if !alpha_plane.contains(&0) {
+            return;
+        }
+        let y_stride = w.div_ceil(16) * 16;
+        let uv_stride = w.div_ceil(16) * 8;
+        Self::cleanup_transparent_area_yuv(
+            alpha_plane,
+            w,
+            y_bytes,
+            y_stride,
+            u_bytes,
+            v_bytes,
+            uv_stride,
+            w,
+            h,
+        );
+        // The MB-alignment padding was replicated from the
+        // PRE-cleanup edges; refresh it so padded columns/rows
+        // extend the cleaned pixels (libwebp replicates from its
+        // tight planes at import time, i.e. post-cleanup).
+        crate::decoder::yuv::pad_yuv_mb_edges(y_bytes, u_bytes, v_bytes, w, h);
+    }
+
+    fn apply_encoder_params(&mut self, params: &super::api::EncoderParams) {
         // Store method and configure features based on it
         self.method = params.method.min(6); // Clamp to 0-6
         // Method feature mapping (aligned with libwebp):
@@ -1502,20 +1500,9 @@ impl<'a> Vp8Encoder<'a> {
         self.sns_strength = params.sns_strength.min(100);
         self.smooth_segment_map = params.smooth_segment_map;
         self.cost_model = params.cost_model;
-        // libwebp allocates the chroma error-diffusion buffers only when
-        // `quality <= ERROR_DIFFUSION_QUALITY (98)` (`webp_enc.c:167`) — at
-        // q99/q100 `top_derr == NULL` and `CorrectDCValues` never runs, so
-        // parity must disable diffusion there (traced at q99 m4: zen's H/TM
-        // UV candidates carried diffused DCs, libwebp's didn't, flipping ~14%
-        // of UV picks). The tuned default keeps diffusion at every quality:
-        // at q99+ the DC errors it shapes are ±1-2 steps and the effect is
-        // noise-level, so switching tuned off up there is not worth a bytes
-        // change without a measured win. (#38)
         self.do_error_diffusion = params.lossy_quality <= 98
             || self.cost_model != super::api::CostModel::StrictLibwebpParity;
         self.multi_pass_stats = params.multi_pass_stats;
-        // Mirrors libwebp's `enc->do_search = (config->target_size > 0 ||
-        // config->target_PSNR > 0)` (`webp_enc.c:118`).
         self.do_search = params.target_size > 0 || params.target_psnr > 0.0;
         self.segment_quant_overrides = params.segment_quant_overrides;
         self.filter_strength = params.filter_strength.min(100);
@@ -1523,9 +1510,64 @@ impl<'a> Vp8Encoder<'a> {
         self.num_segments = params.num_segments.clamp(1, 4);
         self.preset = params.preset;
         self.partition_limit = params.partition_limit.unwrap_or(0).min(100);
-        self.prepare_input_for_encoding(data, color, width, height, stride, params)
-            .at()?;
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn encode_image(
+        &mut self,
+        data: &[u8],
+        color: PixelLayout,
+        width: u16,
+        height: u16,
+        stride_bytes: usize,
+        force_opaque: bool,
+        params: &super::api::EncoderParams,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<super::api::EncodeStats> {
+        self.apply_encoder_params(params);
+        self.prepare_input_for_encoding(
+            data,
+            color,
+            width,
+            height,
+            stride_bytes,
+            force_opaque,
+            params,
+        )
+        .at()?;
+        self.encode_loaded_frame(stop, progress)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_prepared_yuv(
+        &mut self,
+        y_bytes: Vec<u8>,
+        u_bytes: Vec<u8>,
+        v_bytes: Vec<u8>,
+        width: u16,
+        height: u16,
+        params: &super::api::EncoderParams,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<super::api::EncodeStats> {
+        self.apply_encoder_params(params);
+        self.setup_encoding(
+            params.lossy_quality,
+            width,
+            height,
+            y_bytes,
+            u_bytes,
+            v_bytes,
+        );
+        self.encode_loaded_frame(stop, progress)
+    }
+
+    fn encode_loaded_frame(
+        &mut self,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<super::api::EncodeStats> {
         // Calculate initial level costs for mode selection and trellis
         if self.level_costs.is_dirty() {
             self.level_costs.calculate(&self.token_probs);
@@ -3061,8 +3103,35 @@ pub(crate) fn encode_frame_lossy(
     data: &[u8],
     width: u32,
     height: u32,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
+    params: &super::api::EncoderParams,
+    stop: &dyn enough::Stop,
+    progress: &dyn super::api::EncodeProgress,
+) -> super::api::EncodeResult<super::api::EncodeStats> {
+    encode_frame_lossy_with_opaque(
+        writer,
+        data,
+        width,
+        height,
+        stride_bytes,
+        color,
+        false,
+        params,
+        stop,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_frame_lossy_with_opaque(
+    writer: &mut Vec<u8>,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    color: PixelLayout,
+    force_opaque: bool,
     params: &super::api::EncoderParams,
     stop: &dyn enough::Stop,
     progress: &dyn super::api::EncodeProgress,
@@ -3075,30 +3144,230 @@ pub(crate) fn encode_frame_lossy(
         .try_into()
         .map_err(|_| at!(EncodeError::InvalidDimensions))?;
 
-    // When the `analyzer` feature is on and the user picked Auto, run
-    // the shared zenanalyze scanner up front and bake the resolved
-    // tuning into params. This lets the inner encoder skip its homegrown
-    // alpha-histogram heuristic. With `analyzer` off, this is a no-op
-    // and the inner heuristic runs unchanged.
     let resolved_params =
-        resolve_auto_preset_via_analyzer(params, data, width, height, stride, color);
+        resolve_auto_preset_via_analyzer(params, data, width, height, stride_bytes, color);
     let params_eff = resolved_params.as_ref().unwrap_or(params);
 
-    // Quality search: if target_size or target_psnr is set, iterate quality to converge
     if params_eff.target_size > 0 {
         Ok(encode_with_quality_search(
-            writer, data, width_u16, height_u16, stride, color, params_eff, stop, progress,
+            writer,
+            data,
+            width_u16,
+            height_u16,
+            stride_bytes,
+            color,
+            force_opaque,
+            params_eff,
+            stop,
+            progress,
         )?)
     } else if params_eff.target_psnr > 0.0 {
         Ok(encode_with_psnr_search(
-            writer, data, width_u16, height_u16, stride, color, params_eff, stop, progress,
+            writer,
+            data,
+            width_u16,
+            height_u16,
+            stride_bytes,
+            color,
+            force_opaque,
+            params_eff,
+            stop,
+            progress,
         )?)
     } else {
-        // Single encoding at specified quality, with automatic partition limit retry
         encode_with_partition_retry(
-            writer, data, width_u16, height_u16, stride, color, params_eff, stop, progress,
+            writer,
+            data,
+            width_u16,
+            height_u16,
+            stride_bytes,
+            color,
+            force_opaque,
+            params_eff,
+            stop,
+            progress,
         )
     }
+}
+
+/// Encode pre-built macroblock-aligned YUV 4:2:0 planes directly as a VP8 frame.
+///
+/// Applies transparent-area YUV cleanup + MB-edge repadding when `!params.exact`
+/// and `alpha_plane` contains zeros, then runs the full VP8 pipeline (including
+/// partition retry, `target_size`, and `target_psnr`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_frame_lossy_yuv(
+    writer: &mut Vec<u8>,
+    mut y_bytes: Vec<u8>,
+    mut u_bytes: Vec<u8>,
+    mut v_bytes: Vec<u8>,
+    alpha_plane: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    params: &super::api::EncoderParams,
+    stop: &dyn enough::Stop,
+    progress: &dyn super::api::EncodeProgress,
+) -> super::api::EncodeResult<super::api::EncodeStats> {
+    super::api::validate_frame_dimensions(width, height, true).at()?;
+    let width_u16: u16 = width
+        .try_into()
+        .map_err(|_| at!(EncodeError::InvalidDimensions))?;
+    let height_u16: u16 = height
+        .try_into()
+        .map_err(|_| at!(EncodeError::InvalidDimensions))?;
+
+    if !params.exact
+        && let Some(alpha) = alpha_plane
+    {
+        Vp8Encoder::cleanup_transparent_and_repad(
+            alpha,
+            &mut y_bytes,
+            &mut u_bytes,
+            &mut v_bytes,
+            width as usize,
+            height as usize,
+        );
+    }
+
+    if params.target_size > 0 {
+        let mut pass_stats =
+            PassStats::new_for_size(params.target_size, params.lossy_quality, 1, 100);
+        let max_passes = (params.method + 3).max(6) as usize;
+        let mut best_output: Option<Vec<u8>> = None;
+        let mut best_enc_stats = super::api::EncodeStats::default();
+        let mut best_diff = f64::MAX;
+
+        for pass in 0..max_passes {
+            stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+            let mut trial_buffer = Vec::new();
+            let mut trial_encoder = Vp8Encoder::new(&mut trial_buffer);
+            let mut trial_params = params.clone();
+            trial_params.lossy_quality = libm::roundf(pass_stats.q).clamp(0.0, 100.0) as u8;
+            let enc_stats = trial_encoder.encode_prepared_yuv(
+                y_bytes.clone(),
+                u_bytes.clone(),
+                v_bytes.clone(),
+                width_u16,
+                height_u16,
+                &trial_params,
+                stop,
+                progress,
+            )?;
+            let output_size = trial_buffer.len() as f64;
+            pass_stats.value = output_size;
+            let diff = (output_size - pass_stats.target).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_enc_stats = enc_stats;
+                best_output = Some(trial_buffer);
+            }
+            if pass + 1 >= max_passes || pass_stats.is_converged() {
+                break;
+            }
+            pass_stats.compute_next_q();
+        }
+        if let Some(output) = best_output {
+            writer.extend_from_slice(&output);
+        }
+        return Ok(best_enc_stats);
+    }
+
+    if params.target_psnr > 0.0 {
+        let mut pass_stats =
+            PassStats::new_for_psnr(params.target_psnr, params.lossy_quality, 1, 100);
+        let max_passes = (params.method + 3).max(6) as usize;
+        let mut best_output: Option<Vec<u8>> = None;
+        let mut best_enc_stats = super::api::EncodeStats::default();
+        let mut best_diff = f64::MAX;
+
+        for pass in 0..max_passes {
+            stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+            let mut trial_buffer = Vec::new();
+            let mut trial_encoder = Vp8Encoder::new(&mut trial_buffer);
+            let mut trial_params = params.clone();
+            trial_params.lossy_quality = libm::roundf(pass_stats.q).clamp(0.0, 100.0) as u8;
+            let enc_stats = trial_encoder.encode_prepared_yuv(
+                y_bytes.clone(),
+                u_bytes.clone(),
+                v_bytes.clone(),
+                width_u16,
+                height_u16,
+                &trial_params,
+                stop,
+                progress,
+            )?;
+            let psnr_value = f64::from(enc_stats.psnr[3]);
+            pass_stats.value = psnr_value;
+            let diff = (psnr_value - pass_stats.target).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_enc_stats = enc_stats;
+                best_output = Some(trial_buffer);
+            }
+            if pass + 1 >= max_passes || pass_stats.is_converged() {
+                break;
+            }
+            pass_stats.compute_next_q();
+        }
+        if let Some(output) = best_output {
+            writer.extend_from_slice(&output);
+        }
+        return Ok(best_enc_stats);
+    }
+
+    if params.partition_limit.is_some() {
+        let mut vp8_encoder = Vp8Encoder::new(writer);
+        return vp8_encoder.encode_prepared_yuv(
+            y_bytes, u_bytes, v_bytes, width_u16, height_u16, params, stop, progress,
+        );
+    }
+
+    // Automatic partition-limit escalation: move planes into trial 0 without
+    // cloning, and recover them from `vp8_encoder.frame` if partition 0
+    // overflows so retries also avoid cloning!
+    const RETRY_LIMITS: [u8; 4] = [0, 40, 70, 100];
+    let mut last_overflow = None;
+    for &limit in &RETRY_LIMITS {
+        stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+
+        let mut trial_buf = Vec::new();
+        let mut trial_params = params.clone();
+        trial_params.partition_limit = Some(limit);
+
+        let mut vp8_encoder = Vp8Encoder::new(&mut trial_buf);
+        match vp8_encoder.encode_prepared_yuv(
+            y_bytes,
+            u_bytes,
+            v_bytes,
+            width_u16,
+            height_u16,
+            &trial_params,
+            stop,
+            progress,
+        ) {
+            Ok(stats) => {
+                writer.extend_from_slice(&trial_buf);
+                return Ok(stats);
+            }
+            Err(e)
+                if matches!(e.error(), EncodeError::Partition0Overflow { .. }) && limit < 100 =>
+            {
+                y_bytes = core::mem::take(&mut vp8_encoder.frame.ybuf);
+                u_bytes = core::mem::take(&mut vp8_encoder.frame.ubuf);
+                v_bytes = core::mem::take(&mut vp8_encoder.frame.vbuf);
+                last_overflow = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(last_overflow.unwrap_or_else(|| {
+        at!(EncodeError::Partition0Overflow {
+            size: 0,
+            max: (1 << 19) - 1,
+        })
+    }))
 }
 
 /// When the `analyzer` feature is on and `params.preset == Auto`,
@@ -3114,7 +3383,7 @@ fn resolve_auto_preset_via_analyzer(
     data: &[u8],
     width: u32,
     height: u32,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
 ) -> Option<super::api::EncoderParams> {
     use crate::encoder::analysis::{
@@ -3123,23 +3392,15 @@ fn resolve_auto_preset_via_analyzer(
     if params.preset != super::api::Preset::Auto {
         return None;
     }
-    // Only apply when the user did NOT explicitly override these knobs;
-    // their config_to_params lowering doesn't preserve "explicit vs
-    // preset-default", so this is best-effort: we always set the four
-    // tuning fields when running on an Auto preset.
-    //
-    // The bucket-table path only needs the `ImageContentType`, so use the
-    // plain classifier entry (the `_diag` variant's raw zenanalyze signals
-    // were only consumed by the removed feature-gated v0.1 MLP picker).
     let bucket = match color {
-        PixelLayout::Rgb8 if stride == width as usize => {
+        PixelLayout::Rgb8 if stride_bytes == (width as usize) * 3 => {
             let n = (width as usize) * (height as usize) * 3;
             if data.len() < n {
                 return None;
             }
             classify_image_type_rgb8(&data[..n], width, height)
         }
-        PixelLayout::Rgba8 if stride == width as usize => {
+        PixelLayout::Rgba8 if stride_bytes == (width as usize) * 4 => {
             let n = (width as usize) * (height as usize) * 4;
             if data.len() < n {
                 return None;
@@ -3150,17 +3411,12 @@ fn resolve_auto_preset_via_analyzer(
         _ => return None,
     };
 
-    // Bucket-table tuning: map the `ImageContentType` to the
-    // (sns, filter, sharpness, segments) tuple. (The former feature-gated
-    // v0.1 MLP picker override that sat here was removed — it was a
-    // pre-A research spike with no A-era retrain.)
     let (preset, (sns, filter, sharp, segs)) = analyzer_preset_tuning(bucket);
     let mut p = params.clone();
     p.sns_strength = sns;
     p.filter_strength = filter;
     p.filter_sharpness = sharp;
     p.num_segments = segs;
-    // A concrete preset keeps the inner classifier from running again.
     p.preset = preset;
     Some(p)
 }
@@ -3171,7 +3427,7 @@ fn resolve_auto_preset_via_analyzer(
     _data: &[u8],
     _width: u32,
     _height: u32,
-    _stride: usize,
+    _stride_bytes: usize,
     _color: PixelLayout,
 ) -> Option<super::api::EncoderParams> {
     None
@@ -3185,8 +3441,9 @@ fn encode_with_partition_retry(
     data: &[u8],
     width: u16,
     height: u16,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
+    force_opaque: bool,
     params: &super::api::EncoderParams,
     stop: &dyn enough::Stop,
     progress: &dyn super::api::EncodeProgress,
@@ -3194,8 +3451,17 @@ fn encode_with_partition_retry(
     // If the user set an explicit partition_limit, use it as-is (no retry).
     if params.partition_limit.is_some() {
         let mut vp8_encoder = Vp8Encoder::new(writer);
-        return vp8_encoder
-            .encode_image(data, color, width, height, stride, params, stop, progress);
+        return vp8_encoder.encode_image(
+            data,
+            color,
+            width,
+            height,
+            stride_bytes,
+            force_opaque,
+            params,
+            stop,
+            progress,
+        );
     }
 
     // Automatic mode: try encoding, retry with increasing partition_limit on overflow.
@@ -3216,7 +3482,8 @@ fn encode_with_partition_retry(
             color,
             width,
             height,
-            stride,
+            stride_bytes,
+            force_opaque,
             &trial_params,
             stop,
             progress,
@@ -3244,18 +3511,6 @@ fn encode_with_partition_retry(
     }))
 }
 
-/// Encode a single lossy frame and return the resulting bytes alongside
-/// the encoder's per-MB segment_map and grid dimensions. Used by the
-/// `target-zensim` closed-loop iteration to make per-segment correction
-/// decisions against the encoder's real k-means assignment.
-///
-/// Mirrors [`encode_frame_lossy`] (with partition-retry) but routes through
-/// a path that retains access to the [`Vp8Encoder`] after `encode_image` so
-/// the segment_map can be taken out. The on-wire bytes are byte-identical
-/// to `encode_frame_lossy` for the same inputs.
-///
-/// Caller is responsible for skipping target_size / target_psnr / target_zensim
-/// recursion on the params (the iteration loop already does this).
 #[cfg(feature = "target-zensim")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_frame_lossy_with_diagnostics(
@@ -3263,7 +3518,7 @@ pub(crate) fn encode_frame_lossy_with_diagnostics(
     data: &[u8],
     width: u32,
     height: u32,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
     params: &super::api::EncoderParams,
     stop: &dyn enough::Stop,
@@ -3277,19 +3532,22 @@ pub(crate) fn encode_frame_lossy_with_diagnostics(
         .try_into()
         .map_err(|_| at!(EncodeError::InvalidDimensions))?;
 
-    // Pre-resolve Auto preset via zenanalyze when the `analyzer`
-    // feature is on. See `resolve_auto_preset_via_analyzer`.
     let resolved_params =
-        resolve_auto_preset_via_analyzer(params, data, width, height, stride, color);
+        resolve_auto_preset_via_analyzer(params, data, width, height, stride_bytes, color);
     let params = resolved_params.as_ref().unwrap_or(params);
 
-    // Same partition-retry semantics as `encode_with_partition_retry`,
-    // but we hold onto the Vp8Encoder so we can take its segment_map out
-    // after a successful encode.
     if params.partition_limit.is_some() {
         let mut vp8_encoder = Vp8Encoder::new(writer);
         let stats = vp8_encoder.encode_image(
-            data, color, width_u16, height_u16, stride, params, stop, progress,
+            data,
+            color,
+            width_u16,
+            height_u16,
+            stride_bytes,
+            false,
+            params,
+            stop,
+            progress,
         )?;
         let diag = vp8_encoder.into_diagnostics();
         return Ok((stats, diag));
@@ -3310,7 +3568,8 @@ pub(crate) fn encode_frame_lossy_with_diagnostics(
             color,
             width_u16,
             height_u16,
-            stride,
+            stride_bytes,
+            false,
             &trial_params,
             stop,
             progress,
@@ -3330,7 +3589,6 @@ pub(crate) fn encode_frame_lossy_with_diagnostics(
         }
     }
 
-    // All retry limits exhausted — return the last overflow error (trace preserved).
     Err(last_overflow.unwrap_or_else(|| {
         at!(EncodeError::Partition0Overflow {
             size: 0,
@@ -3347,8 +3605,9 @@ fn encode_with_quality_search(
     data: &[u8],
     width: u16,
     height: u16,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
+    force_opaque: bool,
     params: &super::api::EncoderParams,
     stop: &dyn enough::Stop,
     progress: &dyn super::api::EncodeProgress,
@@ -3380,7 +3639,8 @@ fn encode_with_quality_search(
             color,
             width,
             height,
-            stride,
+            stride_bytes,
+            force_opaque,
             &trial_params,
             stop,
             progress,
@@ -3424,8 +3684,9 @@ fn encode_with_psnr_search(
     data: &[u8],
     width: u16,
     height: u16,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
+    force_opaque: bool,
     params: &super::api::EncoderParams,
     stop: &dyn enough::Stop,
     progress: &dyn super::api::EncodeProgress,
@@ -3451,7 +3712,8 @@ fn encode_with_psnr_search(
             color,
             width,
             height,
-            stride,
+            stride_bytes,
+            force_opaque,
             &trial_params,
             stop,
             progress,

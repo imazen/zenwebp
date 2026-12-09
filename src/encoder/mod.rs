@@ -74,7 +74,7 @@ pub use api::{
     CostModel, EncodeError, EncodeProgress, EncodeRequest, EncodeResult, EncodeStats,
     ImageMetadata, NoProgress, PixelLayout, Preset,
 };
-pub(crate) use api::{alpha_is_opaque, validate_frame_dimensions};
+pub(crate) use api::{alloc_failed_error, alpha_is_opaque, validate_frame_dimensions};
 pub use config::{EncoderConfig, LosslessConfig, LossyConfig};
 #[cfg(feature = "__expert")]
 pub use config::{InternalParams, SharpYuvSetting};
@@ -86,7 +86,9 @@ pub use zensim_target::{AblationToggles, set_toggles as set_ablation_toggles};
 pub use zensim_target::{ZensimEncodeMetrics, ZensimTarget};
 
 // Crate-internal re-exports for mux module
-pub(crate) use api::{chunk_size, encode_alpha_lossless, encode_frame_lossless, write_chunk};
+pub(crate) use api::{
+    WebPEncoder, chunk_size, encode_alpha_lossless, encode_frame_lossless, write_chunk,
+};
 pub(crate) use vec_writer::VecWriter;
 
 /// #38 alpha-parity diagnostics surface for `dev/alphadiff.rs`.

@@ -39,6 +39,9 @@ pub(crate) enum InternalDecodeError {
     MemoryLimitExceeded = 8,
     /// A cooperative stop token reported [`enough::StopReason::TimedOut`]
     TimedOut = 9,
+    /// A streaming strip callback asked the decoder to abort early (caller
+    /// holds the underlying error).
+    SinkAborted = 10,
 }
 
 impl From<InternalDecodeError> for DecodeError {
@@ -65,6 +68,9 @@ impl From<InternalDecodeError> for DecodeError {
             InternalDecodeError::Cancelled => DecodeError::Cancelled(enough::StopReason::Cancelled),
             InternalDecodeError::TimedOut => DecodeError::Cancelled(enough::StopReason::TimedOut),
             InternalDecodeError::MemoryLimitExceeded => DecodeError::MemoryLimitExceeded,
+            InternalDecodeError::SinkAborted => {
+                DecodeError::InvalidParameter("decode sink aborted".into())
+            }
         }
     }
 }

@@ -11,7 +11,7 @@ mod huffman;
 mod internal_error;
 mod limits;
 mod loop_filter;
-mod lossless;
+pub(crate) mod lossless;
 /// Dev-only public exposure for per-tier benchmarking. NOT public API.
 ///
 /// `missing_docs` is allowed here because the gate surfaces pre-existing

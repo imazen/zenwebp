@@ -207,6 +207,36 @@ impl NativeAnimationFrameDecoder {
         Ok(())
     }
 
+    #[inline]
+    fn can_borrow_canvas_directly(&self) -> bool {
+        self.native_spec.layout() == self.frame_spec.layout() && self.orientation.is_identity()
+    }
+
+    /// Decode next frame directly inside `self.decoder`'s composited canvas
+    /// without copying into `self.frame_buf`.
+    fn decode_next_in_place(
+        &mut self,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<bool, At<DecodeError>> {
+        let result = self.decoder.with_dependent_mut(|_, anim| {
+            let Some(frame) = anim
+                .decode_next_with_pulse(pulse)
+                .at_named("decode WebP animation frame")?
+            else {
+                return Ok(None);
+            };
+            Ok::<_, At<DecodeError>>(Some(frame.duration_ms))
+        })?;
+
+        match result {
+            Some(duration_ms) => {
+                self.current_duration_ms = duration_ms;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Decode next frame into `self.frame_buf` (zero-alloc: reuses buffer).
     /// Returns `true` if a frame was decoded, `false` if no more frames.
     fn decode_next_into_buf(
@@ -339,6 +369,7 @@ impl NativeAnimationFrameDecoder {
     fn advance(
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
+        copy_to_frame_buf: bool,
     ) -> Result<Option<u32>, At<DecodeError>> {
         if self.failed {
             return Err(at!(DecodeError::InvalidParameter(
@@ -358,7 +389,12 @@ impl NativeAnimationFrameDecoder {
         let result = (|| {
             enough::Stop::check(&ctl).map_err(|e| at!(DecodeError::from(e)))?;
             self.skip_to_start(&ctl).at()?;
-            if !self.decode_next_into_buf(&ctl)? {
+            let decoded = if copy_to_frame_buf {
+                self.decode_next_into_buf(&ctl)?
+            } else {
+                self.decode_next_in_place(&ctl)?
+            };
+            if !decoded {
                 return Ok(None);
             }
             let index = self.next_frame_index;
@@ -395,20 +431,26 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<AnimationFrame<'_>>, At<zencodec::CodecError>> {
-        let Some(idx) = self.advance(pulse).at().map_err(zencodec::CodecError::of)? else {
+        let borrow_direct = self.can_borrow_canvas_directly();
+        let Some(idx) = self
+            .advance(pulse, !borrow_direct)
+            .at()
+            .map_err(zencodec::CodecError::of)?
+        else {
             return Ok(None);
         };
 
-        let slice = PixelView::from_bytes(
-            &self.frame_buf,
-            self.info.width,
-            self.info.height,
-            &self.frame_spec,
-        )
-        .map_err(decode_buffer_error)
-        .at()
-        .map_err(zencodec::CodecError::of)?
-        .with_origin(&self.origin);
+        let bytes = if borrow_direct {
+            self.decoder.borrow_dependent().current_frame_data()
+        } else {
+            &self.frame_buf
+        };
+        let slice =
+            PixelView::from_bytes(bytes, self.info.width, self.info.height, &self.frame_spec)
+                .map_err(decode_buffer_error)
+                .at()
+                .map_err(zencodec::CodecError::of)?
+                .with_origin(&self.origin);
         Ok(Some(AnimationFrame::new(
             slice,
             self.current_duration_ms,
@@ -420,7 +462,11 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<OwnedAnimationFrame>, At<zencodec::CodecError>> {
-        let Some(idx) = self.advance(pulse).at().map_err(zencodec::CodecError::of)? else {
+        let Some(idx) = self
+            .advance(pulse, true)
+            .at()
+            .map_err(zencodec::CodecError::of)?
+        else {
             return Ok(None);
         };
 

@@ -538,3 +538,7 @@ path = "dev/decode_parity_dump.rs"
 [[bench]]
 name = "animation_contract_perf"
 harness = false
+
+[[bench]]
+name = "streaming_zenbench"
+harness = false

@@ -6,10 +6,10 @@ use alloc::vec::Vec;
 use whereat::{At, ResultAtExt, at};
 use zencodec::ImageInfo;
 use zencodec::decode::DecodeOutput;
-use zenpixels::{ChannelOrder, PixelBuf, PixelFormat, PixelView};
+use zenpixels::{PixelBuf, PixelFormat, PixelView};
 
-use super::color::decode_color_error;
 use crate::DecodeError;
+use crate::decoder::vp8v2::OutputFormat;
 
 // ── Streaming Decoder ─────────────────────────────────────────────────────
 
@@ -32,23 +32,26 @@ pub(super) struct FullImageStream {
 }
 
 impl WebpStreamingDecoder {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         vp8_data: &[u8],
         alpha_plane: Option<Vec<u8>>,
-        bpp: usize,
-        preferred: &[PixelFormat],
+        output_format: OutputFormat,
+        descriptor: PixelFormat,
         info: ImageInfo,
         dither_strength: u8,
-        alloc_pref: crate::decoder::alloc_util::AllocPreference,
+        limits: &crate::Limits,
+        pulse: Option<how_far::SharedPulse>,
     ) -> Result<Self, At<DecodeError>> {
         Vp8StreamingDecoder::new(
             vp8_data,
             alpha_plane,
-            bpp,
-            preferred,
+            output_format,
+            descriptor,
             info,
             dither_strength,
-            alloc_pref,
+            limits,
+            pulse,
         )
         .map(|native| Self {
             inner: WebpStreamingInner::Native(alloc::boxed::Box::new(native)),
@@ -63,20 +66,6 @@ impl WebpStreamingDecoder {
                 info: details.info,
                 emitted: false,
             })),
-        }
-    }
-
-    pub(super) fn dimensions(&self) -> (u32, u32) {
-        match &self.inner {
-            WebpStreamingInner::Native(s) => (s.width, s.height),
-            WebpStreamingInner::Full(full) => (full.pixels.width(), full.pixels.height()),
-        }
-    }
-
-    pub(super) fn descriptor(&self) -> &PixelFormat {
-        match &self.inner {
-            WebpStreamingInner::Native(s) => &s.descriptor,
-            WebpStreamingInner::Full(full) => full.pixels.format(),
         }
     }
 }
@@ -108,7 +97,7 @@ impl zencodec::decode::StreamingDecode for WebpStreamingDecoder {
 pub(super) struct Vp8StreamingDecoder {
     /// VP8 decoder context (owns row cache and decode state).
     ctx: crate::decoder::vp8v2::DecoderContext,
-    /// Reusable strip buffer for RGB/RGBA output.
+    /// Reusable strip buffer for RGB/RGBA/BGRA output.
     strip_buf: Vec<u8>,
     /// Current MB row index (0-based, incremented after each next_batch).
     current_mby: usize,
@@ -118,8 +107,8 @@ pub(super) struct Vp8StreamingDecoder {
     width: u32,
     /// Visible pixel height.
     height: u32,
-    /// Bytes per pixel (3 for RGB, 4 for RGBA).
-    bpp: usize,
+    /// Direct VP8 output pixel format (eliminates post-decode channel swizzles).
+    output_format: OutputFormat,
     /// Pixel descriptor for the output.
     descriptor: PixelFormat,
     /// Image info for the trait.
@@ -127,81 +116,80 @@ pub(super) struct Vp8StreamingDecoder {
     origin: zenpixels::ColorOrigin,
     /// Decoded alpha plane (if VP8X with alpha). Applied per-strip.
     alpha_plane: Option<Vec<u8>>,
+    /// Cooperative cancellation and row progress reporting.
+    pulse: Option<how_far::SharedPulse>,
 }
 
 impl Vp8StreamingDecoder {
     /// Construct a streaming decoder from parsed VP8 data.
     ///
     /// `vp8_data` is the raw VP8 bitstream (after container parsing).
-    /// `alpha_data` is the optional alpha chunk (already decompressed into a plane).
+    /// `alpha_plane` is the optional unfiltered alpha plane (`width * height` bytes).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         vp8_data: &[u8],
         alpha_plane: Option<Vec<u8>>,
-        bpp: usize,
-        preferred: &[PixelFormat],
+        output_format: OutputFormat,
+        descriptor: PixelFormat,
         info: ImageInfo,
         dither_strength: u8,
-        alloc_pref: crate::decoder::alloc_util::AllocPreference,
+        limits: &crate::Limits,
+        pulse: Option<how_far::SharedPulse>,
     ) -> Result<Self, At<DecodeError>> {
         let mut ctx =
             crate::decoder::vp8v2::DecoderContext::new().with_dithering_strength(dither_strength);
         // Set the allocation-fallibility policy BEFORE `read_frame_header`,
         // which triggers `ensure_capacity` (the untrusted-sized VP8 row cache).
-        ctx.set_alloc_pref(alloc_pref);
+        ctx.set_alloc_pref(limits.alloc_pref);
         ctx.read_frame_header(vp8_data).at()?;
 
         let width = ctx.width();
         let height = ctx.height();
+        if u32::from(width) != info.width || u32::from(height) != info.height {
+            return Err(at!(DecodeError::InvalidParameter(
+                "VP8 frame dimensions do not match container header".into(),
+            )));
+        }
         let mbheight = usize::from(ctx.mbheight());
         let extra_y_rows = ctx.extra_y_rows();
 
         // Check that extra_y_rows >= 2 for streaming (fancy upsampling)
         if extra_y_rows < 2 {
-            // Fallback: for no-filter case, streaming is not supported.
-            // This is extremely rare (very high quality / filter disabled).
             return Err(at!(DecodeError::UnsupportedFeature(
                 "streaming decode requires filter (extra_y_rows >= 2)".into(),
             )));
         }
 
-        ctx.init_streaming_uv_buffers();
-
-        // Determine output format
-        let has_alpha = alpha_plane.is_some();
-        let effective_bpp = if has_alpha { 4 } else { bpp };
-        let mut descriptor = if has_alpha || effective_bpp == 4 {
-            PixelFormat::RGBA8_SRGB
-        } else {
-            PixelFormat::RGB8_SRGB
-        };
-
-        // Apply BGRA negotiation
-        if !preferred.is_empty()
-            && preferred.contains(&PixelFormat::BGRA8_SRGB)
-            && descriptor == PixelFormat::RGBA8_SRGB
-        {
-            descriptor = PixelFormat::BGRA8_SRGB;
-        }
-
-        descriptor = zencodec::helpers::pixel_format_for_decoded_pixels(
-            descriptor.layout(),
-            &info.source_color,
-            None,
-        )
-        .map_err(decode_color_error)?;
-
+        let effective_bpp = output_format.bpp();
         // Max strip rows: last MB row may emit extra_y_rows + 16 rows.
         // For the first row of a single-row image, it's 16.
         let max_strip_rows = if mbheight == 1 { 16 } else { extra_y_rows + 16 };
-        // One strip's worth of output, sized from the (untrusted) header width →
-        // fallible by default. Guard the size against overflow from malicious
-        // dimensions before allocating.
         let strip_buf_size = usize::from(width)
             .checked_mul(max_strip_rows)
             .and_then(|n| n.checked_mul(effective_bpp))
             .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        let strip_buf = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, true, strip_buf_size)
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+
+        let alpha_bytes = alpha_plane.as_ref().map_or(0, Vec::len);
+        let row_cache_bytes = usize::from(width).div_ceil(16) * 16 * (extra_y_rows + 16) * 3 / 2;
+        limits
+            .check_memory(
+                strip_buf_size
+                    .saturating_add(alpha_bytes)
+                    .saturating_add(row_cache_bytes),
+            )
+            .at()?;
+
+        ctx.init_streaming_uv_buffers();
+
+        let strip_buf =
+            crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, strip_buf_size)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+
+        if let Some(ref p) = pulse
+            && how_far::Report::may_report(p)
+        {
+            crate::pulse::declare_total(p, u64::from(height));
+        }
 
         Ok(Self {
             ctx,
@@ -210,11 +198,12 @@ impl Vp8StreamingDecoder {
             mbheight,
             width: u32::from(width),
             height: u32::from(height),
-            bpp: effective_bpp,
+            output_format,
             descriptor,
             origin: info.source_color.color_origin(),
             info: Arc::new(info),
             alpha_plane,
+            pulse,
         })
     }
 }
@@ -227,10 +216,19 @@ impl zencodec::decode::StreamingDecode for Vp8StreamingDecoder {
             return Ok(None);
         }
 
+        if let Some(ref p) = self.pulse {
+            enough::Stop::check(p)
+                .map_err(|r| zencodec::CodecError::of(at!(DecodeError::Cancelled(r))))?;
+        }
+
+        let width = self.width as usize;
+        let bpp = self.output_format.bpp();
+        let row_bytes = width * bpp;
+
         let mby = self.current_mby;
         let (y_start, num_rows) = self
             .ctx
-            .decode_strip_mb_row(mby, &mut self.strip_buf, self.bpp)
+            .decode_strip_mb_row(mby, &mut self.strip_buf, row_bytes, self.output_format)
             .map_err(|e| zencodec::CodecError::of(at!(DecodeError::from(e))))?;
 
         self.current_mby += 1;
@@ -239,13 +237,11 @@ impl zencodec::decode::StreamingDecode for Vp8StreamingDecoder {
             return Ok(None);
         }
 
-        let width = self.width as usize;
-        let row_bytes = width * self.bpp;
         let strip_bytes = num_rows * row_bytes;
 
-        // Apply alpha plane if present
+        // Apply alpha plane directly into target alpha byte (3 for RGBA/BGRA, 0 for ARGB).
         if let Some(ref alpha) = self.alpha_plane
-            && self.bpp == 4
+            && let Some(a_off) = self.output_format.alpha_offset()
         {
             let fw = width;
             for row in 0..num_rows {
@@ -253,20 +249,18 @@ impl zencodec::decode::StreamingDecode for Vp8StreamingDecoder {
                 if img_y >= self.height as usize {
                     break;
                 }
-                for x in 0..fw {
-                    let alpha_index = img_y * fw + x;
-                    let strip_index = row * row_bytes + x * 4 + 3;
-                    if alpha_index < alpha.len() && strip_index < self.strip_buf.len() {
-                        self.strip_buf[strip_index] = alpha[alpha_index];
-                    }
+                let a_row = &alpha[img_y * fw..img_y * fw + fw];
+                let dst_row = &mut self.strip_buf[row * row_bytes..(row + 1) * row_bytes];
+                for (px, &a) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(a_row.iter()) {
+                    px[a_off] = a;
                 }
             }
         }
 
-        // Apply RGBA→BGRA swizzle if negotiated
-        if self.descriptor.layout().order() == ChannelOrder::Bgra {
-            let strip_data = &mut self.strip_buf[..strip_bytes];
-            let _ = crate::packed_pixels::rgba_to_bgra_inplace(strip_data);
+        if let Some(ref p) = self.pulse
+            && how_far::Report::may_report(p)
+        {
+            how_far::Report::advance(p, num_rows as u64);
         }
 
         let slice = PixelView::new(

@@ -1379,7 +1379,7 @@ fn gray_cicp_resolves_an_rgb_profile_for_webp_output() {
             None,
             Some(Cicp::DISPLAY_P3),
             zencodec::ColorEmitPolicy::Balanced,
-            layout,
+            layout.has_alpha(),
         )
         .unwrap()
         .expect("gray input expands to RGB and needs its color profile");

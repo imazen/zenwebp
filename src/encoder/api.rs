@@ -22,7 +22,7 @@ use whereat::{ResultAtExt, at};
 
 use super::config;
 use super::vec_writer::VecWriter;
-use super::vp8::encode_frame_lossy;
+use super::vp8::{encode_frame_lossy_with_opaque, encode_frame_lossy_yuv};
 
 /// Error that can occur during encoding.
 #[derive(Debug, Error)]
@@ -982,6 +982,25 @@ impl<'a> ConfigKind<'a> {
     }
 }
 
+/// Stride specification for packed pixel buffers.
+#[derive(Clone, Copy)]
+enum EncodeStride {
+    Pixels(usize),
+    Bytes(usize),
+}
+
+/// Source pixel payload for [`EncodeRequest`].
+enum PixelSource<'a> {
+    Packed {
+        pixels: &'a [u8],
+        color_type: PixelLayout,
+        stride: Option<EncodeStride>,
+        /// When true, ignore the alpha channel of 4-bpp inputs (`RGBX8`/`BGRX8`).
+        force_opaque: bool,
+    },
+    Planar(alloc::boxed::Box<zenpixels::PlanarView<'a>>),
+}
+
 /// Encoding request that borrows configuration, pixel data, and optional
 /// callbacks. Short-lived — created, configured, and consumed in one call chain.
 ///
@@ -998,11 +1017,9 @@ impl<'a> ConfigKind<'a> {
 /// ```
 pub struct EncodeRequest<'a> {
     config: ConfigKind<'a>,
-    pixels: &'a [u8],
-    color_type: PixelLayout,
+    source: PixelSource<'a>,
     width: u32,
     height: u32,
-    stride_pixels: Option<usize>,
     icc_profile: Option<&'a [u8]>,
     exif_metadata: Option<&'a [u8]>,
     xmp_metadata: Option<&'a [u8]>,
@@ -1035,11 +1052,42 @@ impl<'a> EncodeRequest<'a> {
     ) -> Self {
         Self {
             config: ConfigKind::Lossy(config),
-            pixels,
-            color_type,
+            source: PixelSource::Packed {
+                pixels,
+                color_type,
+                stride: None,
+                force_opaque: false,
+            },
             width,
             height,
-            stride_pixels: None,
+            icc_profile: None,
+            exif_metadata: None,
+            xmp_metadata: None,
+            stop: &enough::Unstoppable,
+            progress: &NO_PROGRESS,
+            pulse: None,
+        }
+    }
+
+    /// Create a lossy encoding request directly from native YUV 4:2:0 (or YUVA 4:2:0)
+    /// planes borrowed via [`zenpixels::PlanarView`].
+    ///
+    /// Accepts 3-plane `Y + Cb + Cr` or 4-plane `Y + Cb + Cr + Alpha` U8 views with
+    /// `(2, 2)` chroma subsampling, even `crop_origin`, BT.601 (or unspecified) matrix
+    /// coefficients, and narrow/limited (or unspecified) signal range. Supports arbitrary
+    /// plane strides and banded views without materializing packed RGB or intermediate
+    /// `[Y, U, V]` buffers.
+    #[must_use]
+    pub fn lossy_planar(
+        config: &'a config::LossyConfig,
+        planes: zenpixels::PlanarView<'a>,
+    ) -> Self {
+        let (width, height) = planes.size();
+        Self {
+            config: ConfigKind::Lossy(config),
+            source: PixelSource::Planar(alloc::boxed::Box::new(planes)),
+            width,
+            height,
             icc_profile: None,
             exif_metadata: None,
             xmp_metadata: None,
@@ -1072,11 +1120,14 @@ impl<'a> EncodeRequest<'a> {
     ) -> Self {
         Self {
             config: ConfigKind::Lossless(config),
-            pixels,
-            color_type,
+            source: PixelSource::Packed {
+                pixels,
+                color_type,
+                stride: None,
+                force_opaque: false,
+            },
             width,
             height,
-            stride_pixels: None,
             icc_profile: None,
             exif_metadata: None,
             xmp_metadata: None,
@@ -1113,11 +1164,14 @@ impl<'a> EncodeRequest<'a> {
     ) -> Self {
         Self {
             config: ConfigKind::Enum(config),
-            pixels,
-            color_type,
+            source: PixelSource::Packed {
+                pixels,
+                color_type,
+                stride: None,
+                force_opaque: false,
+            },
             width,
             height,
-            stride_pixels: None,
             icc_profile: None,
             exif_metadata: None,
             xmp_metadata: None,
@@ -1157,7 +1211,30 @@ impl<'a> EncodeRequest<'a> {
     /// Set row stride in pixels. Must be >= `width`.
     #[must_use]
     pub fn with_stride(mut self, stride_pixels: usize) -> Self {
-        self.stride_pixels = Some(stride_pixels);
+        if let PixelSource::Packed { stride, .. } = &mut self.source {
+            *stride = Some(EncodeStride::Pixels(stride_pixels));
+        }
+        self
+    }
+
+    /// Set row stride in bytes. Must be >= `width * bytes_per_pixel`.
+    ///
+    /// Unlike [`with_stride`](Self::with_stride), accepts strides that are not a
+    /// whole multiple of bytes-per-pixel (for example, 64-byte aligned `Rgb8` rows).
+    #[must_use]
+    pub fn with_byte_stride(mut self, stride_bytes: usize) -> Self {
+        if let PixelSource::Packed { stride, .. } = &mut self.source {
+            *stride = Some(EncodeStride::Bytes(stride_bytes));
+        }
+        self
+    }
+
+    /// Internal: treat 4-bpp alpha channel as opaque padding (`RGBX8`/`BGRX8`).
+    #[must_use]
+    pub(crate) fn with_force_opaque(mut self, opaque: bool) -> Self {
+        if let PixelSource::Packed { force_opaque, .. } = &mut self.source {
+            *force_opaque = opaque;
+        }
         self
     }
 
@@ -1236,11 +1313,21 @@ impl<'a> EncodeRequest<'a> {
         Ok(output)
     }
 
-    /// Encode to WebP bytes, appending to an existing Vec.
+    /// Encode to WebP bytes, appending directly to an existing `Vec<u8>`.
+    ///
+    /// Preserves any bytes already in `output` (and truncates back to the
+    /// original length on error).
     #[track_caller]
     pub fn encode_into(self, output: &mut Vec<u8>) -> EncodeResult<()> {
-        let encoded = self.encode().at()?;
-        output.extend_from_slice(&encoded);
+        if let Some(bytes) = self.try_encode_target_zensim_bytes().at()? {
+            output.extend_from_slice(&bytes);
+            return Ok(());
+        }
+        let start_len = output.len();
+        if let Err(err) = self.encode_inner_into(output).at() {
+            output.truncate(start_len);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1352,9 +1439,22 @@ impl<'a> EncodeRequest<'a> {
         if lossy.target_zensim.is_none() {
             return Ok(None);
         }
+        let (pixels_slice, color_type, stride_opt, force_opaque) = match &self.source {
+            PixelSource::Packed {
+                pixels,
+                color_type,
+                stride,
+                force_opaque,
+            } => (*pixels, *color_type, *stride, *force_opaque),
+            PixelSource::Planar(_) => {
+                return Err(at!(EncodeError::TargetZensimUnsupportedLayout(
+                    PixelLayout::Yuv420
+                )));
+            }
+        };
         validate_frame_dimensions(self.width, self.height, true).at()?;
-        match self.color_type {
-            PixelLayout::Rgb8 | PixelLayout::Rgba8 => {}
+        match color_type {
+            PixelLayout::Rgb8 | PixelLayout::Rgba8 if !force_opaque => {}
             other => {
                 return Err(at!(EncodeError::TargetZensimUnsupportedLayout(other)));
             }
@@ -1363,30 +1463,26 @@ impl<'a> EncodeRequest<'a> {
             .get_limits()
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
-        let stride = self.stride_pixels.unwrap_or(self.width as usize);
-        if stride < self.width as usize {
-            return Err(at!(EncodeError::InvalidBufferSize(format!(
-                "stride_pixels {} < width {}",
-                stride, self.width
-            ))));
-        }
-        validate_buffer_size(
-            self.pixels.len(),
+        let bpp = color_type.bytes_per_pixel();
+        let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
+        validate_buffer_size_bytes(
+            pixels_slice.len(),
             self.width,
             self.height,
-            stride,
-            self.color_type.bytes_per_pixel() as u32,
+            stride_bytes,
+            bpp,
         )?;
+        let row_bytes = (self.width as usize) * bpp;
         let packed;
-        let pixels = if stride == self.width as usize {
-            self.pixels
+        let pixels = if stride_bytes == row_bytes {
+            pixels_slice
         } else {
-            (packed, _) = convert_to_contiguous(
-                self.pixels,
+            packed = pack_strided_rows(
+                pixels_slice,
                 self.width,
                 self.height,
-                stride,
-                self.color_type,
+                stride_bytes,
+                bpp,
                 self.config.to_params().alloc_pref,
             )?;
             &packed
@@ -1412,7 +1508,7 @@ impl<'a> EncodeRequest<'a> {
             |stop, progress| {
                 lossy.encode_pixels_with_metrics(
                     pixels,
-                    self.color_type,
+                    color_type,
                     self.width,
                     self.height,
                     stop,
@@ -1443,29 +1539,27 @@ impl<'a> EncodeRequest<'a> {
     pub(crate) fn encode_inner_with_diagnostics(
         self,
     ) -> EncodeResult<(Vec<u8>, EncodeStats, EncodeDiagnostics)> {
+        let PixelSource::Packed {
+            pixels,
+            color_type,
+            stride,
+            force_opaque: _,
+        } = self.source
+        else {
+            return Err(at!(EncodeError::TargetZensimUnsupportedLayout(
+                PixelLayout::Yuv420
+            )));
+        };
         self.config
             .get_limits()
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
 
-        let bpp = self.color_type.bytes_per_pixel();
-        let stride = self.stride_pixels.unwrap_or(self.width as usize);
+        let bpp = color_type.bytes_per_pixel();
+        let stride_bytes = resolve_stride_bytes(self.width, bpp, stride)?;
 
-        if stride < self.width as usize {
-            return Err(at!(EncodeError::InvalidBufferSize(format!(
-                "stride_pixels {} < width {}",
-                stride, self.width
-            ))));
-        }
-
-        if self.color_type != PixelLayout::Yuv420 {
-            validate_buffer_size(
-                self.pixels.len(),
-                self.width,
-                self.height,
-                stride,
-                bpp as u32,
-            )?;
+        if color_type != PixelLayout::Yuv420 {
+            validate_buffer_size_bytes(pixels.len(), self.width, self.height, stride_bytes, bpp)?;
         }
 
         let mut output = Vec::new();
@@ -1488,11 +1582,11 @@ impl<'a> EncodeRequest<'a> {
                     encoder.set_xmp_metadata(xmp.to_vec());
                 }
                 encoder.encode_with_diagnostics(
-                    self.pixels,
+                    pixels,
                     self.width,
                     self.height,
-                    stride,
-                    self.color_type,
+                    stride_bytes,
+                    color_type,
                 )
             },
         )?;
@@ -1500,64 +1594,164 @@ impl<'a> EncodeRequest<'a> {
     }
 
     pub(crate) fn encode_inner(self) -> EncodeResult<(Vec<u8>, EncodeStats)> {
-        validate_frame_dimensions(self.width, self.height, self.config.to_params().use_lossy)
-            .at()?;
+        let mut output = Vec::new();
+        let stats = self.encode_inner_into(&mut output)?;
+        Ok((output, stats))
+    }
+
+    pub(crate) fn encode_inner_into(self, output: &mut Vec<u8>) -> EncodeResult<EncodeStats> {
+        let params = self.config.to_params();
+        validate_frame_dimensions(self.width, self.height, params.use_lossy).at()?;
         // Validate dimensions against limits
         self.config
             .get_limits()
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
 
-        let bpp = self.color_type.bytes_per_pixel();
-        let stride = self.stride_pixels.unwrap_or(self.width as usize);
-
-        if stride < self.width as usize {
-            return Err(at!(EncodeError::InvalidBufferSize(format!(
-                "stride_pixels {} < width {}",
-                stride, self.width
-            ))));
-        }
-
-        if self.color_type != PixelLayout::Yuv420 {
-            validate_buffer_size(
-                self.pixels.len(),
-                self.width,
-                self.height,
+        match self.source {
+            PixelSource::Packed {
+                pixels,
+                color_type,
                 stride,
-                bpp as u32,
-            )?;
-        }
-
-        let mut output = Vec::new();
-        let stats = crate::pulse::encode_with_pulse(
-            self.pulse,
-            self.stop,
-            self.progress,
-            |stop, progress| {
-                let mut encoder = WebPEncoder::new(&mut output);
-                encoder.set_params(self.config.to_params());
-                encoder.set_stop(stop);
-                encoder.set_progress(progress);
-                if let Some(icc) = self.icc_profile {
-                    encoder.set_icc_profile(icc.to_vec());
+                force_opaque,
+            } => {
+                let bpp = color_type.bytes_per_pixel();
+                let stride_bytes = resolve_stride_bytes(self.width, bpp, stride)?;
+                if color_type != PixelLayout::Yuv420 {
+                    validate_buffer_size_bytes(
+                        pixels.len(),
+                        self.width,
+                        self.height,
+                        stride_bytes,
+                        bpp,
+                    )?;
                 }
-                if let Some(exif) = self.exif_metadata {
-                    encoder.set_exif_metadata(exif.to_vec());
-                }
-                if let Some(xmp) = self.xmp_metadata {
-                    encoder.set_xmp_metadata(xmp.to_vec());
-                }
-                encoder.encode(
-                    self.pixels,
-                    self.width,
-                    self.height,
-                    stride,
-                    self.color_type,
+                crate::pulse::encode_with_pulse(
+                    self.pulse,
+                    self.stop,
+                    self.progress,
+                    |stop, progress| {
+                        let mut encoder = WebPEncoder::new(output);
+                        encoder.set_params(params);
+                        encoder.set_stop(stop);
+                        encoder.set_progress(progress);
+                        if let Some(icc) = self.icc_profile {
+                            encoder.set_icc_profile(icc.to_vec());
+                        }
+                        if let Some(exif) = self.exif_metadata {
+                            encoder.set_exif_metadata(exif.to_vec());
+                        }
+                        if let Some(xmp) = self.xmp_metadata {
+                            encoder.set_xmp_metadata(xmp.to_vec());
+                        }
+                        encoder.encode_with_opaque(
+                            pixels,
+                            self.width,
+                            self.height,
+                            stride_bytes,
+                            color_type,
+                            force_opaque,
+                        )
+                    },
                 )
-            },
-        )?;
-        Ok((output, stats))
+            }
+            PixelSource::Planar(planes) => {
+                if !params.use_lossy {
+                    return Err(at!(EncodeError::InvalidBufferSize(
+                        "YUV 4:2:0 planar input only supports lossy encoding".into(),
+                    )));
+                }
+                let (y_bytes, u_bytes, v_bytes, alpha_plane) =
+                    crate::decoder::yuv::import_yuv420_planar_view(&planes, params.alloc_pref)
+                        .at()?;
+                crate::pulse::encode_with_pulse(
+                    self.pulse,
+                    self.stop,
+                    self.progress,
+                    |stop, progress| {
+                        let mut encoder = WebPEncoder::new(output);
+                        encoder.set_params(params);
+                        encoder.set_stop(stop);
+                        encoder.set_progress(progress);
+                        if let Some(icc) = self.icc_profile {
+                            encoder.set_icc_profile(icc.to_vec());
+                        }
+                        if let Some(exif) = self.exif_metadata {
+                            encoder.set_exif_metadata(exif.to_vec());
+                        }
+                        if let Some(xmp) = self.xmp_metadata {
+                            encoder.set_xmp_metadata(xmp.to_vec());
+                        }
+                        encoder.encode_prepared_yuv(
+                            y_bytes,
+                            u_bytes,
+                            v_bytes,
+                            alpha_plane,
+                            self.width,
+                            self.height,
+                        )
+                    },
+                )
+            }
+        }
     }
+}
+
+/// Resolve an optional stride specification to a validated byte stride.
+fn resolve_stride_bytes(
+    width: u32,
+    bpp: usize,
+    stride: Option<EncodeStride>,
+) -> EncodeResult<usize> {
+    let row_bytes = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| at!(EncodeError::InvalidDimensions))?;
+    match stride {
+        None => Ok(row_bytes),
+        Some(EncodeStride::Pixels(stride_pixels)) => {
+            if stride_pixels < width as usize {
+                return Err(at!(EncodeError::InvalidBufferSize(format!(
+                    "stride_pixels {} < width {}",
+                    stride_pixels, width
+                ))));
+            }
+            stride_pixels.checked_mul(bpp).ok_or_else(|| {
+                at!(EncodeError::InvalidBufferSize(format!(
+                    "stride_pixels {} overflows byte stride",
+                    stride_pixels
+                )))
+            })
+        }
+        Some(EncodeStride::Bytes(stride_bytes)) => {
+            if stride_bytes < row_bytes {
+                return Err(at!(EncodeError::InvalidBufferSize(format!(
+                    "stride_bytes {} < row bytes {} ({} * {})",
+                    stride_bytes, row_bytes, width, bpp
+                ))));
+            }
+            Ok(stride_bytes)
+        }
+    }
+}
+
+/// Pack strided rows into a tight buffer of `width * height * bpp` bytes.
+fn pack_strided_rows(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    bpp: usize,
+    alloc_pref: crate::decoder::alloc_util::AllocPreference,
+) -> EncodeResult<Vec<u8>> {
+    let row_bytes = (width as usize) * bpp;
+    let hh = height as usize;
+    let mut out = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, row_bytes * hh)
+        .map_err(alloc_failed_error)?;
+    for y in 0..hh {
+        out[y * row_bytes..(y + 1) * row_bytes]
+            .copy_from_slice(&data[y * stride_bytes..y * stride_bytes + row_bytes]);
+    }
+    Ok(out)
 }
 
 /// VP8 stores dimensions directly in 14 bits; VP8L stores dimension minus one.
@@ -1569,27 +1763,26 @@ pub(crate) fn validate_frame_dimensions(width: u32, height: u32, lossy: bool) ->
     Ok(())
 }
 
-/// Validate buffer size for encoding.
-fn validate_buffer_size(
+/// Validate buffer size for encoding using a byte stride.
+fn validate_buffer_size_bytes(
     size: usize,
     width: u32,
     height: u32,
-    stride: usize,
-    bpp: u32,
+    stride_bytes: usize,
+    bpp: usize,
 ) -> EncodeResult<()> {
     let w = width as usize;
     let h = height as usize;
-    let bpp = bpp as usize;
     let expected = if h > 0 {
-        stride.saturating_mul(bpp).saturating_mul(h - 1) + w.saturating_mul(bpp)
+        stride_bytes.saturating_mul(h - 1) + w.saturating_mul(bpp)
     } else {
         0
     };
 
     if size < expected {
         return Err(at!(EncodeError::InvalidBufferSize(format!(
-            "buffer too small: got {}, expected at least {} ({}x{}, stride={}, bpp={})",
-            size, expected, w, h, stride, bpp
+            "buffer too small: got {}, expected at least {} ({}x{}, stride_bytes={}, bpp={})",
+            size, expected, w, h, stride_bytes, bpp
         ))));
     }
     Ok(())
@@ -1617,8 +1810,33 @@ pub(crate) fn encode_frame_lossless(
     data: &[u8],
     width: u32,
     height: u32,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
+    params: EncoderParams,
+    stop: &dyn enough::Stop,
+) -> EncodeResult<()> {
+    encode_frame_lossless_with_opaque(
+        writer,
+        data,
+        width,
+        height,
+        stride_bytes,
+        color,
+        false,
+        params,
+        stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_frame_lossless_with_opaque(
+    writer: &mut Vec<u8>,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    color: PixelLayout,
+    force_opaque: bool,
     params: EncoderParams,
     stop: &dyn enough::Stop,
 ) -> EncodeResult<()> {
@@ -1638,18 +1856,18 @@ pub(crate) fn encode_frame_lossless(
     let ww = width as usize;
     let hh = height as usize;
     let min_size = if hh > 0 {
-        stride * bpp * (hh - 1) + ww * bpp
+        stride_bytes * (hh - 1) + ww * bpp
     } else {
         0
     };
     assert!(
         data.len() >= min_size,
-        "buffer too small: got {}, need at least {} for {}x{} stride={} {:?}",
+        "buffer too small: got {}, need at least {} for {}x{} stride_bytes={} {:?}",
         data.len(),
         min_size,
         ww,
         hh,
-        stride,
+        stride_bytes,
         color
     );
 
@@ -1657,151 +1875,50 @@ pub(crate) fn encode_frame_lossless(
         return Err(at!(EncodeError::InvalidDimensions));
     }
 
-    // For main image encoding (not alpha plane), use the full VP8L pipeline.
-    // L8/La8 are widened to RGB/RGBA by convert_to_contiguous, so grayscale
-    // input gets the same LZ77 / palette / meta-huffman / transform treatment
-    // as color instead of falling to the literal-only encoder. Honestly-
-    // declared grayscale otherwise paid a large compression penalty vs the
-    // identical content fed as RGB (#57).
-    // Convert to contiguous RGBA or RGB for encode_vp8l
-    let (pixels, has_alpha) =
-        convert_to_contiguous(data, width, height, stride, color, params.alloc_pref)?;
+    // Single-pass strided conversion directly into VP8L's packed ARGB u32
+    // buffer — eliminates the old intermediate contiguous RGB/RGBA allocation
+    // and second pass across all layouts (including BGR/BGRA/ARGB/L8/LA8 and
+    // opaque 4-bpp RGBX8/BGRX8).
+    let mut argb: Vec<u32> =
+        crate::decoder::alloc_util::alloc_zeroed_typed(params.alloc_pref, false, ww * hh)
+            .map_err(alloc_failed_error)?;
+    super::vp8l::write_layout_to_argb_rows(
+        data,
+        stride_bytes,
+        &mut argb,
+        ww,
+        hh,
+        color,
+        force_opaque,
+    );
+    let has_alpha = color.has_alpha() && !force_opaque;
 
-    // Build VP8L config from params
+    encode_frame_lossless_argb(writer, argb, width, height, has_alpha, params, stop)
+}
+
+/// Encode pre-packed VP8L ARGB `u32` pixels directly into `writer`.
+pub(crate) fn encode_frame_lossless_argb(
+    writer: &mut Vec<u8>,
+    argb: Vec<u32>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    params: EncoderParams,
+    stop: &dyn enough::Stop,
+) -> EncodeResult<()> {
     let quality = params.lossy_quality; // quality field controls lossless effort
     let method = params.method;
     let vp8l_config = super::vp8l::Vp8lConfig {
         quality: super::vp8l::Vp8lQuality { quality, method },
         exact: params.exact,
-        // Was dropped here — `..default()` silently reset it to 100, so
-        // `with_near_lossless(q)` was a no-op at every method and quality
-        // (found by the decode-bounded roundtrip test, zenwebp#89).
         near_lossless: params.near_lossless,
         ..super::vp8l::Vp8lConfig::default()
     };
 
-    let vp8l_data = super::vp8l::encode_vp8l_with_alloc(
-        &pixels,
-        width,
-        height,
-        has_alpha,
-        &vp8l_config,
-        params.alloc_pref,
-        stop,
-    )?;
+    let vp8l_data =
+        super::vp8l::encode_vp8l_argb(argb, width, height, has_alpha, &vp8l_config, stop)?;
     writer.extend_from_slice(&vp8l_data);
     Ok(())
-}
-
-/// Convert pixel data to contiguous RGBA or RGB for encode_vp8l.
-///
-/// Returns (pixel_data, has_alpha). The output buffer is a top-level
-/// O(pixels) allocation: infallible by default, `try_reserve` under
-/// `AllocPreference::Fallible` (#63).
-fn convert_to_contiguous(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    stride: usize,
-    color: PixelLayout,
-    alloc_pref: crate::decoder::alloc_util::AllocPreference,
-) -> EncodeResult<(Vec<u8>, bool)> {
-    let ww = width as usize;
-    let hh = height as usize;
-    let npixels = ww * hh;
-    let bpp = color.bytes_per_pixel();
-    let stride_bytes = stride * bpp;
-    let row_bytes = ww * bpp;
-    let alloc_px = |n: usize| {
-        crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, n).map_err(alloc_failed_error)
-    };
-
-    Ok(match color {
-        PixelLayout::Rgb8 => {
-            let mut out = alloc_px(npixels * 3)?;
-            for y in 0..hh {
-                out[y * ww * 3..(y + 1) * ww * 3]
-                    .copy_from_slice(&data[y * stride_bytes..y * stride_bytes + row_bytes]);
-            }
-            (out, false)
-        }
-        PixelLayout::Rgba8 => {
-            let mut out = alloc_px(npixels * 4)?;
-            for y in 0..hh {
-                out[y * ww * 4..(y + 1) * ww * 4]
-                    .copy_from_slice(&data[y * stride_bytes..y * stride_bytes + row_bytes]);
-            }
-            (out, true)
-        }
-        PixelLayout::Bgr8 => {
-            // Convert BGR to RGB
-            let mut out = alloc_px(npixels * 3)?;
-            for y in 0..hh {
-                let src = &data[y * stride_bytes..y * stride_bytes + row_bytes];
-                let dst = &mut out[y * ww * 3..(y + 1) * ww * 3];
-                for (d, s) in dst
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<3>().0)
-                {
-                    d[0] = s[2]; // R
-                    d[1] = s[1]; // G
-                    d[2] = s[0]; // B
-                }
-            }
-            (out, false)
-        }
-        PixelLayout::Bgra8 => {
-            // Convert BGRA to RGBA
-            let mut out = alloc_px(npixels * 4)?;
-            for y in 0..hh {
-                crate::packed_pixels::bgra_to_rgba(
-                    &data[y * stride_bytes..y * stride_bytes + row_bytes],
-                    &mut out[y * ww * 4..(y + 1) * ww * 4],
-                )
-                .expect("validated buffer sizes");
-            }
-            (out, true)
-        }
-        PixelLayout::Argb8 => {
-            // Convert ARGB to RGBA
-            let mut out = alloc_px(npixels * 4)?;
-            for y in 0..hh {
-                crate::packed_pixels::argb_to_rgba(
-                    &data[y * stride_bytes..y * stride_bytes + row_bytes],
-                    &mut out[y * ww * 4..(y + 1) * ww * 4],
-                )
-                .expect("validated buffer sizes");
-            }
-            (out, true)
-        }
-        PixelLayout::L8 => {
-            // Grayscale → RGB
-            let mut out = alloc_px(npixels * 3)?;
-            for y in 0..hh {
-                let src = &data[y * stride_bytes..y * stride_bytes + ww];
-                let dst = &mut out[y * ww * 3..(y + 1) * ww * 3];
-                for (d, &s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.iter()) {
-                    *d = [s; 3];
-                }
-            }
-            (out, false)
-        }
-        PixelLayout::La8 => {
-            // Grayscale+Alpha → RGBA
-            let mut out = alloc_px(npixels * 4)?;
-            for y in 0..hh {
-                crate::packed_pixels::gray_alpha_to_rgba(
-                    &data[y * stride_bytes..y * stride_bytes + row_bytes],
-                    &mut out[y * ww * 4..(y + 1) * ww * 4],
-                )
-                .expect("validated buffer sizes");
-            }
-            (out, true)
-        }
-        PixelLayout::Yuv420 => unreachable!(),
-    })
 }
 
 /// Quantize alpha values to `num_levels` distinct values using k-means clustering.
@@ -1916,7 +2033,7 @@ pub(crate) fn alpha_is_opaque(
     data: &[u8],
     width: u32,
     height: u32,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
 ) -> bool {
     let bytes_per_pixel = match color {
@@ -1930,7 +2047,6 @@ pub(crate) fn alpha_is_opaque(
     };
     let ww = width as usize;
     let hh = height as usize;
-    let stride_bytes = stride * bytes_per_pixel;
     let row_bytes = ww * bytes_per_pixel;
     (0..hh).all(|y| {
         data[y * stride_bytes..y * stride_bytes + row_bytes]
@@ -1943,29 +2059,13 @@ pub(crate) fn alpha_is_opaque(
 
 /// Encodes the alpha part of the image data losslessly.
 /// Used for lossy images that include transparency.
-///
-/// Both cost models run libwebp's full `EncodeAlpha` pipeline
-/// (`alpha_enc.c`): `QuantizeLevels` preprocessing (the tuned default keeps
-/// its historical uniform level mapping), the `GetFilterMap` filter-trial
-/// loop (none/horizontal/vertical/gradient at the default FAST filtering),
-/// a per-trial raw fallback when compression does not pay, and the winning
-/// payload coded with the VP8L encoder at libwebp's alpha operating point
-/// (`method = effort`, `quality = 8·effort`, alpha in the GREEN channel
-/// with R=B=0). Only `StrictLibwebpParity` keeps libwebp's escalation to
-/// VP8L quality 100 at `alpha_quality == 100 && effort == 6`; the tuned
-/// default caps alpha at `8·effort` — the escalation costs ~40x for the
-/// last ~25% of the ALPH chunk (see `alpha_vp8l_payload_inner`).
-///
-/// # Panics
-///
-/// Panics if the image data is not of the indicated dimensions.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_alpha_lossless(
     writer: &mut Vec<u8>,
     data: &[u8],
     width: u32,
     height: u32,
-    stride: usize,
+    stride_bytes: usize,
     color: PixelLayout,
     alpha_quality: u8,
     effort_level: u8,
@@ -1978,7 +2078,6 @@ pub(crate) fn encode_alpha_lossless(
         PixelLayout::Rgba8 | PixelLayout::Bgra8 | PixelLayout::Argb8 => 4,
         _ => unreachable!(),
     };
-    // Alpha channel offset within each pixel
     let alpha_offset = match color {
         PixelLayout::Argb8 => 0usize,
         _ => bytes_per_pixel - 1,
@@ -1987,12 +2086,9 @@ pub(crate) fn encode_alpha_lossless(
         return Err(at!(EncodeError::InvalidDimensions));
     }
 
-    // Extract alpha channel (row-by-row to handle stride)
     let ww = width as usize;
     let hh = height as usize;
-    let stride_bytes = stride * bytes_per_pixel;
     let row_bytes = ww * bytes_per_pixel;
-    // Tight alpha plane: a top-level O(pixels) buffer (#63).
     let mut alpha_data =
         crate::decoder::alloc_util::alloc_with_capacity(alloc_pref, false, ww * hh)
             .map_err(alloc_failed_error)?;
@@ -2001,16 +2097,37 @@ pub(crate) fn encode_alpha_lossless(
         alpha_data.extend(row.iter().skip(alpha_offset).step_by(bytes_per_pixel));
     }
 
+    encode_alpha_plane_lossless(
+        writer,
+        alpha_data,
+        width,
+        height,
+        alpha_quality,
+        effort_level,
+        cost_model,
+        alloc_pref,
+        stop,
+    )
+}
+
+/// Encodes a pre-extracted tight `width * height` alpha plane losslessly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_alpha_plane_lossless(
+    writer: &mut Vec<u8>,
+    mut alpha_data: Vec<u8>,
+    width: u32,
+    height: u32,
+    alpha_quality: u8,
+    effort_level: u8,
+    cost_model: CostModel,
+    alloc_pref: crate::decoder::alloc_util::AllocPreference,
+    stop: &dyn enough::Stop,
+) -> EncodeResult<()> {
+    if width == 0 || width > 16384 || height == 0 || height > 16384 {
+        return Err(at!(EncodeError::InvalidDimensions));
+    }
     debug_assert_eq!(alpha_data.len(), (width * height) as usize);
 
-    // Level quantization: parity uses libwebp's `QuantizeLevels` k-means
-    // with its (q<=70 ? 2+q/5 : 16+(q-70)*8) mapping; the tuned default
-    // keeps its historical uniform mapping so its decoded ALPHA VALUES are
-    // unchanged. Everything downstream (filter trials, full-VP8L payload,
-    // raw fallback) is shared: it re-encodes the same quantized plane
-    // losslessly, so tuned adoption is a pure size win — measured 54->26 B
-    // (gradient), 109->32 B (checker) per 64x64 plane; see
-    // benchmarks/tuned_candidates_2026-07-16.md.
     let reduce_levels = alpha_quality < 100;
     if reduce_levels {
         if cost_model == CostModel::StrictLibwebpParity {
@@ -2129,21 +2246,16 @@ pub(crate) fn alpha_vp8l_payload_inner(
     stop: &dyn enough::Stop,
 ) -> EncodeResult<Vec<u8>> {
     // `WebPDispatchAlphaToGreen` leaves A/R/B ZEROED — the alpha-in-green
-    // pixels are 0x0000aa00 with ALPHA = 0, not opaque (this is why libwebp
+    // pixels are `0x0000aa00` with ALPHA = 0, not opaque (this is why libwebp
     // sets exact=1: without it the all-transparent pixels' green would be
-    // scrubbed). Dumped bit-level: an opaque variant flips the palette
-    // image's alpha tree from {0} to {0,255} and diverges from byte 4. (#38)
-    // Alpha-in-green RGBA plane: a top-level O(pixels) buffer (#63).
-    let mut rgba =
-        crate::decoder::alloc_util::alloc_with_capacity(alloc_pref, false, plane.len() * 4)
+    // scrubbed). Build packed ARGB `u32` directly without an intermediate
+    // 4*w*h RGBA byte buffer.
+    let mut argb: Vec<u32> =
+        crate::decoder::alloc_util::alloc_zeroed_typed(alloc_pref, false, plane.len())
             .map_err(alloc_failed_error)?;
-    for &a in plane {
-        rgba.extend_from_slice(&[0, a, 0, 0]);
+    for (dst, &a) in argb.iter_mut().zip(plane.iter()) {
+        *dst = u32::from(a) << 8;
     }
-    // Full VP8L pipeline (palette / predictors / LZ77 / meta-huffman) with
-    // the ALPH stream framing — NOT the literal-only implicit-dimensions
-    // fallback in `encode_frame_lossless`, which is what capped zen's alpha
-    // compression before (#38).
     let vp8l_config = super::vp8l::Vp8lConfig {
         quality: super::vp8l::Vp8lQuality {
             quality: super::alpha::alpha_vp8l_quality(effort_level, use_quality_100, parity) as u8,
@@ -2154,7 +2266,7 @@ pub(crate) fn alpha_vp8l_payload_inner(
         parity,
         ..super::vp8l::Vp8lConfig::default()
     };
-    super::vp8l::encode_vp8l_with_alloc(&rgba, width, height, true, &vp8l_config, alloc_pref, stop)
+    super::vp8l::encode_vp8l_argb(argb, width, height, true, &vp8l_config, stop)
 }
 
 pub(crate) const fn chunk_size(inner_bytes: usize) -> u32 {
@@ -2233,30 +2345,116 @@ impl<'a> WebPEncoder<'a> {
         self.progress = progress;
     }
 
-    /// Encode image data with the indicated color type.
-    ///
-    /// Returns [`EncodeStats`] with information about the encoded output.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the image data is not of the indicated dimensions.
+    /// Assemble the RIFF/WEBP container (simple or VP8X) directly into `self.writer`.
+    /// Returns the number of bytes written to `self.writer`.
+    fn write_container(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame_chunk: &[u8; 4],
+        frame: &[u8],
+        alpha_chunk_data: Option<Vec<u8>>,
+        vp8x_has_alpha: bool,
+    ) -> u32 {
+        let start_len = self.writer.len();
+        let use_simple_container = self.icc_profile.is_empty()
+            && self.exif_metadata.is_empty()
+            && self.xmp_metadata.is_empty()
+            && alpha_chunk_data.is_none();
+
+        if use_simple_container {
+            self.writer.write_all(b"RIFF");
+            self.writer.write_u32_le(chunk_size(frame.len()) + 4);
+            self.writer.write_all(b"WEBP");
+            write_chunk(self.writer, frame_chunk, frame);
+        } else {
+            let mut total_bytes = 22 + chunk_size(frame.len());
+            if !self.icc_profile.is_empty() {
+                total_bytes += chunk_size(self.icc_profile.len());
+            }
+            if !self.exif_metadata.is_empty() {
+                total_bytes += chunk_size(self.exif_metadata.len());
+            }
+            if !self.xmp_metadata.is_empty() {
+                total_bytes += chunk_size(self.xmp_metadata.len());
+            }
+            if let Some(ref alpha_chunk) = alpha_chunk_data {
+                total_bytes += chunk_size(alpha_chunk.len());
+            }
+
+            let mut flags = 0u8;
+            if !self.xmp_metadata.is_empty() {
+                flags |= 1 << 2;
+            }
+            if !self.exif_metadata.is_empty() {
+                flags |= 1 << 3;
+            }
+            if vp8x_has_alpha {
+                flags |= 1 << 4;
+            }
+            if !self.icc_profile.is_empty() {
+                flags |= 1 << 5;
+            }
+
+            self.writer.write_all(b"RIFF");
+            self.writer.write_u32_le(total_bytes);
+            self.writer.write_all(b"WEBP");
+
+            let mut vp8x = [0u8; 10];
+            vp8x[0] = flags;
+            vp8x[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
+            vp8x[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
+            write_chunk(self.writer, b"VP8X", &vp8x);
+
+            if !self.icc_profile.is_empty() {
+                write_chunk(self.writer, b"ICCP", &self.icc_profile);
+            }
+            if let Some(ref alpha_chunk) = alpha_chunk_data {
+                write_chunk(self.writer, b"ALPH", alpha_chunk);
+            }
+            write_chunk(self.writer, frame_chunk, frame);
+            if !self.exif_metadata.is_empty() {
+                write_chunk(self.writer, b"EXIF", &self.exif_metadata);
+            }
+            if !self.xmp_metadata.is_empty() {
+                write_chunk(self.writer, b"XMP ", &self.xmp_metadata);
+            }
+        }
+        (self.writer.len() - start_len) as u32
+    }
+
+    /// Encode image data with the indicated color type and byte stride.
+    #[allow(dead_code)]
     pub fn encode(
         self,
         data: &[u8],
         width: u32,
         height: u32,
-        stride: usize,
+        stride_bytes: usize,
         color: PixelLayout,
+    ) -> EncodeResult<EncodeStats> {
+        self.encode_with_opaque(data, width, height, stride_bytes, color, false)
+    }
+
+    /// Encode image data with byte stride and optional opaque-padding flag
+    /// (for `RGBX8`/`BGRX8` where byte 3 is padding, not alpha).
+    pub(crate) fn encode_with_opaque(
+        mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        color: PixelLayout,
+        force_opaque: bool,
     ) -> EncodeResult<EncodeStats> {
         validate_frame_dimensions(width, height, self.params.use_lossy).at()?;
         let mut frame = Vec::new();
 
-        // Content-based, like libwebp's WebPPictureHasTransparency: an opaque
-        // RGBA/BGRA/LA source carries no ALPH chunk and (absent metadata) uses
-        // the simple container. See `alpha_is_opaque`. (#38)
         let use_lossy = self.params.use_lossy;
-        let lossy_with_alpha =
-            use_lossy && color.has_alpha() && !alpha_is_opaque(data, width, height, stride, color);
+        let effective_alpha = color.has_alpha() && !force_opaque;
+        let lossy_with_alpha = use_lossy
+            && effective_alpha
+            && !alpha_is_opaque(data, width, height, stride_bytes, color);
         let alpha_quality = self.params.alpha_quality;
         let alpha_effort = self.params.alpha_effort.unwrap_or(self.params.method);
         let alpha_cost_model = self.params.cost_model;
@@ -2265,13 +2463,14 @@ impl<'a> WebPEncoder<'a> {
         let mut stats = EncodeStats::default();
 
         let frame_chunk = if self.params.use_lossy {
-            stats = encode_frame_lossy(
+            stats = encode_frame_lossy_with_opaque(
                 &mut frame,
                 data,
                 width,
                 height,
-                stride,
+                stride_bytes,
                 color,
+                force_opaque,
                 &self.params,
                 self.stop,
                 self.progress,
@@ -2279,14 +2478,15 @@ impl<'a> WebPEncoder<'a> {
             .at_named("encode VP8 payload")?;
             b"VP8 "
         } else {
-            encode_frame_lossless(
+            encode_frame_lossless_with_opaque(
                 &mut frame,
                 data,
                 width,
                 height,
-                stride,
+                stride_bytes,
                 color,
-                self.params,
+                force_opaque,
+                self.params.clone(),
                 self.stop,
             )
             .at_named("encode VP8L payload")?;
@@ -2297,255 +2497,209 @@ impl<'a> WebPEncoder<'a> {
             b"VP8L"
         };
 
-        // If the image has no metadata and isn't lossy with alpha,
-        // it can be encoded with the "simple" WebP container format.
-        let use_simple_container = self.icc_profile.is_empty()
-            && self.exif_metadata.is_empty()
-            && self.xmp_metadata.is_empty()
-            && !lossy_with_alpha;
-
-        if use_simple_container {
-            self.writer.write_all(b"RIFF");
-            self.writer.write_u32_le(chunk_size(frame.len()) + 4);
-            self.writer.write_all(b"WEBP");
-            write_chunk(self.writer, frame_chunk, &frame);
+        let alpha_chunk_data = if lossy_with_alpha {
+            let mut alpha_chunk = Vec::new();
+            encode_alpha_lossless(
+                &mut alpha_chunk,
+                data,
+                width,
+                height,
+                stride_bytes,
+                color,
+                alpha_quality,
+                alpha_effort,
+                alpha_cost_model,
+                alloc_pref,
+                self.stop,
+            )
+            .at_named("encode ALPH payload")?;
+            Some(alpha_chunk)
         } else {
-            let mut total_bytes = 22 + chunk_size(frame.len());
-            if !self.icc_profile.is_empty() {
-                total_bytes += chunk_size(self.icc_profile.len());
-            }
-            if !self.exif_metadata.is_empty() {
-                total_bytes += chunk_size(self.exif_metadata.len());
-            }
-            if !self.xmp_metadata.is_empty() {
-                total_bytes += chunk_size(self.xmp_metadata.len());
-            }
+            None
+        };
 
-            let alpha_chunk_data = if lossy_with_alpha {
-                let mut alpha_chunk = Vec::new();
-                encode_alpha_lossless(
-                    &mut alpha_chunk,
-                    data,
-                    width,
-                    height,
-                    stride,
-                    color,
-                    alpha_quality,
-                    alpha_effort,
-                    alpha_cost_model,
-                    alloc_pref,
-                    self.stop,
-                )
-                .at_named("encode ALPH payload")?;
+        let vp8x_has_alpha = lossy_with_alpha || (!use_lossy && effective_alpha);
+        stats.coded_size = self.write_container(
+            width,
+            height,
+            frame_chunk,
+            &frame,
+            alpha_chunk_data,
+            vp8x_has_alpha,
+        );
+        Ok(stats)
+    }
 
-                total_bytes += chunk_size(alpha_chunk.len());
-                Some(alpha_chunk)
-            } else {
-                None
-            };
+    /// Encode pre-built macroblock-aligned YUV 4:2:0 planes (+ optional tight
+    /// alpha plane) directly as a lossy WebP into `self.writer`.
+    pub(crate) fn encode_prepared_yuv(
+        mut self,
+        y_bytes: Vec<u8>,
+        u_bytes: Vec<u8>,
+        v_bytes: Vec<u8>,
+        alpha_plane: Option<Vec<u8>>,
+        width: u32,
+        height: u32,
+    ) -> EncodeResult<EncodeStats> {
+        validate_frame_dimensions(width, height, true).at()?;
+        let mut frame = Vec::new();
 
-            let mut flags = 0;
-            if !self.xmp_metadata.is_empty() {
-                flags |= 1 << 2;
-            }
-            if !self.exif_metadata.is_empty() {
-                flags |= 1 << 3;
-            }
-            if lossy_with_alpha || (!use_lossy && color.has_alpha()) {
-                flags |= 1 << 4;
-            }
-            if !self.icc_profile.is_empty() {
-                flags |= 1 << 5;
-            }
+        let lossy_with_alpha = alpha_plane
+            .as_deref()
+            .is_some_and(|a| a.iter().any(|&v| v != 255));
+        let alpha_quality = self.params.alpha_quality;
+        let alpha_effort = self.params.alpha_effort.unwrap_or(self.params.method);
+        let alpha_cost_model = self.params.cost_model;
+        let alloc_pref = self.params.alloc_pref;
 
-            self.writer.write_all(b"RIFF");
-            self.writer.write_u32_le(total_bytes);
-            self.writer.write_all(b"WEBP");
+        let mut stats = encode_frame_lossy_yuv(
+            &mut frame,
+            y_bytes,
+            u_bytes,
+            v_bytes,
+            alpha_plane.as_deref(),
+            width,
+            height,
+            &self.params,
+            self.stop,
+            self.progress,
+        )
+        .at_named("encode VP8 payload")?;
 
-            let mut vp8x = Vec::new();
-            vp8x.push(flags); // flags
-            vp8x.write_all(&[0; 3]); // reserved
-            vp8x.write_all(&(width - 1).to_le_bytes()[..3]); // canvas width
-            vp8x.write_all(&(height - 1).to_le_bytes()[..3]); // canvas height
-            write_chunk(self.writer, b"VP8X", &vp8x);
+        let alpha_chunk_data = if lossy_with_alpha {
+            let mut alpha_chunk = Vec::new();
+            encode_alpha_plane_lossless(
+                &mut alpha_chunk,
+                alpha_plane.expect("alpha_plane present when lossy_with_alpha"),
+                width,
+                height,
+                alpha_quality,
+                alpha_effort,
+                alpha_cost_model,
+                alloc_pref,
+                self.stop,
+            )
+            .at_named("encode ALPH payload")?;
+            Some(alpha_chunk)
+        } else {
+            None
+        };
 
-            if !self.icc_profile.is_empty() {
-                write_chunk(self.writer, b"ICCP", &self.icc_profile);
-            }
+        stats.coded_size = self.write_container(
+            width,
+            height,
+            b"VP8 ",
+            &frame,
+            alpha_chunk_data,
+            lossy_with_alpha,
+        );
+        Ok(stats)
+    }
 
-            if let Some(alpha_chunk) = alpha_chunk_data {
-                write_chunk(self.writer, b"ALPH", &alpha_chunk);
-            }
+    /// Encode pre-packed VP8L ARGB `u32` pixels directly as a lossless WebP
+    /// into `self.writer`.
+    pub(crate) fn encode_prepared_argb(
+        mut self,
+        argb: Vec<u32>,
+        width: u32,
+        height: u32,
+        has_alpha: bool,
+    ) -> EncodeResult<EncodeStats> {
+        validate_frame_dimensions(width, height, false).at()?;
+        let mut frame = Vec::new();
+        encode_frame_lossless_argb(
+            &mut frame,
+            argb,
+            width,
+            height,
+            has_alpha,
+            self.params.clone(),
+            self.stop,
+        )
+        .at_named("encode VP8L payload")?;
+        self.progress
+            .on_progress(100)
+            .map_err(|e| at!(EncodeError::from(e)))?;
 
-            write_chunk(self.writer, frame_chunk, &frame);
-
-            if !self.exif_metadata.is_empty() {
-                write_chunk(self.writer, b"EXIF", &self.exif_metadata);
-            }
-
-            if !self.xmp_metadata.is_empty() {
-                write_chunk(self.writer, b"XMP ", &self.xmp_metadata);
-            }
-        }
-
-        stats.coded_size = self.writer.len() as u32;
+        let stats = EncodeStats {
+            coded_size: self.write_container(width, height, b"VP8L", &frame, None, has_alpha),
+            ..Default::default()
+        };
         Ok(stats)
     }
 
     /// Same as [`Self::encode`], but routes through the lossy-with-
     /// diagnostics path so the caller receives the encoder's per-MB
     /// `segment_map` and grid dimensions alongside the standard
-    /// [`EncodeStats`]. The on-wire bytes are byte-identical to
-    /// `encode`'s output for the same inputs.
-    ///
-    /// This is the internal entry the `target-zensim` closed-loop
-    /// iteration uses for pass 1+ probes when per-segment correction is
-    /// active. Lossless and target_size/target_psnr search paths take the
-    /// regular `encode` route — the diagnostics are only meaningful for
-    /// single-pass lossy encodes.
-    ///
-    /// `target-zensim`-only — see [`EncodeDiagnostics`].
+    /// [`EncodeStats`].
     #[cfg(feature = "target-zensim")]
     pub(crate) fn encode_with_diagnostics(
-        self,
+        mut self,
         data: &[u8],
         width: u32,
         height: u32,
-        stride: usize,
+        stride_bytes: usize,
         color: PixelLayout,
     ) -> EncodeResult<(EncodeStats, EncodeDiagnostics)> {
         validate_frame_dimensions(width, height, self.params.use_lossy).at()?;
-        // Lossless and the no-target-zensim diagnostic path don't have
-        // segment_map. Emit an empty diagnostics struct in those cases —
-        // the iteration loop will fall back to global-q.
         if !self.params.use_lossy {
-            let stats = self.encode(data, width, height, stride, color)?;
+            let stats = self.encode(data, width, height, stride_bytes, color)?;
             return Ok((stats, EncodeDiagnostics::default()));
         }
 
         let mut frame = Vec::new();
-        // Content-based, like libwebp's WebPPictureHasTransparency: an opaque
-        // RGBA/BGRA/LA source carries no ALPH chunk and (absent metadata) uses
-        // the simple container. See `alpha_is_opaque`. (#38)
         let use_lossy = self.params.use_lossy;
-        let lossy_with_alpha =
-            use_lossy && color.has_alpha() && !alpha_is_opaque(data, width, height, stride, color);
+        let lossy_with_alpha = use_lossy
+            && color.has_alpha()
+            && !alpha_is_opaque(data, width, height, stride_bytes, color);
         let alpha_quality = self.params.alpha_quality;
         let alpha_effort = self.params.alpha_effort.unwrap_or(self.params.method);
         let alpha_cost_model = self.params.cost_model;
         let alloc_pref = self.params.alloc_pref;
-        let mut stats;
-        let diagnostics;
 
-        // Diagnostics-collecting lossy frame encode.
-        let frame_chunk: &[u8; 4] = b"VP8 ";
-        {
-            let (s, d) = super::vp8::encode_frame_lossy_with_diagnostics(
-                &mut frame,
+        let (mut stats, diagnostics) = super::vp8::encode_frame_lossy_with_diagnostics(
+            &mut frame,
+            data,
+            width,
+            height,
+            stride_bytes,
+            color,
+            &self.params,
+            self.stop,
+            self.progress,
+        )
+        .at_named("encode VP8 payload")?;
+
+        let alpha_chunk_data = if lossy_with_alpha {
+            let mut alpha_chunk = Vec::new();
+            encode_alpha_lossless(
+                &mut alpha_chunk,
                 data,
                 width,
                 height,
-                stride,
+                stride_bytes,
                 color,
-                &self.params,
+                alpha_quality,
+                alpha_effort,
+                alpha_cost_model,
+                alloc_pref,
                 self.stop,
-                self.progress,
             )
-            .at_named("encode VP8 payload")?;
-            stats = s;
-            diagnostics = d;
-        }
-
-        // Identical container assembly to `Self::encode`.
-        let use_simple_container = self.icc_profile.is_empty()
-            && self.exif_metadata.is_empty()
-            && self.xmp_metadata.is_empty()
-            && !lossy_with_alpha;
-
-        if use_simple_container {
-            self.writer.write_all(b"RIFF");
-            self.writer.write_u32_le(chunk_size(frame.len()) + 4);
-            self.writer.write_all(b"WEBP");
-            write_chunk(self.writer, frame_chunk, &frame);
+            .at_named("encode ALPH payload")?;
+            Some(alpha_chunk)
         } else {
-            let mut total_bytes = 22 + chunk_size(frame.len());
-            if !self.icc_profile.is_empty() {
-                total_bytes += chunk_size(self.icc_profile.len());
-            }
-            if !self.exif_metadata.is_empty() {
-                total_bytes += chunk_size(self.exif_metadata.len());
-            }
-            if !self.xmp_metadata.is_empty() {
-                total_bytes += chunk_size(self.xmp_metadata.len());
-            }
+            None
+        };
 
-            let alpha_chunk_data = if lossy_with_alpha {
-                let mut alpha_chunk = Vec::new();
-                encode_alpha_lossless(
-                    &mut alpha_chunk,
-                    data,
-                    width,
-                    height,
-                    stride,
-                    color,
-                    alpha_quality,
-                    alpha_effort,
-                    alpha_cost_model,
-                    alloc_pref,
-                    self.stop,
-                )
-                .at_named("encode ALPH payload")?;
-                total_bytes += chunk_size(alpha_chunk.len());
-                Some(alpha_chunk)
-            } else {
-                None
-            };
-
-            let mut flags = 0u8;
-            if !self.xmp_metadata.is_empty() {
-                flags |= 1 << 2;
-            }
-            if !self.exif_metadata.is_empty() {
-                flags |= 1 << 3;
-            }
-            if lossy_with_alpha || (!use_lossy && color.has_alpha()) {
-                flags |= 1 << 4;
-            }
-            if !self.icc_profile.is_empty() {
-                flags |= 1 << 5;
-            }
-
-            self.writer.write_all(b"RIFF");
-            self.writer.write_u32_le(total_bytes);
-            self.writer.write_all(b"WEBP");
-
-            let mut vp8x = Vec::new();
-            vp8x.push(flags);
-            vp8x.write_all(&[0; 3]);
-            vp8x.write_all(&(width - 1).to_le_bytes()[..3]);
-            vp8x.write_all(&(height - 1).to_le_bytes()[..3]);
-            write_chunk(self.writer, b"VP8X", &vp8x);
-
-            if !self.icc_profile.is_empty() {
-                write_chunk(self.writer, b"ICCP", &self.icc_profile);
-            }
-
-            if let Some(alpha_chunk) = alpha_chunk_data {
-                write_chunk(self.writer, b"ALPH", &alpha_chunk);
-            }
-
-            write_chunk(self.writer, frame_chunk, &frame);
-
-            if !self.exif_metadata.is_empty() {
-                write_chunk(self.writer, b"EXIF", &self.exif_metadata);
-            }
-
-            if !self.xmp_metadata.is_empty() {
-                write_chunk(self.writer, b"XMP ", &self.xmp_metadata);
-            }
-        }
-
-        stats.coded_size = self.writer.len() as u32;
+        let vp8x_has_alpha = lossy_with_alpha || (!use_lossy && color.has_alpha());
+        stats.coded_size = self.write_container(
+            width,
+            height,
+            b"VP8 ",
+            &frame,
+            alpha_chunk_data,
+            vp8x_has_alpha,
+        );
         Ok((stats, diagnostics))
     }
 }
@@ -2571,7 +2725,7 @@ mod tests {
             ..EncoderParams::default()
         });
         encoder
-            .encode(&img, 256, 256, 256, crate::PixelLayout::Rgba8)
+            .encode(&img, 256, 256, 256 * 4, crate::PixelLayout::Rgba8)
             .unwrap();
 
         let mut decoder = crate::WebPDecoder::new(&output).unwrap();
@@ -2592,7 +2746,7 @@ mod tests {
         let mut encoder = WebPEncoder::new(&mut output);
         encoder.set_exif_metadata(exif.clone());
         encoder
-            .encode(&img, 256, 256, 256, crate::PixelLayout::Rgb8)
+            .encode(&img, 256, 256, 256 * 3, crate::PixelLayout::Rgb8)
             .unwrap();
 
         let mut decoder = crate::WebPDecoder::new(&output).unwrap();
@@ -2629,7 +2783,7 @@ mod tests {
                 &img[..256 * 256 * 3],
                 256,
                 256,
-                256,
+                256 * 3,
                 crate::PixelLayout::Rgb8,
             )
             .unwrap();
@@ -2640,7 +2794,7 @@ mod tests {
         let mut encoder = WebPEncoder::new(&mut output);
         encoder.set_params(params.clone());
         encoder
-            .encode(&img, 256, 256, 256, crate::PixelLayout::Rgba8)
+            .encode(&img, 256, 256, 256 * 4, crate::PixelLayout::Rgba8)
             .unwrap();
         let decoded = webp::Decoder::new(&output).decode().unwrap();
         assert_eq!(img, *decoded);
@@ -2650,7 +2804,7 @@ mod tests {
         encoder.set_params(params.clone());
         encoder.set_icc_profile(vec![0; 10]);
         encoder
-            .encode(&img, 256, 256, 256, crate::PixelLayout::Rgba8)
+            .encode(&img, 256, 256, 256 * 4, crate::PixelLayout::Rgba8)
             .unwrap();
         let decoded = webp::Decoder::new(&output).decode().unwrap();
         assert_eq!(img, *decoded);
@@ -2660,7 +2814,7 @@ mod tests {
         encoder.set_params(params.clone());
         encoder.set_exif_metadata(vec![0; 10]);
         encoder
-            .encode(&img, 256, 256, 256, crate::PixelLayout::Rgba8)
+            .encode(&img, 256, 256, 256 * 4, crate::PixelLayout::Rgba8)
             .unwrap();
         let decoded = webp::Decoder::new(&output).decode().unwrap();
         assert_eq!(img, *decoded);
@@ -2672,7 +2826,7 @@ mod tests {
         encoder.set_icc_profile(vec![0; 8]);
         encoder.set_icc_profile(vec![0; 9]);
         encoder
-            .encode(&img, 256, 256, 256, crate::PixelLayout::Rgba8)
+            .encode(&img, 256, 256, 256 * 4, crate::PixelLayout::Rgba8)
             .unwrap();
         let decoded = webp::Decoder::new(&output).decode().unwrap();
         assert_eq!(img, *decoded);
@@ -2737,7 +2891,7 @@ mod tests {
                 ..EncoderParams::default()
             });
             encoder
-                .encode(&img, 64, 64, 64, crate::PixelLayout::Rgb8)
+                .encode(&img, 64, 64, 64 * 3, crate::PixelLayout::Rgb8)
                 .expect("encode under cost model variant");
             assert!(!output.is_empty(), "{model:?} produced empty output");
             // Decode round-trip — confirms the file is well-formed.

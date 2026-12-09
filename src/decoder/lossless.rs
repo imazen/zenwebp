@@ -397,15 +397,43 @@ impl<'a> LosslessDecoder<'a> {
         stride_bytes: usize,
         emit_rows: EmitRowsFn,
     ) -> Result<(), At<DecodeError>> {
-        self.decode_frame_into_internal(
+        self.decode_frame_with_target(
             width,
             height,
             implicit_dimensions,
-            output,
-            stride_bytes,
-            emit_rows,
+            RowTarget::Slice {
+                output,
+                stride_bytes,
+                emit_rows,
+            },
         )
         .map_err_at(DecodeError::from)
+    }
+
+    /// Decode a VP8L frame directly to a strip callback in L2-hot 16-row strips,
+    /// without allocating a full-frame RGB/RGBA output buffer.
+    ///
+    /// `on_strip(final_argb, final_width, y_start, num_rows)` receives each
+    /// inverse-transformed 16-row strip in top-to-bottom order and returns
+    /// `false` to abort early (e.g. on sink error). Returns `Ok(true)` if the
+    /// full image completed, or `Ok(false)` if `on_strip` requested early abort.
+    pub(crate) fn decode_frame_to_strips(
+        &mut self,
+        width: u32,
+        height: u32,
+        implicit_dimensions: bool,
+        on_strip: LosslessStripCallback<'_>,
+    ) -> Result<bool, At<DecodeError>> {
+        match self.decode_frame_with_target(
+            width,
+            height,
+            implicit_dimensions,
+            RowTarget::Callback(on_strip),
+        ) {
+            Ok(()) => Ok(true),
+            Err(err) if *err.error() == InternalDecodeError::SinkAborted => Ok(false),
+            Err(err) => Err(err.map_error(DecodeError::from)),
+        }
     }
 
     fn read_header(
@@ -467,14 +495,12 @@ impl<'a> LosslessDecoder<'a> {
         ))
     }
 
-    fn decode_frame_into_internal(
+    fn decode_frame_with_target(
         &mut self,
         width: u32,
         height: u32,
         implicit_dimensions: bool,
-        output: &mut [u8],
-        stride_bytes: usize,
-        emit_rows: EmitRowsFn,
+        target: RowTarget<'_>,
     ) -> Result<(), At<InternalDecodeError>> {
         self.read_header(width, height, implicit_dimensions)
             .at_named("read VP8L frame header")?;
@@ -504,9 +530,7 @@ impl<'a> LosslessDecoder<'a> {
             transformed_width,
             final_width: self.width,
             strip_buf,
-            output,
-            stride_bytes,
-            emit_rows,
+            target,
         };
 
         let res = self.decode_image_stream(
@@ -527,7 +551,7 @@ impl<'a> LosslessDecoder<'a> {
         ysize: u16,
         is_argb_img: bool,
         data: &mut [u32],
-        processor: Option<&mut RowProcessor<'_>>,
+        processor: Option<&mut RowProcessor<'_, '_>>,
     ) -> Result<(), At<InternalDecodeError>> {
         let color_cache_bits = self.read_color_cache()?;
         let color_cache = match color_cache_bits {
@@ -909,7 +933,7 @@ impl<'a> LosslessDecoder<'a> {
         huffman_info: HuffmanInfo,
         data: &mut [u32],
         report: Option<&dyn how_far::Report>,
-        processor: Option<&mut RowProcessor<'_>>,
+        processor: Option<&mut RowProcessor<'_, '_>>,
     ) -> Result<(), InternalDecodeError> {
         if huffman_info.color_cache.is_some() {
             self.decode_image_data_inner::<true>(
@@ -946,7 +970,7 @@ impl<'a> LosslessDecoder<'a> {
         mut huffman_info: HuffmanInfo,
         pixels: &mut [u32],
         report: Option<&dyn how_far::Report>,
-        mut processor: Option<&mut RowProcessor<'_>>,
+        mut processor: Option<&mut RowProcessor<'_, '_>>,
     ) -> Result<(), InternalDecodeError> {
         let w = usize::from(width);
         let h = usize::from(height);
@@ -1007,8 +1031,14 @@ impl<'a> LosslessDecoder<'a> {
                 // Flush any completed 16-row strips while they are still hot in L2 cache.
                 while index >= next_flush_pixel && last_flushed_row < h {
                     let flush_end = (last_flushed_row + NUM_STRIP_ROWS).min(h);
-                    if let Some(proc) = processor.as_deref_mut() {
-                        proc.process_strip(pixels, last_flushed_row, flush_end - last_flushed_row);
+                    if let Some(proc) = processor.as_deref_mut()
+                        && !proc.process_strip(
+                            pixels,
+                            last_flushed_row,
+                            flush_end - last_flushed_row,
+                        )
+                    {
+                        return Err(InternalDecodeError::SinkAborted);
                     }
                     last_flushed_row = flush_end;
                     next_flush_row = (last_flushed_row + NUM_STRIP_ROWS).min(h);
@@ -1207,8 +1237,10 @@ impl<'a> LosslessDecoder<'a> {
         // (a single long backward copy can jump past multiple strips to `num_values`).
         while last_flushed_row < h {
             let flush_end = (last_flushed_row + NUM_STRIP_ROWS).min(h);
-            if let Some(proc) = processor.as_deref_mut() {
-                proc.process_strip(pixels, last_flushed_row, flush_end - last_flushed_row);
+            if let Some(proc) = processor.as_deref_mut()
+                && !proc.process_strip(pixels, last_flushed_row, flush_end - last_flushed_row)
+            {
+                return Err(InternalDecodeError::SinkAborted);
             }
             last_flushed_row = flush_end;
         }
@@ -1277,20 +1309,32 @@ impl<'a> LosslessDecoder<'a> {
 // Strip processor & output emission
 // =============================================================================
 
-struct RowProcessor<'a> {
-    transforms: &'a [Option<TransformType>; NUM_TRANSFORM_TYPES],
-    transform_order: &'a [u8],
+/// Strip callback invoked by [`LosslessDecoder::decode_frame_to_strips`]:
+/// receives `(argb_pixels, final_width, y_start, num_rows)` and returns `false`
+/// to abort decoding early (e.g. on sink error).
+pub(crate) type LosslessStripCallback<'a> = &'a mut dyn FnMut(&[u32], usize, usize, usize) -> bool;
+
+enum RowTarget<'a> {
+    Slice {
+        output: &'a mut [u8],
+        stride_bytes: usize,
+        emit_rows: EmitRowsFn,
+    },
+    Callback(LosslessStripCallback<'a>),
+}
+
+struct RowProcessor<'t, 'o> {
+    transforms: &'t [Option<TransformType>; NUM_TRANSFORM_TYPES],
+    transform_order: &'t [u8],
     transformed_width: u16,
     final_width: u16,
     strip_buf: Vec<u32>,
-    output: &'a mut [u8],
-    stride_bytes: usize,
-    emit_rows: EmitRowsFn,
+    target: RowTarget<'o>,
 }
 
-impl RowProcessor<'_> {
+impl RowProcessor<'_, '_> {
     #[inline(never)]
-    fn process_strip(&mut self, pixels: &[u32], y_start: usize, num_rows: usize) {
+    fn process_strip(&mut self, pixels: &[u32], y_start: usize, num_rows: usize) -> bool {
         let tw = usize::from(self.transformed_width);
         let fw = usize::from(self.final_width);
         let src_strip = &pixels[y_start * tw..(y_start + num_rows) * tw];
@@ -1355,14 +1399,24 @@ impl RowProcessor<'_> {
             src_strip
         };
 
-        let dst_off = y_start * self.stride_bytes;
-        (self.emit_rows)(
-            final_pixels,
-            fw,
-            num_rows,
-            &mut self.output[dst_off..],
-            self.stride_bytes,
-        );
+        match &mut self.target {
+            RowTarget::Slice {
+                output,
+                stride_bytes,
+                emit_rows,
+            } => {
+                let dst_off = y_start * *stride_bytes;
+                (emit_rows)(
+                    final_pixels,
+                    fw,
+                    num_rows,
+                    &mut output[dst_off..],
+                    *stride_bytes,
+                );
+                true
+            }
+            RowTarget::Callback(cb) => cb(final_pixels, fw, y_start, num_rows),
+        }
     }
 }
 

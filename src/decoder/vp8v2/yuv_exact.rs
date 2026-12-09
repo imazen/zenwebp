@@ -249,26 +249,42 @@ pub(crate) fn yuv420_to_slice_sampled(
     }
 }
 
-/// Convert visible cache rows from one MB row directly to RGB output.
+/// Compute `(src_y_start, dst_img_y_row, num_y_rows)` for macroblock row `mby`.
+#[inline]
+pub(crate) fn strip_row_range(
+    mby: usize,
+    mbheight: usize,
+    extra_y_rows: usize,
+    height: usize,
+) -> (usize, usize, usize) {
+    let is_first_row = mby == 0;
+    let is_last_row = mby == mbheight - 1;
+
+    let (src_y_start, max_y_rows, dst_img_y_row) = if is_first_row && is_last_row {
+        (extra_y_rows, 16usize, 0usize)
+    } else if is_first_row {
+        (extra_y_rows, 16 - extra_y_rows, 0usize)
+    } else if is_last_row {
+        (0usize, extra_y_rows + 16, mby * 16 - extra_y_rows)
+    } else {
+        (0usize, 16usize, mby * 16 - extra_y_rows)
+    };
+
+    let num_y_rows = max_y_rows.min(height.saturating_sub(dst_img_y_row));
+    (src_y_start, dst_img_y_row, num_y_rows)
+}
+
+/// Convert a sub-range `sub_start..sub_start + sub_count` of the visible cache
+/// rows from one MB row directly into a strided destination slice `dst`.
 ///
-/// This is the streaming alternative to `yuv420_to_rgb_exact`: instead of
-/// building full-frame Y/U/V buffers and converting at the end, each MB row's
-/// cache is converted immediately after filtering.
+/// Row `k` (`0..sub_count`) is written to `dst[k * dst_stride .. k * dst_stride + width * format.bpp()]`.
+/// Padding bytes beyond `width * bpp` on each row (and trailing padding after the last row)
+/// are never read or written.
 ///
-/// # Arguments
-/// - `cache_y/u/v`: the row cache buffers (with extra rows + 16/8 MB rows + padding)
-/// - `cache_y_stride / cache_uv_stride`: stride between rows in cache
-/// - `extra_y_rows`: number of extra Y rows at top of cache (filter context, typically 8)
-/// - `mby`: current macroblock row index (0-based)
-/// - `mbheight`: total number of macroblock rows
-/// - `width / height`: visible pixel dimensions
-/// - `output`: pre-allocated RGB/RGBA output buffer (`width * height * bpp` bytes)
-/// - `bpp`: 3 (RGB) or 4 (RGBA)
-/// - `prev_last_u_row / prev_last_v_row`: the last visible UV row from the
-///   previous MB row's cache, used as the "far" chroma reference for the first
-///   even Y row at the MB boundary
+/// Unified kernel used by full-frame streaming decode, `Vp8StreamingDecoder`,
+/// and direct-to-sink `push_decoder` — guaranteed bit-identical across all paths.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn convert_cache_rows_to_slice(
+pub(crate) fn convert_cache_rows_substrip(
     cache_y: &[u8],
     cache_u: &[u8],
     cache_v: &[u8],
@@ -279,15 +295,21 @@ pub(super) fn convert_cache_rows_to_slice(
     mbheight: usize,
     width: usize,
     height: usize,
-    output: &mut [u8],
+    sub_start: usize,
+    sub_count: usize,
+    dst: &mut [u8],
     dst_stride: usize,
     format: OutputFormat,
     prev_last_u_row: &[u8],
     prev_last_v_row: &[u8],
 ) {
+    if sub_count == 0 || width == 0 {
+        return;
+    }
+
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = archmage::X64V3Token::summon() {
-        x86_impl::convert_cache_rows_v3(
+        x86_impl::convert_cache_rows_substrip_v3(
             token,
             cache_y,
             cache_u,
@@ -299,7 +321,9 @@ pub(super) fn convert_cache_rows_to_slice(
             mbheight,
             width,
             height,
-            output,
+            sub_start,
+            sub_count,
+            dst,
             dst_stride,
             format,
             prev_last_u_row,
@@ -312,35 +336,26 @@ pub(super) fn convert_cache_rows_to_slice(
     let row_bytes = width * bpp;
     let extra_uv_rows = extra_y_rows / 2;
     let is_first_row = mby == 0;
-    let is_last_row = mby == mbheight - 1;
-
-    let (src_y_start, num_y_rows, dst_img_y_row) = if is_first_row && is_last_row {
-        (extra_y_rows, 16usize, 0usize)
-    } else if is_first_row {
-        (extra_y_rows, 16 - extra_y_rows, 0usize)
-    } else if is_last_row {
-        (0usize, extra_y_rows + 16, mby * 16 - extra_y_rows)
-    } else {
-        (0usize, 16usize, mby * 16 - extra_y_rows)
-    };
+    let (src_y_start, dst_img_y_row, num_y_rows) =
+        strip_row_range(mby, mbheight, extra_y_rows, height);
+    debug_assert!(sub_start + sub_count <= num_y_rows);
 
     let chroma_width = (width + 1) / 2;
-    let num_y_rows = num_y_rows.min(height - dst_img_y_row);
-
     let first_cache_img_uv = if is_first_row {
         0isize - extra_uv_rows as isize
     } else {
         (mby * 8 - extra_uv_rows) as isize
     };
 
-    for i in 0..num_y_rows {
+    for k in 0..sub_count {
+        let i = sub_start + k;
         let cache_y_row = src_y_start + i;
         let img_y_row = dst_img_y_row + i;
-        let rgb_offset = img_y_row * dst_stride;
+        let rgb_offset = k * dst_stride;
 
         let y_start = cache_y_row * cache_y_stride;
         let y_row = &cache_y[y_start..y_start + width];
-        let rgb_row = &mut output[rgb_offset..rgb_offset + row_bytes];
+        let rgb_row = &mut dst[rgb_offset..rgb_offset + row_bytes];
 
         let img_uv_row = (img_y_row / 2) as isize;
         let cache_uv_row_signed = img_uv_row - first_cache_img_uv;
@@ -387,7 +402,6 @@ pub(super) fn convert_cache_rows_to_slice(
                     bpp,
                 );
             } else {
-                debug_assert!(cache_far_uv >= 0);
                 let far_start = cache_far_uv as usize * cache_uv_stride;
                 fill_2uv_dispatch(
                     rgb_row,
@@ -402,6 +416,50 @@ pub(super) fn convert_cache_rows_to_slice(
         }
         swizzle_row_inplace(rgb_row, format);
     }
+}
+
+/// Convert visible cache rows from one MB row directly to a full-frame RGB/RGBA/BGRA buffer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn convert_cache_rows_to_slice(
+    cache_y: &[u8],
+    cache_u: &[u8],
+    cache_v: &[u8],
+    cache_y_stride: usize,
+    cache_uv_stride: usize,
+    extra_y_rows: usize,
+    mby: usize,
+    mbheight: usize,
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    format: OutputFormat,
+    prev_last_u_row: &[u8],
+    prev_last_v_row: &[u8],
+) {
+    let (_, dst_img_y_row, num_y_rows) = strip_row_range(mby, mbheight, extra_y_rows, height);
+    if num_y_rows == 0 {
+        return;
+    }
+    convert_cache_rows_substrip(
+        cache_y,
+        cache_u,
+        cache_v,
+        cache_y_stride,
+        cache_uv_stride,
+        extra_y_rows,
+        mby,
+        mbheight,
+        width,
+        height,
+        0,
+        num_y_rows,
+        &mut output[dst_img_y_row * dst_stride..],
+        dst_stride,
+        format,
+        prev_last_u_row,
+        prev_last_v_row,
+    );
 }
 
 /// Dispatch 2-UV row conversion: use fused kernel for RGB (bpp=3), non-fused for RGBA.
@@ -423,135 +481,6 @@ fn fill_2uv_dispatch(
             [_v3, _neon, _wasm128, _scalar]
         );
     }
-}
-
-/// Convert visible cache rows from one MB row to a strip buffer (relative offset 0).
-///
-/// Same logic as `convert_cache_rows_to_rgb`, but writes to a strip buffer
-/// starting at byte 0 instead of an absolute position in a full-frame buffer.
-///
-/// Returns `(y_start, num_rows)` — the absolute Y row in the image where this
-/// strip begins and how many rows were written.
-#[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
-pub(crate) fn convert_cache_rows_to_strip(
-    cache_y: &[u8],
-    cache_u: &[u8],
-    cache_v: &[u8],
-    cache_y_stride: usize,
-    cache_uv_stride: usize,
-    extra_y_rows: usize,
-    mby: usize,
-    mbheight: usize,
-    width: usize,
-    height: usize,
-    strip: &mut [u8],
-    bpp: usize,
-    prev_last_u_row: &[u8],
-    prev_last_v_row: &[u8],
-) -> (usize, usize) {
-    let extra_uv_rows = extra_y_rows / 2;
-    let is_first_row = mby == 0;
-    let is_last_row = mby == mbheight - 1;
-
-    let (src_y_start, num_y_rows, dst_img_y_row) = if is_first_row && is_last_row {
-        (extra_y_rows, 16usize, 0usize)
-    } else if is_first_row {
-        (extra_y_rows, 16 - extra_y_rows, 0usize)
-    } else if is_last_row {
-        (0usize, extra_y_rows + 16, mby * 16 - extra_y_rows)
-    } else {
-        (0usize, 16usize, mby * 16 - extra_y_rows)
-    };
-
-    let chroma_width = (width + 1) / 2;
-    let num_y_rows = num_y_rows.min(height - dst_img_y_row);
-
-    let first_cache_img_uv = if is_first_row {
-        0isize - extra_uv_rows as isize
-    } else {
-        (mby * 8 - extra_uv_rows) as isize
-    };
-
-    for i in 0..num_y_rows {
-        let cache_y_row = src_y_start + i;
-        let img_y_row = dst_img_y_row + i;
-        // Write to strip at relative offset instead of absolute
-        let rgb_offset = i * width * bpp;
-
-        let y_start = cache_y_row * cache_y_stride;
-        let y_row = &cache_y[y_start..y_start + width];
-        let rgb_row = &mut strip[rgb_offset..rgb_offset + width * bpp];
-
-        let img_uv_row = (img_y_row / 2) as isize;
-        let cache_uv_row_signed = img_uv_row - first_cache_img_uv;
-        debug_assert!(cache_uv_row_signed >= 0, "cache UV row underflow");
-        let cache_uv_row = cache_uv_row_signed as usize;
-
-        let use_1uv = img_y_row == 0 || (img_y_row == height - 1 && height % 2 == 0);
-
-        if use_1uv {
-            let uv_start = cache_uv_row * cache_uv_stride;
-            fill_1uv_row(
-                rgb_row,
-                y_row,
-                &cache_u[uv_start..uv_start + chroma_width],
-                &cache_v[uv_start..uv_start + chroma_width],
-                bpp,
-            );
-        } else if img_y_row % 2 == 1 {
-            let near_start = cache_uv_row * cache_uv_stride;
-            let far_start = (cache_uv_row + 1) * cache_uv_stride;
-            attuned!(
-                fill_2uv_row(
-                    rgb_row,
-                    y_row,
-                    &cache_u[near_start..near_start + chroma_width],
-                    &cache_u[far_start..far_start + chroma_width],
-                    &cache_v[near_start..near_start + chroma_width],
-                    &cache_v[far_start..far_start + chroma_width],
-                    bpp,
-                ),
-                [_v3, _neon, _wasm128, _scalar]
-            );
-        } else {
-            let near_start = cache_uv_row * cache_uv_stride;
-            let img_far_uv = img_uv_row - 1;
-            let cache_far_uv = img_far_uv - first_cache_img_uv;
-
-            if cache_far_uv < 0 {
-                attuned!(
-                    fill_2uv_row(
-                        rgb_row,
-                        y_row,
-                        &cache_u[near_start..near_start + chroma_width],
-                        &prev_last_u_row[..chroma_width],
-                        &cache_v[near_start..near_start + chroma_width],
-                        &prev_last_v_row[..chroma_width],
-                        bpp,
-                    ),
-                    [_v3, _neon, _wasm128, _scalar]
-                );
-            } else {
-                debug_assert!(cache_far_uv >= 0);
-                let far_start = cache_far_uv as usize * cache_uv_stride;
-                attuned!(
-                    fill_2uv_row(
-                        rgb_row,
-                        y_row,
-                        &cache_u[near_start..near_start + chroma_width],
-                        &cache_u[far_start..far_start + chroma_width],
-                        &cache_v[near_start..near_start + chroma_width],
-                        &cache_v[far_start..far_start + chroma_width],
-                        bpp,
-                    ),
-                    [_v3, _neon, _wasm128, _scalar]
-                );
-            }
-        }
-    }
-
-    (dst_img_y_row, num_y_rows)
 }
 
 // ============================================================================
@@ -1504,7 +1433,7 @@ mod x86_impl {
 
     #[attune(v3, import_intrinsics, inline(hint))]
     #[allow(clippy::too_many_arguments)]
-    fn convert_cache_rows_fmt<const FMT: u8>(
+    fn convert_cache_rows_substrip_fmt<const FMT: u8>(
         cache_y: &[u8],
         cache_u: &[u8],
         cache_v: &[u8],
@@ -1515,7 +1444,9 @@ mod x86_impl {
         mbheight: usize,
         width: usize,
         height: usize,
-        output: &mut [u8],
+        sub_start: usize,
+        sub_count: usize,
+        dst: &mut [u8],
         dst_stride: usize,
         prev_last_u_row: &[u8],
         prev_last_v_row: &[u8],
@@ -1523,29 +1454,20 @@ mod x86_impl {
         let row_bytes = width * fmt_bpp(FMT);
         let extra_uv_rows = extra_y_rows / 2;
         let is_first_row = mby == 0;
-        let is_last_row = mby == mbheight - 1;
-
-        let (src_y_start, num_y_rows, dst_img_y_row) = if is_first_row && is_last_row {
-            (extra_y_rows, 16usize, 0usize)
-        } else if is_first_row {
-            (extra_y_rows, 16 - extra_y_rows, 0usize)
-        } else if is_last_row {
-            (0usize, extra_y_rows + 16, mby * 16 - extra_y_rows)
-        } else {
-            (0usize, 16usize, mby * 16 - extra_y_rows)
-        };
+        let (src_y_start, dst_img_y_row, num_y_rows) =
+            super::strip_row_range(mby, mbheight, extra_y_rows, height);
+        debug_assert!(sub_start + sub_count <= num_y_rows);
 
         let chroma_width = (width + 1) / 2;
-        let num_y_rows = num_y_rows.min(height - dst_img_y_row);
-
         let first_cache_img_uv = if is_first_row {
             0isize - extra_uv_rows as isize
         } else {
             (mby * 8 - extra_uv_rows) as isize
         };
 
-        let mut i = 0usize;
-        while i < num_y_rows {
+        let mut k = 0usize;
+        while k < sub_count {
+            let i = sub_start + k;
             let cache_y_row = src_y_start + i;
             let img_y_row = dst_img_y_row + i;
             let img_uv_row = (img_y_row / 2) as isize;
@@ -1557,14 +1479,14 @@ mod x86_impl {
             if use_1uv {
                 let y_start = cache_y_row * cache_y_stride;
                 let uv_start = cache_uv_row * cache_uv_stride;
-                let rgb_offset = img_y_row * dst_stride;
+                let rgb_offset = k * dst_stride;
                 fill_1uv_row_fmt::<FMT>(
-                    &mut output[rgb_offset..rgb_offset + row_bytes],
+                    &mut dst[rgb_offset..rgb_offset + row_bytes],
                     &cache_y[y_start..y_start + width],
                     &cache_u[uv_start..uv_start + chroma_width],
                     &cache_v[uv_start..uv_start + chroma_width],
                 );
-                i += 1;
+                k += 1;
             } else if img_y_row % 2 == 1 {
                 let near_start = cache_uv_row * cache_uv_stride;
                 let far_start = (cache_uv_row + 1) * cache_uv_stride;
@@ -1573,11 +1495,15 @@ mod x86_impl {
                 let v_top = &cache_v[near_start..near_start + chroma_width];
                 let v_bot = &cache_v[far_start..far_start + chroma_width];
 
-                if i + 1 < num_y_rows {
+                // Note: if `k + 1 < sub_count`, row `img_y_row + 1` is an even row strictly
+                // `< height` (since `sub_start + sub_count <= num_y_rows <= height - dst_img_y_row`),
+                // so `img_y_row + 1` can NEVER be `height - 1` when `height % 2 == 0` (that's odd!).
+                // Thus paired `fill_2uv_pair_avx2` is always exact for `(img_y_row, img_y_row + 1)`.
+                if k + 1 < sub_count {
                     let y0_start = cache_y_row * cache_y_stride;
                     let y1_start = (cache_y_row + 1) * cache_y_stride;
-                    let rgb0_off = img_y_row * dst_stride;
-                    let pair_out = &mut output[rgb0_off..rgb0_off + dst_stride + row_bytes];
+                    let rgb0_off = k * dst_stride;
+                    let pair_out = &mut dst[rgb0_off..rgb0_off + dst_stride + row_bytes];
                     let (r0_full, r1_full) = pair_out.split_at_mut(dst_stride);
                     fill_2uv_pair_avx2::<FMT>(
                         &mut r0_full[..row_bytes],
@@ -1589,23 +1515,23 @@ mod x86_impl {
                         v_top,
                         v_bot,
                     );
-                    i += 2;
+                    k += 2;
                 } else {
                     let y_start = cache_y_row * cache_y_stride;
-                    let rgb_offset = img_y_row * dst_stride;
+                    let rgb_offset = k * dst_stride;
                     fill_2uv_single_avx2::<FMT>(
-                        &mut output[rgb_offset..rgb_offset + row_bytes],
+                        &mut dst[rgb_offset..rgb_offset + row_bytes],
                         &cache_y[y_start..y_start + width],
                         u_top,
                         u_bot,
                         v_top,
                         v_bot,
                     );
-                    i += 1;
+                    k += 1;
                 }
             } else {
                 let y_start = cache_y_row * cache_y_stride;
-                let rgb_offset = img_y_row * dst_stride;
+                let rgb_offset = k * dst_stride;
                 let near_start = cache_uv_row * cache_uv_stride;
                 let img_far_uv = img_uv_row - 1;
                 let cache_far_uv = img_far_uv - first_cache_img_uv;
@@ -1622,14 +1548,14 @@ mod x86_impl {
                     )
                 };
                 fill_2uv_single_avx2::<FMT>(
-                    &mut output[rgb_offset..rgb_offset + row_bytes],
+                    &mut dst[rgb_offset..rgb_offset + row_bytes],
                     &cache_y[y_start..y_start + width],
                     &cache_u[near_start..near_start + chroma_width],
                     u_far,
                     &cache_v[near_start..near_start + chroma_width],
                     v_far,
                 );
-                i += 1;
+                k += 1;
             }
         }
     }
@@ -1697,10 +1623,10 @@ mod x86_impl {
         }
     }
 
-    /// Single `#[attune(wrap)]` entry per MB row for streaming cache → strided slice.
+    /// Single `#[attune(wrap)]` entry per substrip for streaming cache → strided slice.
     #[attune(wrap)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn convert_cache_rows_v3(
+    pub(super) fn convert_cache_rows_substrip_v3(
         _token: X64V3Token,
         cache_y: &[u8],
         cache_u: &[u8],
@@ -1712,7 +1638,9 @@ mod x86_impl {
         mbheight: usize,
         width: usize,
         height: usize,
-        output: &mut [u8],
+        sub_start: usize,
+        sub_count: usize,
+        dst: &mut [u8],
         dst_stride: usize,
         format: OutputFormat,
         prev_last_u_row: &[u8],
@@ -1720,7 +1648,7 @@ mod x86_impl {
     ) {
         macro_rules! go {
             ($fmt:expr) => {
-                convert_cache_rows_fmt::<{ $fmt }>(
+                convert_cache_rows_substrip_fmt::<{ $fmt }>(
                     cache_y,
                     cache_u,
                     cache_v,
@@ -1731,7 +1659,9 @@ mod x86_impl {
                     mbheight,
                     width,
                     height,
-                    output,
+                    sub_start,
+                    sub_count,
+                    dst,
                     dst_stride,
                     prev_last_u_row,
                     prev_last_v_row,

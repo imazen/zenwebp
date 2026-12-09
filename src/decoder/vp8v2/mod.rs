@@ -452,14 +452,41 @@ impl DecoderContext {
         Ok(())
     }
 
-    /// Decode one MB row and convert to RGB/RGBA in a strip buffer.
+    /// Decode one MB row and convert to `format` in a strip buffer with `dst_stride`.
     #[allow(dead_code)]
     pub(crate) fn decode_strip_mb_row(
         &mut self,
         mby: usize,
         strip: &mut [u8],
-        bpp: usize,
+        dst_stride: usize,
+        format: OutputFormat,
     ) -> Result<(usize, usize), InternalDecodeError> {
+        let mut out_range = (0usize, 0usize);
+        let res = self.decode_strip_mb_row_direct(mby, format, |y_start, num_rows, convert| {
+            out_range = (y_start, num_rows);
+            if num_rows > 0 {
+                convert(0, num_rows, strip, dst_stride);
+            }
+            Ok::<(), core::convert::Infallible>(())
+        })?;
+        let Ok(()) = res;
+        Ok(out_range)
+    }
+
+    /// Decode and filter one MB row, then let `emit` convert substrips directly
+    /// from the L1/L2-hot row cache into caller-owned strided destination buffers
+    /// (zero staging allocation, zero memcpy).
+    ///
+    /// `emit` receives `(y_start, num_rows, convert_substrip)` where
+    /// `convert_substrip(sub_start, sub_count, dst_slice, dst_stride)` converts
+    /// rows `sub_start..sub_start + sub_count` of this MB row's strip directly
+    /// into `dst_slice` with row byte stride `dst_stride` in `format`.
+    pub(crate) fn decode_strip_mb_row_direct<E>(
+        &mut self,
+        mby: usize,
+        format: OutputFormat,
+        emit: impl FnOnce(usize, usize, &dyn Fn(usize, usize, &mut [u8], usize)) -> Result<(), E>,
+    ) -> Result<Result<(), E>, InternalDecodeError> {
         let mbheight = usize::from(self.tables.mbheight);
         let width = usize::from(self.tables.width);
         let height = usize::from(self.tables.height);
@@ -480,22 +507,42 @@ impl DecoderContext {
         self.partitions = parts_owned;
         row_res?;
 
-        let (y_start, num_rows) = yuv_exact::convert_cache_rows_to_strip(
-            &self.cache_y,
-            &self.cache_u,
-            &self.cache_v,
-            self.cache_y_stride,
-            self.cache_uv_stride,
-            extra_y_rows,
-            mby,
-            mbheight,
-            width,
-            height,
-            strip,
-            bpp,
-            &self.prev_last_u_row,
-            &self.prev_last_v_row,
-        );
+        let (_, y_start, num_rows) =
+            yuv_exact::strip_row_range(mby, mbheight, extra_y_rows, height);
+        {
+            let cache_y = &self.cache_y;
+            let cache_u = &self.cache_u;
+            let cache_v = &self.cache_v;
+            let cache_y_stride = self.cache_y_stride;
+            let cache_uv_stride = self.cache_uv_stride;
+            let prev_u = &self.prev_last_u_row;
+            let prev_v = &self.prev_last_v_row;
+            let convert =
+                |sub_start: usize, sub_count: usize, dst: &mut [u8], dst_stride: usize| {
+                    yuv_exact::convert_cache_rows_substrip(
+                        cache_y,
+                        cache_u,
+                        cache_v,
+                        cache_y_stride,
+                        cache_uv_stride,
+                        extra_y_rows,
+                        mby,
+                        mbheight,
+                        width,
+                        height,
+                        sub_start,
+                        sub_count,
+                        dst,
+                        dst_stride,
+                        format,
+                        prev_u,
+                        prev_v,
+                    );
+                };
+            if let Err(err) = emit(y_start, num_rows, &convert) {
+                return Ok(Err(err));
+            }
+        }
 
         // Save boundary UV row for next MB row's fancy upsampling
         if mby + 1 < mbheight {
@@ -514,7 +561,7 @@ impl DecoderContext {
         self.left_border_u.fill(129u8);
         self.left_border_v.fill(129u8);
 
-        Ok((y_start, num_rows))
+        Ok(Ok(()))
     }
 
     /// Initialize boundary UV row buffers for streaming decode.

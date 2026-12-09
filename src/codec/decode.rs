@@ -127,6 +127,7 @@ pub(super) static DECODE_CAPABILITIES: zencodec::decode::DecodeCapabilities =
         .with_cheap_probe(true)
         .with_native_alpha(true)
         .with_streaming(true)
+        .with_push_decoder(true)
         .with_inventory(cfg!(feature = "inventory"))
         .with_enforces_max_pixels(true)
         .with_enforces_max_memory(true)
@@ -257,11 +258,29 @@ impl WebpDecodeJob {
             .max_input_bytes
             .or(self.config.inner.limits.max_file_size)
     }
-    fn native_streaming_decoder<'a>(
-        self,
-        data: Cow<'a, [u8]>,
+    /// Try to extract a static lossy VP8 bitstream (+ optional unfiltered alpha
+    /// plane) for native strip/direct-to-sink decoding.
+    ///
+    /// Returns `Ok(None)` when the file is not eligible for native VP8 strip
+    /// decoding (VP8L, animation, `UpsamplingMethod::Simple`, or non-identity
+    /// baked orientation). Returns `Err` for hard errors (input size limit,
+    /// malformed container, memory limit).
+    #[allow(clippy::type_complexity)]
+    fn prepare_vp8_stream<'a>(
+        &self,
+        data: &'a [u8],
+        cfg: &DecodeConfig,
         preferred: &[PixelFormat],
-    ) -> Result<WebpStreamingDecoder, At<zencodec::CodecError>> {
+    ) -> Result<
+        Option<(
+            &'a [u8],
+            Option<Vec<u8>>,
+            crate::decoder::vp8v2::OutputFormat,
+            PixelFormat,
+            ImageInfo,
+        )>,
+        At<zencodec::CodecError>,
+    > {
         if let Some(max) = self.effective_input_size_limit()
             && data.len() as u64 > max
         {
@@ -274,180 +293,104 @@ impl WebpDecodeJob {
             )));
         }
 
-        let cfg = self.build_config();
-        let dither_strength = cfg.dithering_strength;
-        // The strip pipeline only implements fancy upsampling. Reject
-        // point-sampled requests so callers fall back to the full decode,
-        // which honors `UpsamplingMethod::Simple`.
+        // The strip pipeline only implements fancy upsampling.
         if cfg.upsampling == crate::decoder::UpsamplingMethod::Simple {
-            return Err(zencodec::CodecError::of(at!(
-                DecodeError::UnsupportedFeature(
-                    "streaming decode supports fancy upsampling only".into(),
-                )
-            )));
+            return Ok(None);
         }
 
-        // Determine bpp from preferred list
-        let has_alpha_preferred = preferred.contains(&PixelFormat::RGBA8_SRGB)
-            || preferred.contains(&PixelFormat::BGRA8_SRGB);
-        let default_bpp: usize = if has_alpha_preferred { 4 } else { 3 };
-
-        // Parse RIFF/WebP container
-        let data_ref: &[u8] = &data;
-        if data_ref.len() < 20 {
-            return Err(zencodec::CodecError::of(at!(
-                DecodeError::NotEnoughInitData
-            )));
-        }
-        if &data_ref[..4] != b"RIFF" {
-            let mut sig = [0u8; 4];
-            sig.copy_from_slice(&data_ref[..4]);
-            return Err(zencodec::CodecError::of(at!(
-                DecodeError::RiffSignatureInvalid(sig)
-            )));
-        }
-        if &data_ref[8..12] != b"WEBP" {
-            let mut sig = [0u8; 4];
-            sig.copy_from_slice(&data_ref[8..12]);
-            return Err(zencodec::CodecError::of(at!(
-                DecodeError::WebpSignatureInvalid(sig)
-            )));
+        if data.len() < 20 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+            return Ok(None);
         }
 
-        let first_chunk = &data_ref[12..16];
-
-        match first_chunk {
+        let first_chunk = &data[12..16];
+        let (vp8_data, alpha_data_opt): (&'a [u8], Option<&'a [u8]>) = match first_chunk {
             b"VP8 " => {
                 let chunk_size =
-                    u32::from_le_bytes([data_ref[16], data_ref[17], data_ref[18], data_ref[19]])
-                        as usize;
+                    u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
                 let vp8_start = 20;
-                let vp8_end = (vp8_start + chunk_size).min(data_ref.len());
-                let vp8_data = &data_ref[vp8_start..vp8_end];
-
-                // Probe info for the trait
-                let native_info = crate::ImageInfo::from_webp(data_ref).ok();
-                let info = if let Some(ref ni) = native_info {
-                    to_image_info(ni, None)
-                } else {
-                    // Fallback: will be populated after header parse
-                    ImageInfo::new(0, 0, ImageFormat::WebP)
-                };
-
-                WebpStreamingDecoder::new(
-                    vp8_data,
-                    None,
-                    default_bpp,
-                    preferred,
-                    info,
-                    dither_strength,
-                    cfg.limits.alloc_pref,
-                )
-                .map_err(zencodec::CodecError::of)
+                let vp8_end = (vp8_start + chunk_size).min(data.len());
+                (&data[vp8_start..vp8_end], None)
             }
             b"VP8X" => {
-                use crate::mux::WebPDemuxer;
-                let demuxer = WebPDemuxer::new(data_ref)
-                    .map_err_at(|inner| {
-                        DecodeError::InvalidParameter(alloc::format!("demux error: {inner}"))
-                    })
-                    .map_err(zencodec::CodecError::of)?;
-
+                let Ok(demuxer) = crate::mux::WebPDemuxer::new(data) else {
+                    return Ok(None);
+                };
                 if demuxer.is_animated() {
-                    return Err(zencodec::CodecError::of(at!(
-                        DecodeError::UnsupportedFeature(
-                            "streaming decode does not support animation".into()
-                        )
-                    )));
+                    return Ok(None);
                 }
-
-                let frame = demuxer
-                    .frame(1)
-                    .ok_or_else(|| zencodec::CodecError::of(at!(DecodeError::ChunkMissing)))?;
-
+                let Some(frame) = demuxer.frame(1) else {
+                    return Ok(None);
+                };
                 if !frame.is_lossy {
-                    return Err(zencodec::CodecError::of(at!(
-                        DecodeError::UnsupportedFeature(
-                            "streaming decode only supports lossy VP8, got VP8L".into()
-                        )
-                    )));
+                    return Ok(None);
                 }
-
-                // Decode alpha plane up front (it's small: width*height bytes)
-                let alpha_plane = if let Some(alpha_data) = frame.alpha_data {
-                    let native_info =
-                        crate::ImageInfo::from_webp(data_ref).map_err(zencodec::CodecError::of)?;
-                    let w = native_info.width as u16;
-                    let h = native_info.height as u16;
-                    let alpha_chunk =
-                        crate::decoder::extended::read_alpha_chunk(alpha_data, w, h, &cfg.limits)
-                            .map_err(zencodec::CodecError::of)?;
-
-                    // Apply alpha filtering to produce final alpha plane
-                    let fw = usize::from(w);
-                    let fh = usize::from(h);
-                    // Full-frame alpha plane from header dims → fallible by
-                    // default (#63/#78-B).
-                    let mut alpha_out = crate::decoder::alloc_util::alloc_zeroed(
-                        cfg.limits.alloc_pref,
-                        true,
-                        fw * fh,
-                    )
-                    .map_err(|_| zencodec::CodecError::of(at!(DecodeError::MemoryLimitExceeded)))?;
-                    for y in 0..fh {
-                        for x in 0..fw {
-                            let predictor =
-                                crate::decoder::extended::get_alpha_predictor_from_alpha(
-                                    x,
-                                    y,
-                                    fw,
-                                    alpha_chunk.filtering_method,
-                                    &alpha_out,
-                                );
-                            let idx = y * fw + x;
-                            alpha_out[idx] = predictor.wrapping_add(alpha_chunk.data[idx]);
-                        }
-                    }
-                    Some(alpha_out)
-                } else {
-                    None
-                };
-
-                let native_info = crate::ImageInfo::from_webp(data_ref).ok();
-                let info = if let Some(ref ni) = native_info {
-                    to_image_info(ni, None)
-                } else {
-                    ImageInfo::new(0, 0, ImageFormat::WebP)
-                };
-
-                let bpp = if alpha_plane.is_some() {
-                    4
-                } else {
-                    default_bpp
-                };
-
-                WebpStreamingDecoder::new(
-                    frame.bitstream,
-                    alpha_plane,
-                    bpp,
-                    preferred,
-                    info,
-                    dither_strength,
-                    cfg.limits.alloc_pref,
-                )
-                .map_err(zencodec::CodecError::of)
+                (frame.bitstream, frame.alpha_data)
             }
-            b"VP8L" => Err(zencodec::CodecError::of(at!(
-                DecodeError::UnsupportedFeature(
-                    "streaming decode does not support lossless VP8L".into()
-                )
-            ))),
-            _ => Err(zencodec::CodecError::of(at!(
-                DecodeError::UnsupportedFeature(alloc::format!(
-                    "streaming decode: unsupported chunk type {first_chunk:?}"
-                ))
-            ))),
+            _ => return Ok(None),
+        };
+
+        let Ok(native_info) = crate::ImageInfo::from_webp(data) else {
+            return Ok(None);
+        };
+        if native_info.has_animation || !native_info.is_lossy {
+            return Ok(None);
         }
+        if native_info.has_alpha != alpha_data_opt.is_some() {
+            return Ok(None);
+        }
+
+        // Enforce dimension/pixel limits and cooperative cancellation before
+        // allocating or decoding any ALPH plane.
+        self.limits
+            .check_dimensions(native_info.width, native_info.height)
+            .map_err(|e| {
+                zencodec::CodecError::of(at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
+            })?;
+        if let Some(ref p) = self.pulse {
+            enough::Stop::check(p)
+                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::Cancelled(e))))?;
+        }
+
+        // Check if orientation needs a non-identity pixel transform.
+        let raw_info = to_image_info(&native_info, None);
+        let resolved_orient = if self.orientation.bakes() {
+            resolve_orientation(self.orientation, raw_info.orientation)
+        } else {
+            Orientation::Identity
+        };
+        if resolved_orient != Orientation::Identity {
+            return Ok(None);
+        }
+
+        let has_alpha = alpha_data_opt.is_some();
+        let (out_fmt, descriptor, mut info) =
+            resolve_decode_target(has_alpha, raw_info, self.policy.as_ref(), preferred)
+                .map_err(zencodec::CodecError::of)?;
+        info = report_probe_for_hint(info, self.orientation);
+        if let Ok(probe) = crate::detect::probe(data) {
+            info = info.with_source_encoding_details(probe);
+        }
+
+        // Decode and unfilter the alpha plane in-place (single w*h allocation).
+        let alpha_plane = if let Some(alpha_data) = alpha_data_opt {
+            let w = u16::try_from(native_info.width)
+                .map_err(|_| zencodec::CodecError::of(at!(DecodeError::ImageTooLarge)))?;
+            let h = u16::try_from(native_info.height)
+                .map_err(|_| zencodec::CodecError::of(at!(DecodeError::ImageTooLarge)))?;
+            let mut alpha_chunk =
+                crate::decoder::extended::read_alpha_chunk(alpha_data, w, h, &cfg.limits)
+                    .map_err(zencodec::CodecError::of)?;
+            crate::decoder::extended::unfilter_alpha_chunk_inplace(
+                &mut alpha_chunk,
+                usize::from(w),
+                usize::from(h),
+            );
+            Some(alpha_chunk.data)
+        } else {
+            None
+        };
+
+        Ok(Some((vp8_data, alpha_plane, out_fmt, descriptor, info)))
     }
 }
 
@@ -458,10 +401,8 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
     type AnimationFrameDec = WebpAnimationFrameDecoder;
 
     /// Cancellation and progress. Still decodes (one-shot, scanline-batch and
-    /// push) declare the image height and report decoded rows; with a pulse
-    /// the scanline-batch decoder takes its full-image path, like any stop
-    /// token. Animation decoders declare the frame count and report one unit
-    /// per decoded frame.
+    /// push) declare the image height and report decoded rows. Animation
+    /// decoders declare the frame count and report one unit per decoded frame.
     fn with_pulse(mut self, pulse: how_far::SharedPulse) -> Self {
         self.pulse = Some(pulse);
         self
@@ -614,30 +555,15 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         let native = crate::ImageInfo::from_webp(data)
             .at()
             .map_err(zencodec::CodecError::of)?;
-        let mut desc = if native.has_alpha {
-            PixelFormat::RGBA8_SRGB
-        } else {
-            PixelFormat::RGB8_SRGB
-        };
-        // Apply RGBA→BGRA negotiation if the stored preferred list requests it.
-        if !self.preferred.is_empty()
-            && self.preferred.contains(&PixelFormat::BGRA8_SRGB)
-            && desc == PixelFormat::RGBA8_SRGB
-        {
-            desc = PixelFormat::BGRA8_SRGB;
-        }
-        let info = to_image_info(&native, None);
-        desc = zencodec::helpers::pixel_format_for_decoded_pixels(
-            desc.layout(),
-            &info.source_color,
-            None,
+        let raw_info = to_image_info(&native, None);
+        let (_, desc, _) = resolve_decode_target(
+            native.has_alpha,
+            raw_info,
+            self.policy.as_ref(),
+            &self.preferred,
         )
-        .map_err(decode_color_error)
         .at()
         .map_err(zencodec::CodecError::of)?;
-        desc = retained_decode_spec(desc, &self.apply_policy_to_info(info))
-            .at()
-            .map_err(zencodec::CodecError::of)?;
         // Report the post-orientation output geometry + the transform the
         // decoder will apply. `Preserve` applies nothing (output = stored dims);
         // a bake hint outputs the resolved orientation's dims and records it.
@@ -689,19 +615,36 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
                 alloc::boxed::Box::new(error)
             ))
         })?;
-        // The strip core handles native lossy pixels. Other modes use the
-        // one-shot decoder as a full-image batch, which StreamingDecode permits.
-        // This also preserves orientation, policy, format and limit semantics.
-        if !self.orientation.bakes()
-            && self.policy.is_none()
-            && self.pulse.is_none()
-            && self.limits.max_memory_bytes.is_none()
-            && preferred.is_empty()
-            && let Ok(stream) = self
-                .clone()
-                .native_streaming_decoder(Cow::Borrowed(&data), preferred)
+        // Native macroblock-row strip decoding for static lossy VP8 images
+        // (supports preferred RGB8/RGBA8/BGRA8, decode policy, pulse cancellation
+        // & row progress, memory limits, and upright OrientationHint::Correct).
+        let cfg = self.build_config();
+        if let Some((vp8_data, alpha_plane, out_fmt, descriptor, stream_info)) =
+            self.prepare_vp8_stream(&data, &cfg, preferred)?
         {
-            return Ok(stream);
+            match WebpStreamingDecoder::new(
+                vp8_data,
+                alpha_plane,
+                out_fmt,
+                descriptor,
+                stream_info,
+                cfg.dithering_strength,
+                &cfg.limits,
+                self.pulse.clone(),
+            ) {
+                Ok(stream) => return Ok(stream),
+                Err(err)
+                    if matches!(
+                        err.error(),
+                        DecodeError::Cancelled(_) | DecodeError::MemoryLimitExceeded
+                    ) =>
+                {
+                    return Err(zencodec::CodecError::of(err));
+                }
+                Err(_) => {
+                    // Structural fallback (e.g. filter-off extra_y_rows < 2).
+                }
+            }
         }
         let output = self.decoder(data, preferred)?.decode()?;
         Ok(WebpStreamingDecoder::from_output(output))
@@ -842,11 +785,20 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
 
         let canvas_width = anim_info.canvas_width;
         let canvas_height = anim_info.canvas_height;
-        let bpp: usize = frame_spec.layout().bytes_per_pixel();
-        let buf_size = shared_info.width as usize * shared_info.height as usize * bpp;
-        // Canvas-sized composited-frame buffer → fallible by default (#63).
-        let frame_buf = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, true, buf_size)
-            .map_err(|_| zencodec::CodecError::of(at!(DecodeError::MemoryLimitExceeded)))?;
+        // Defer `frame_buf` allocation when `render_next_frame` can borrow the
+        // composited canvas directly (`native_layout == frame_layout` and
+        // identity orientation); `render_next_frame_owned` allocates lazily.
+        let borrow_direct =
+            native_spec.layout() == frame_spec.layout() && orientation.is_identity();
+        let frame_buf = if borrow_direct {
+            Vec::new()
+        } else {
+            let bpp: usize = frame_spec.layout().bytes_per_pixel();
+            let buf_size = shared_info.width as usize * shared_info.height as usize * bpp;
+            // Canvas-sized composited-frame buffer → fallible by default (#63).
+            crate::decoder::alloc_util::alloc_zeroed(alloc_pref, true, buf_size)
+                .map_err(|_| zencodec::CodecError::of(at!(DecodeError::MemoryLimitExceeded)))?
+        };
 
         Ok(WebpAnimationFrameDecoder {
             inner: WebpAnimationInner::Native(alloc::boxed::Box::new(
@@ -932,21 +884,6 @@ impl WebpDecoder<'_> {
         req
     }
 
-    fn select_output_format(
-        &self,
-        has_alpha: bool,
-    ) -> (crate::decoder::vp8v2::OutputFormat, PixelFormat) {
-        use crate::decoder::vp8v2::OutputFormat;
-        let want_bgra = has_alpha && self.preferred.contains(&PixelFormat::BGRA8_SRGB);
-        if want_bgra {
-            (OutputFormat::Bgra, PixelFormat::BGRA8_SRGB)
-        } else if has_alpha {
-            (OutputFormat::Rgba, PixelFormat::RGBA8_SRGB)
-        } else {
-            (OutputFormat::Rgb, PixelFormat::RGB8_SRGB)
-        }
-    }
-
     fn finalize_decode_output(
         &self,
         data: &[u8],
@@ -1012,51 +949,86 @@ impl WebpDecoder<'_> {
         self.do_decode_general(data)
     }
 
-    /// Decode lossy VP8 direct path (single-pass RGB8, RGBA8, or BGRA8 with alpha).
+    /// Decode lossy VP8 direct path (single-pass RGB8, RGBA8, or BGRA8 — including
+    /// opaque images requesting BGRA8/RGBA8 directly without a second full-frame alloc).
     fn do_decode_lossy(&self, data: &[u8]) -> Result<DecodeOutput, At<DecodeError>> {
         let native_info = crate::ImageInfo::from_webp(data).ok();
-        let has_alpha = native_info.as_ref().is_some_and(|i| i.has_alpha);
-        let (out_fmt, base_spec) = self.select_output_format(has_alpha);
+        if let Some(ref ni) = native_info {
+            let raw_info = to_image_info(ni, None);
+            let (out_fmt, target_spec, info) = resolve_decode_target(
+                ni.has_alpha,
+                raw_info,
+                self.policy.as_ref(),
+                &self.preferred,
+            )?;
+            let (pixels, w, h) = self
+                .decode_request(data)
+                .decode_lossy_format(out_fmt)
+                .at()?;
+            let w = u32::from(w);
+            let h = u32::from(h);
+            let buf = PixelBuf::from_bytes(pixels, w, h, target_spec)
+                .map_err(decoded_pixel_count_error)?
+                .with_origin(info.source_color.color_origin());
+            let mut output = DecodeOutput::new(buf, info);
+            if let Ok(probe) = crate::detect::probe(data) {
+                output = output.with_source_encoding_details(probe);
+            }
+            return Ok(output);
+        }
 
         let (pixels, w, h) = self
             .decode_request(data)
-            .decode_lossy_format(out_fmt)
+            .decode_lossy_format(crate::decoder::vp8v2::OutputFormat::Rgb)
             .at()?;
         let w = u32::from(w);
         let h = u32::from(h);
-        let buf =
-            PixelBuf::from_bytes(pixels, w, h, base_spec).map_err(decoded_pixel_count_error)?;
-
-        self.finalize_decode_output(data, buf, w, h, has_alpha, native_info.as_ref())
+        let buf = PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGB8_SRGB)
+            .map_err(decoded_pixel_count_error)?;
+        self.finalize_decode_output(data, buf, w, h, false, None)
     }
 
     /// General decode path (handles lossless VP8L, animation frames, etc.).
     fn do_decode_general(&self, data: &[u8]) -> Result<DecodeOutput, At<DecodeError>> {
         let native_info = crate::ImageInfo::from_webp(data).ok();
-        let (buf, w, h) = if let Some(ref ni) = native_info {
-            let (out_fmt, base_spec) = self.select_output_format(ni.has_alpha);
-            let (pixels, w, h) = self.decode_request(data).decode_format(out_fmt).at()?;
-            let buf =
-                PixelBuf::from_bytes(pixels, w, h, base_spec).map_err(decoded_pixel_count_error)?;
-            (buf, w, h)
-        } else {
-            let (pixels, w, h, layout) = self.decode_request(data).decode().at()?;
-            let buf = match layout {
-                PixelLayout::Rgb8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGB8_SRGB)
-                    .map_err(decoded_pixel_count_error)?,
-                PixelLayout::Rgba8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGBA8_SRGB)
-                    .map_err(decoded_pixel_count_error)?,
-                _ => {
-                    let (rgba_pixels, rw, rh) = self.decode_request(data).decode_rgba().at()?;
-                    PixelBuf::from_bytes(rgba_pixels, rw, rh, PixelFormat::RGBA8_SRGB)
-                        .map_err(decoded_pixel_count_error)?
-                }
-            };
-            (buf, w, h)
-        };
+        if let Some(ref ni) = native_info {
+            let raw_info = to_image_info(ni, None);
+            let (out_fmt, target_spec, info) = resolve_decode_target(
+                ni.has_alpha,
+                raw_info,
+                self.policy.as_ref(),
+                &self.preferred,
+            )?;
+            let (mut pixels, w, h) = self.decode_request(data).decode_format(out_fmt).at()?;
+            if !ni.has_alpha && out_fmt.bpp() == 4 {
+                // Opaque image decoded directly into 4-channel RGBA8/BGRA8 (AlphaMode::Opaque):
+                // guarantee alpha bytes are 255 even on crafted VP8L with alpha_is_used=0.
+                let _ = crate::packed_pixels::fill_alpha_bgra(&mut pixels);
+            }
+            let buf = PixelBuf::from_bytes(pixels, w, h, target_spec)
+                .map_err(decoded_pixel_count_error)?
+                .with_origin(info.source_color.color_origin());
+            let mut output = DecodeOutput::new(buf, info);
+            if let Ok(probe) = crate::detect::probe(data) {
+                output = output.with_source_encoding_details(probe);
+            }
+            return Ok(output);
+        }
 
+        let (pixels, w, h, layout) = self.decode_request(data).decode().at()?;
+        let buf = match layout {
+            PixelLayout::Rgb8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGB8_SRGB)
+                .map_err(decoded_pixel_count_error)?,
+            PixelLayout::Rgba8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGBA8_SRGB)
+                .map_err(decoded_pixel_count_error)?,
+            _ => {
+                let (rgba_pixels, rw, rh) = self.decode_request(data).decode_rgba().at()?;
+                PixelBuf::from_bytes(rgba_pixels, rw, rh, PixelFormat::RGBA8_SRGB)
+                    .map_err(decoded_pixel_count_error)?
+            }
+        };
         let has_alpha = buf.format().layout().order().has_alpha_slot();
-        self.finalize_decode_output(data, buf, w, h, has_alpha, native_info.as_ref())
+        self.finalize_decode_output(data, buf, w, h, has_alpha, None)
     }
 }
 
@@ -1113,6 +1085,45 @@ pub(super) fn negotiated_target_spec(
         .ok()
 }
 
+/// Resolve the direct decode output format, final [`PixelFormat`], and
+/// policy-filtered [`ImageInfo`] consistently across `output_info`, `decode`,
+/// `streaming_decoder`, and `push_decoder`.
+pub(super) fn resolve_decode_target(
+    has_alpha: bool,
+    raw_info: ImageInfo,
+    policy: Option<&zencodec::decode::DecodePolicy>,
+    preferred: &[PixelFormat],
+) -> Result<(crate::decoder::vp8v2::OutputFormat, PixelFormat, ImageInfo), At<DecodeError>> {
+    use crate::decoder::vp8v2::OutputFormat;
+
+    let native_layout = if has_alpha {
+        SampleLayout::RGBA8
+    } else {
+        SampleLayout::RGB8
+    };
+    let source_spec = zencodec::helpers::pixel_format_for_decoded_pixels(
+        native_layout,
+        &raw_info.source_color,
+        None,
+    )
+    .map_err(decode_color_error)?;
+    let info = apply_decode_policy(policy, raw_info);
+    let native_spec = retained_decode_spec(source_spec, &info)?;
+    let target_spec = if preferred.is_empty() {
+        native_spec
+    } else {
+        negotiated_target_spec(&native_spec, preferred, zenpixels::SampleClaims::NONE)
+            .unwrap_or(native_spec)
+    };
+    let out_fmt = match target_spec.layout() {
+        SampleLayout::BGRA8 => OutputFormat::Bgra,
+        SampleLayout::RGBA8 => OutputFormat::Rgba,
+        SampleLayout::RGB8 => OutputFormat::Rgb,
+        _ => unreachable!("WEBP_DECODE_TARGETS only contains RGB8, RGBA8, BGRA8"),
+    };
+    Ok((out_fmt, target_spec, info))
+}
+
 /// Apply source-aware preferred format negotiation to decoded output.
 pub(super) fn negotiate_format(
     mut pixels: PixelBuf,
@@ -1123,6 +1134,10 @@ pub(super) fn negotiate_format(
     else {
         return Ok(pixels);
     };
+
+    if pixels.format() == &dst_fmt {
+        return Ok(pixels);
+    }
 
     // Fast zero-allocation in-place swizzle for RGBA8 -> BGRA8 preserving source color space.
     if pixels.format().layout() == SampleLayout::RGBA8 && dst_fmt.layout() == SampleLayout::BGRA8 {
@@ -1197,97 +1212,327 @@ pub(super) fn push_full_image_to_sink<'a>(
     Ok(OutputInfo::full_decode(width, height, spec).with_orientation_applied(orientation))
 }
 
-// ── push_decoder dispatch ─────────────────────────────────────────────────
+// ── push_decoder direct-to-sink paths (VP8 & VP8L) ────────────────────────
 
-/// Return `true` iff the input is a lossy VP8 single image eligible for
-/// zero-copy streaming decode.
-///
-/// The check is intentionally quick — just enough to decide between the
-/// native streaming path and the full-decode fallback:
-///
-/// * `VP8 ` chunk after the RIFF/WEBP magic → lossy bitstream, eligible.
-/// * `VP8X` chunk → inspect VP8X flags. Animations, VP8L bitstreams, and
-///   truly unknown encodings disqualify; plain lossy (optionally with ALPH)
-///   qualifies.
-/// * Anything else (VP8L as the first chunk, truncated, unknown) is not
-///   eligible.
-fn is_lossy_streaming_candidate(data: &[u8]) -> bool {
-    let Ok(info) = crate::detect::probe(data) else {
-        return false;
-    };
-    !info.has_animation && matches!(info.bitstream, crate::detect::BitstreamType::Lossy { .. })
+enum DirectPushOutcome {
+    Done(OutputInfo),
+    Fallback,
 }
 
-/// Native row-streaming `push_decoder` for lossy VP8.
+fn row_metadata_for_info(info: &ImageInfo) -> zencodec::decode::RowMetadata {
+    let origin = info.source_color.color_origin();
+    let mut meta = zencodec::decode::RowMetadata::default();
+    if origin != zenpixels::ColorOrigin::assumed() {
+        meta.origin = Some(origin);
+    }
+    meta
+}
+
+/// Direct-to-sink VP8 push decode: converts each macroblock row straight from
+/// the L1/L2-hot VP8 row cache into the sink's strided `PixelViewMut` bands
+/// with zero `strip_buf` allocation and zero pixel memcpy (#123).
+fn push_vp8_direct_to_sink(
+    job: &WebpDecodeJob,
+    data: &[u8],
+    sink: &mut dyn zencodec::decode::DecodeRowSink,
+    preferred: &[PixelFormat],
+) -> Result<DirectPushOutcome, At<zencodec::CodecError>> {
+    let cfg = job.build_config();
+    let Some((vp8_data, alpha_plane, out_fmt, descriptor, info)) =
+        job.prepare_vp8_stream(data, &cfg, preferred)?
+    else {
+        return Ok(DirectPushOutcome::Fallback);
+    };
+
+    let mut ctx = crate::decoder::vp8v2::DecoderContext::new()
+        .with_dithering_strength(cfg.dithering_strength);
+    ctx.set_alloc_pref(cfg.limits.alloc_pref);
+    if ctx.read_frame_header(vp8_data).is_err() {
+        return Ok(DirectPushOutcome::Fallback);
+    }
+
+    let width = u32::from(ctx.width());
+    let height = u32::from(ctx.height());
+    if width != info.width || height != info.height {
+        return Ok(DirectPushOutcome::Fallback);
+    }
+    let mbheight = usize::from(ctx.mbheight());
+    let extra_y_rows = ctx.extra_y_rows();
+
+    if extra_y_rows < 2 {
+        return Ok(DirectPushOutcome::Fallback);
+    }
+
+    let alpha_bytes = alpha_plane.as_ref().map_or(0, Vec::len);
+    let row_cache_bytes = (width as usize).div_ceil(16) * 16 * (extra_y_rows + 16) * 3 / 2;
+    cfg.limits
+        .check_memory(alpha_bytes.saturating_add(row_cache_bytes))
+        .map_err(zencodec::CodecError::of)?;
+
+    ctx.init_streaming_uv_buffers();
+
+    if let Some(ref p) = job.pulse
+        && how_far::Report::may_report(p)
+    {
+        crate::pulse::declare_total(p, u64::from(height));
+    }
+
+    sink.begin(width, height, descriptor.clone())
+        .map_err(wrap_sink_to_codec)?;
+
+    let max_rows = sink.max_buffer_rows().get() as usize;
+    let row_meta = row_metadata_for_info(&info);
+    let fw = width as usize;
+    let alpha_offset = out_fmt.alpha_offset();
+
+    for mby in 0..mbheight {
+        if let Some(ref p) = job.pulse {
+            enough::Stop::check(p)
+                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::Cancelled(e))))?;
+        }
+
+        let mut emitted_rows = 0usize;
+        let sink_res = ctx
+            .decode_strip_mb_row_direct(mby, out_fmt, |y_start, num_rows, convert_substrip| {
+                emitted_rows = num_rows;
+                let mut offset = 0usize;
+                while offset < num_rows {
+                    let chunk_rows = max_rows.min(num_rows - offset);
+                    let mut dst = sink.provide_buffer_with_metadata(
+                        zencodec::decode::BatchMeta::final_rows((y_start + offset) as u32),
+                        zencodec::decode::StripDimensions::new(width, chunk_rows as u32),
+                        &descriptor,
+                        &row_meta,
+                    )?;
+                    if dst.width() != width
+                        || dst.height() != chunk_rows as u32
+                        || dst.format() != &descriptor
+                    {
+                        return Err(
+                            "sink returned a buffer with a different geometry or descriptor".into(),
+                        );
+                    }
+                    for mut band in dst.bands_mut() {
+                        let band_rel_y = band.start_y() as usize;
+                        let band_h = band.height() as usize;
+                        let band_stride = band.stride_bytes();
+                        let band_bytes = band.as_bytes_mut();
+                        convert_substrip(offset + band_rel_y, band_h, band_bytes, band_stride);
+                        if let (Some(alpha), Some(a_off)) = (alpha_plane.as_deref(), alpha_offset) {
+                            let img_y_base = y_start + offset + band_rel_y;
+                            for r in 0..band_h {
+                                let img_y = img_y_base + r;
+                                let a_row = &alpha[img_y * fw..img_y * fw + fw];
+                                let dst_row = &mut band_bytes[r * band_stride..][..fw * 4];
+                                for (px, &a) in
+                                    dst_row.as_chunks_mut::<4>().0.iter_mut().zip(a_row.iter())
+                                {
+                                    px[a_off] = a;
+                                }
+                            }
+                        }
+                    }
+                    offset += chunk_rows;
+                }
+                Ok::<(), SinkError>(())
+            })
+            .map_err(|e| zencodec::CodecError::of(at!(DecodeError::from(e))))?;
+
+        sink_res.map_err(wrap_sink_to_codec)?;
+
+        if let Some(ref p) = job.pulse
+            && how_far::Report::may_report(p)
+            && emitted_rows > 0
+        {
+            how_far::Report::advance(p, emitted_rows as u64);
+        }
+    }
+
+    sink.finish().map_err(wrap_sink_to_codec)?;
+    Ok(DirectPushOutcome::Done(
+        OutputInfo::full_decode(width, height, descriptor)
+            .with_orientation_applied(Orientation::Identity),
+    ))
+}
+
+/// Direct-to-sink VP8L push decode: emits each L2-hot 16-row inverse-transformed
+/// strip straight into the sink's strided `PixelViewMut` bands with zero
+/// full-frame output buffer allocation (#123).
+fn push_vp8l_direct_to_sink(
+    job: &WebpDecodeJob,
+    data: &[u8],
+    sink: &mut dyn zencodec::decode::DecodeRowSink,
+    preferred: &[PixelFormat],
+) -> Result<DirectPushOutcome, At<zencodec::CodecError>> {
+    use crate::decoder::lossless::{EmitRowsFn, emit_bgra_rows, emit_rgb_rows, emit_rgba_rows};
+    use crate::decoder::vp8v2::OutputFormat;
+
+    if let Some(max) = job.effective_input_size_limit()
+        && data.len() as u64 > max
+    {
+        return Err(zencodec::CodecError::of(at!(
+            DecodeError::InvalidParameter(alloc::format!(
+                "input size {} exceeds limit {}",
+                data.len(),
+                max
+            ))
+        )));
+    }
+
+    if let Some(ref p) = job.pulse {
+        enough::Stop::check(p)
+            .map_err(|e| zencodec::CodecError::of(at!(DecodeError::Cancelled(e))))?;
+    }
+
+    let cfg = job.build_config();
+    let (stop, pulse) = native_controls(job.pulse.as_ref());
+    let mut decoder = match crate::WebPDecoder::new_with_options_and_limits(
+        data,
+        cfg.to_options(),
+        cfg.limits,
+        stop,
+        pulse,
+    ) {
+        Ok(d) => d,
+        Err(e)
+            if matches!(
+                e.error(),
+                DecodeError::Cancelled(_) | DecodeError::MemoryLimitExceeded
+            ) =>
+        {
+            return Err(zencodec::CodecError::of(e));
+        }
+        Err(_) => return Ok(DirectPushOutcome::Fallback),
+    };
+
+    if !decoder.is_static_lossless() {
+        return Ok(DirectPushOutcome::Fallback);
+    }
+
+    let (width, height) = decoder.dimensions();
+    job.limits.check_dimensions(width, height).map_err(|e| {
+        zencodec::CodecError::of(at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
+    })?;
+
+    let native_info = decoder.info();
+    let raw_info = to_image_info(&native_info, None);
+    let resolved_orient = if job.orientation.bakes() {
+        resolve_orientation(job.orientation, raw_info.orientation)
+    } else {
+        Orientation::Identity
+    };
+    if resolved_orient != Orientation::Identity {
+        return Ok(DirectPushOutcome::Fallback);
+    }
+
+    let has_alpha = native_info.has_alpha;
+    let (out_fmt, descriptor, info) =
+        resolve_decode_target(has_alpha, raw_info, job.policy.as_ref(), preferred)
+            .map_err(zencodec::CodecError::of)?;
+
+    let emit_rows: EmitRowsFn = match out_fmt {
+        OutputFormat::Rgb => emit_rgb_rows,
+        OutputFormat::Rgba => emit_rgba_rows,
+        OutputFormat::Bgra => emit_bgra_rows,
+        _ => unreachable!("resolve_decode_target only returns Rgb/Rgba/Bgra"),
+    };
+    let force_opaque_alpha = !has_alpha && out_fmt.bpp() == 4;
+
+    sink.begin(width, height, descriptor.clone())
+        .map_err(wrap_sink_to_codec)?;
+
+    let max_rows = sink.max_buffer_rows().get() as usize;
+    let row_meta = row_metadata_for_info(&info);
+    let mut sink_err: Option<SinkError> = None;
+
+    let decode_res = decoder.read_lossless_to_strips(&mut |final_argb, fw, y_start, num_rows| {
+        let mut offset = 0usize;
+        while offset < num_rows {
+            let chunk_rows = max_rows.min(num_rows - offset);
+            let mut dst = match sink.provide_buffer_with_metadata(
+                zencodec::decode::BatchMeta::final_rows((y_start + offset) as u32),
+                zencodec::decode::StripDimensions::new(width, chunk_rows as u32),
+                &descriptor,
+                &row_meta,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    sink_err = Some(e);
+                    return false;
+                }
+            };
+            if dst.width() != width
+                || dst.height() != chunk_rows as u32
+                || dst.format() != &descriptor
+            {
+                sink_err =
+                    Some("sink returned a buffer with a different geometry or descriptor".into());
+                return false;
+            }
+            for mut band in dst.bands_mut() {
+                let band_rel_y = band.start_y() as usize;
+                let band_h = band.height() as usize;
+                let band_stride = band.stride_bytes();
+                let band_bytes = band.as_bytes_mut();
+                let sub_y = offset + band_rel_y;
+                let sub_argb = &final_argb[sub_y * fw..(sub_y + band_h) * fw];
+                emit_rows(sub_argb, fw, band_h, band_bytes, band_stride);
+                if force_opaque_alpha {
+                    for r in 0..band_h {
+                        let _ = crate::packed_pixels::fill_alpha_bgra(
+                            &mut band_bytes[r * band_stride..][..fw * 4],
+                        );
+                    }
+                }
+            }
+            offset += chunk_rows;
+        }
+        true
+    });
+
+    if let Some(err) = sink_err {
+        return Err(wrap_sink_to_codec(err));
+    }
+    decode_res.map_err(zencodec::CodecError::of)?;
+
+    sink.finish().map_err(wrap_sink_to_codec)?;
+    Ok(DirectPushOutcome::Done(
+        OutputInfo::full_decode(width, height, descriptor)
+            .with_orientation_applied(Orientation::Identity),
+    ))
+}
+
+/// Native direct-to-sink `push_decoder` for both lossy VP8 and lossless VP8L.
 ///
-/// Feeds each macroblock-row strip directly to the sink, skipping the
-/// full-frame RGB/RGBA allocation of the fallback. For lossless (VP8L), animations, or lossy streams where the
-/// internal streaming decoder cannot be constructed, transparently falls
-/// back to the full-decode helper so the caller still gets a correct image.
+/// Writes decoded strips straight into the sink's strided `PixelViewMut` bands
+/// without intermediate staging buffers or full-frame output copies. Transparently
+/// falls back to the full-decode helper only when required (animations, baked
+/// non-identity orientation, `UpsamplingMethod::Simple`, VP8 filter-off
+/// `extra_y_rows < 2`, or container recovery edge cases).
 fn push_decoder_impl<'a>(
     job: WebpDecodeJob,
     data: Cow<'a, [u8]>,
     sink: &mut dyn zencodec::decode::DecodeRowSink,
     preferred: &[PixelFormat],
 ) -> Result<OutputInfo, At<zencodec::CodecError>> {
-    // Fast path only applies to lossy single-image VP8. For VP8L, animation,
-    // or anything the container scanner can't classify, fall back to the
-    // helper-driven full decode — it handles all the same cases `decode()` does.
-    if !is_lossy_streaming_candidate(&data) {
-        return push_full_image_to_sink(job, data, sink, preferred);
-    }
-
-    // Dimension limit enforcement (matches `WebpDecoder::do_decode`).
-    if let Ok(info) = crate::ImageInfo::from_webp(&data) {
-        job.limits
-            .check_dimensions(info.width, info.height)
-            .map_err(|e| {
-                zencodec::CodecError::of(at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
-            })?;
-    }
-
-    use zencodec::decode::{DecodeJob, StreamingDecode};
-
-    // Clone stop out of the job so we can still check cancellation after
-    // `streaming_decoder` consumes `job` below.
-    let stop = job.pulse.clone();
-    let fallback_job = job.clone();
-
-    // Build the streaming decoder. If this rejects the input (e.g.
-    // extra_y_rows < 2 — filter disabled — or any other edge case we
-    // haven't pre-filtered), retry with the full-decode helper using a
-    // cloned job so `self` is not consumed.
-    let mut stream = match job.streaming_decoder(Cow::Borrowed(&data), preferred) {
-        Ok(s) => s,
-        Err(_) => {
-            return push_full_image_to_sink(fallback_job, data, sink, preferred);
+    if let Ok(probe) = crate::detect::probe(&data)
+        && !probe.has_animation
+    {
+        match probe.bitstream {
+            crate::detect::BitstreamType::Lossy { .. } => {
+                match push_vp8_direct_to_sink(&job, &data, sink, preferred)? {
+                    DirectPushOutcome::Done(info) => return Ok(info),
+                    DirectPushOutcome::Fallback => {}
+                }
+            }
+            crate::detect::BitstreamType::Lossless => {
+                match push_vp8l_direct_to_sink(&job, &data, sink, preferred)? {
+                    DirectPushOutcome::Done(info) => return Ok(info),
+                    DirectPushOutcome::Fallback => {}
+                }
+            }
         }
-    };
-
-    let (width, height) = stream.dimensions();
-    let descriptor = stream.descriptor().clone();
-    // Tell the sink what's coming. After this, any error path must not
-    // call `sink.finish()`.
-    sink.begin(width, height, descriptor.clone())
-        .map_err(wrap_sink_to_codec)?;
-
-    while let Some((y_start, pixel_slice)) = stream.next_batch()? {
-        // Cooperative cancellation between strips.
-        if let Some(ref s) = stop {
-            use enough::Stop;
-            s.check()
-                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::from(e))))?;
-        }
-
-        zencodec::helpers::copy_rows_to_sink(
-            sink,
-            zencodec::decode::BatchMeta::final_rows(y_start),
-            &pixel_slice,
-        )
-        .map_err(wrap_sink_to_codec)?;
     }
 
-    sink.finish().map_err(wrap_sink_to_codec)?;
-
-    Ok(OutputInfo::full_decode(width, height, descriptor))
+    push_full_image_to_sink(job, data, sink, preferred)
 }

@@ -623,12 +623,12 @@ pub(crate) fn sharp_yuv_convert(
 /// converts via the SharpYUV port, then pads the tight planes to the
 /// MB-aligned dimensions the encoder consumes (same edge replication as the
 /// standard conversion paths).
-pub(crate) fn convert_image_sharp_libwebp(
+pub(crate) fn convert_image_sharp_libwebp_strided_bytes(
     image_data: &[u8],
     color: crate::encoder::PixelLayout,
     width: u16,
     height: u16,
-    stride: usize,
+    stride_bytes: usize,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     use crate::encoder::PixelLayout;
     let (step, r_off, g_off, b_off) = match color {
@@ -641,9 +641,7 @@ pub(crate) fn convert_image_sharp_libwebp(
         }
     };
     let (w, h) = (usize::from(width), usize::from(height));
-    // `stride` is in PIXELS at this interface (matching
-    // `convert_image_yuv_fast`); the port wants a byte stride.
-    let (y, u, v) = sharp_yuv_convert(image_data, step, r_off, g_off, b_off, w, h, stride * step);
+    let (y, u, v) = sharp_yuv_convert(image_data, step, r_off, g_off, b_off, w, h, stride_bytes);
 
     let mb_w = w.div_ceil(16);
     let mb_h = h.div_ceil(16);

@@ -20,12 +20,16 @@ macro_rules! swizzles {
     };
 }
 
-swizzles!((buf: &mut [u8]); rgba_to_argb_inplace, rgba_to_bgra_inplace);
+swizzles!(
+    (buf: &mut [u8]);
+    fill_alpha_bgra,
+    rgba_to_argb_inplace,
+    rgba_to_bgra_inplace,
+);
 swizzles!(
     (src: &[u8], dst: &mut [u8]);
     argb_to_rgba,
     bgr_to_rgba,
-    bgra_to_rgb,
     bgra_to_rgba,
     gray_alpha_to_rgba,
     gray_to_rgba,
@@ -37,11 +41,16 @@ swizzles!(
 );
 swizzles!(
     (src: &[u8], dst: &mut [u8], width: usize, height: usize, src_stride: usize, dst_stride: usize);
+    argb_to_bgra_strided,
+    bgr_to_bgra_strided,
     bgr_to_rgb_strided,
     bgra_to_argb_strided,
     bgra_to_bgr_strided,
     bgra_to_rgb_strided,
     bgra_to_rgba_strided,
+    gray_alpha_to_bgra_strided,
+    gray_to_bgra_strided,
+    rgb_to_bgra_strided,
     rgb_to_rgba_strided,
     rgba_to_argb_strided,
     rgba_to_bgr_strided,
