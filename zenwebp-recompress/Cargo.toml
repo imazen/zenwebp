@@ -34,8 +34,8 @@ zenwebp = { path = "..", default-features = false, features = ["std"] }
 zensim = { git = "https://github.com/imazen/zensimx", rev = "f3bc01a9ac8fd664c4798250aab628c6e050243c", default-features = false, features = [
     "deprecated-profiles",
 ] }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "9f57f1be05e49f91d7a13f5a4bc1227b56fe76f2", default-features = false }
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962", default-features = false }
+zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "659e1b23156f5a19d3cc6aa244a680271a82c59b", default-features = false }
+zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false }
 
 enough = { version = "0.4", default-features = false, features = ["std"] }
 thiserror = { version = "2.0", default-features = false }
@@ -122,7 +122,5 @@ zenwebp = { workspace = true, features = ["std"] }
 # Cargo does not inherit the parent package's patch table into this workspace.
 # Keep the unpublished contract revision aligned with the root: the zencodec 0.2 family.
 [patch.crates-io]
-# Merged pixel-context bridge; keep root, fuzz and recompress on one revision.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "1816b4d082234c04c3805411b437b8396040f522" }
+# The pinned zensim metrics crate still uses the 0.3 API.
+zenpixels-legacy = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "fa836abf72afe9826e866dc25712b7c800323962" }

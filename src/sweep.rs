@@ -49,9 +49,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::encoder::CostModel;
-use crate::encoder::config::{
-    EncoderConfig, InternalParams, LosslessConfig, LossyConfig, SharpYuvSetting,
-};
+use crate::encoder::config::{EncoderConfig, InternalParams, LosslessConfig, LossyConfig};
 
 // ============================================================================
 // Named internal-params probes (the label registry)
@@ -607,83 +605,14 @@ pub fn variant_from_cell_id(id: &str) -> Result<SweepVariant, String> {
 // Byte-identity fingerprint (over resolved state)
 // ============================================================================
 
-struct Fnv(u64);
-impl Fnv {
-    fn new() -> Self {
-        Fnv(0xcbf2_9ce4_8422_2325)
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    fn u8(&mut self, v: u8) {
-        self.write(&[v]);
-    }
-    fn f32(&mut self, v: f32) {
-        self.write(&v.to_bits().to_le_bytes());
-    }
-    fn opt_u8(&mut self, v: Option<u8>) {
-        match v {
-            None => self.u8(0xFF),
-            Some(x) => {
-                self.u8(1);
-                self.u8(x);
-            }
-        }
-    }
-}
-
-/// Byte-identity fingerprint of a variant's resolved state. Equal
-/// fingerprints produce identical bytes for the same input. Every
-/// field is hashed (no exclusions to prove wrong — search-effort knobs
-/// like `method` and the VP8L effort dial change bytes by design).
+/// Fingerprint the native encoder state produced by this variant.
+///
+/// Uses the same lowering and digest as zencodec operating points. Equivalent
+/// defaults and inactive settings alias. Compare digests within the same
+/// encoder build and input/job context.
 #[must_use]
 pub fn fingerprint(variant: &SweepVariant) -> u64 {
-    let mut h = Fnv::new();
-    match variant {
-        SweepVariant::Lossy(v) => {
-            h.u8(1);
-            h.f32(v.quality);
-            h.u8(v.method);
-            // Resolved internal fields, not the label.
-            h.opt_u8(v.internal.params.partition_limit);
-            h.u8(match v.internal.params.multi_pass_stats {
-                None => 0xFF,
-                Some(false) => 0,
-                Some(true) => 1,
-            });
-            h.u8(match v.internal.params.smooth_segment_map {
-                None => 0xFF,
-                Some(false) => 0,
-                Some(true) => 1,
-            });
-            h.u8(match v.internal.params.cost_model {
-                None => 0xFF,
-                Some(CostModel::ZenwebpDefault) => 0,
-                Some(CostModel::StrictLibwebpParity) => 1,
-            });
-            h.u8(match &v.internal.params.sharp_yuv {
-                None => 0xFF,
-                Some(SharpYuvSetting::Off) => 0,
-                Some(SharpYuvSetting::On) => 1,
-                // Not reachable from the curated axes; hashed distinctly.
-                Some(SharpYuvSetting::Custom(_)) => 2,
-            });
-            h.u8(u8::from(v.sharp_yuv));
-            h.opt_u8(v.sns_strength);
-            h.opt_u8(v.filter_strength);
-            h.opt_u8(v.filter_sharpness);
-            h.opt_u8(v.segments);
-        }
-        SweepVariant::Lossless(v) => {
-            h.u8(2);
-            h.u8(v.method);
-            h.f32(v.quality);
-        }
-    }
-    h.0
+    crate::encoder::resolved_state::fingerprint(&variant.build())
 }
 
 // ============================================================================
@@ -1099,6 +1028,180 @@ fn cross(axes: &SweepAxes, q_points: &[f32]) -> (Vec<SweepCell>, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operating_point_fingerprint_parity() {
+        use zencodec::encode::{
+            ConflictPolicy, DecodeComplexity, Effort, EncodeParams, EncoderConfig as _, Fidelity,
+        };
+        use zencodec::estimate::ImageCharacteristics;
+        use zenpixels::PixelFormat;
+
+        use crate::zencodec::{WebpCustomParams, WebpEncoderConfig};
+
+        for format in [PixelFormat::RGB8_SRGB, PixelFormat::RGBA8_SRGB] {
+            let image = ImageCharacteristics::new(153, 131, format);
+            for (effort, method) in [
+                (Effort::CodecSpecific(0), 0),
+                (Effort::Fixed(0.5), 3),
+                (Effort::Adaptive(0.25), 6),
+            ] {
+                for quality in [10, 50, 85] {
+                    for (tier, filter, segments) in [
+                        (DecodeComplexity::Normal, 37, 3),
+                        (DecodeComplexity::Fast, 0, 3),
+                        (DecodeComplexity::Fastest, 0, 1),
+                    ] {
+                        for (sns, sharpness) in [(50, 0), (25, 3), (80, 6)] {
+                            let custom = WebpCustomParams::new()
+                                .with_native_quality(quality)
+                                .with_sns_strength(sns)
+                                .with_filter_strength(37)
+                                .with_filter_sharpness(sharpness)
+                                .with_segments(3);
+                            let params = EncodeParams::new()
+                                .with_effort(effort)
+                                .with_decode_complexity(tier)
+                                .with_conflict_policy(ConflictPolicy::PreferStandard)
+                                .with_custom(custom);
+                            let point = WebpEncoderConfig::lossy()
+                                .try_resolve_operating_point_with(&params, &image)
+                                .unwrap();
+                            let variant = SweepVariant::Lossy(LossyVariant {
+                                quality: f32::from(quality),
+                                method,
+                                internal: NamedLossyProbe::default_probe(),
+                                sharp_yuv: false,
+                                sns_strength: Some(sns),
+                                filter_strength: Some(filter),
+                                filter_sharpness: Some(sharpness),
+                                segments: Some(segments),
+                            });
+                            assert_eq!(
+                                Some(fingerprint(&variant)),
+                                point.resolved_fingerprint(),
+                                "{effort:?}, {tier:?}, q{quality}, sns{sns}, sharpness{sharpness}"
+                            );
+                        }
+                    }
+                    let params = EncodeParams::new()
+                        .with_fidelity(Fidelity::Lossless)
+                        .with_effort(effort)
+                        .with_custom(WebpCustomParams::new().with_native_quality(quality));
+                    let point = WebpEncoderConfig::lossy()
+                        .try_resolve_operating_point_with(&params, &image)
+                        .unwrap();
+                    let variant = SweepVariant::Lossless(LosslessVariant {
+                        quality: f32::from(quality),
+                        method,
+                    });
+                    assert_eq!(Some(fingerprint(&variant)), point.resolved_fingerprint());
+                }
+            }
+            let point = WebpEncoderConfig::lossless()
+                .try_resolve_operating_point_with(
+                    &EncodeParams::new().with_effort(Effort::ARCHIVAL),
+                    &image,
+                )
+                .unwrap();
+            let variant = SweepVariant::Lossless(LosslessVariant {
+                quality: 100.0,
+                method: 6,
+            });
+            assert_eq!(Some(fingerprint(&variant)), point.resolved_fingerprint());
+        }
+    }
+
+    #[test]
+    fn effective_expert_overrides_change_the_fingerprint() {
+        use zencodec::encode::EncoderConfig as _;
+        use zencodec::estimate::ImageCharacteristics;
+        use zenpixels::PixelFormat;
+
+        use crate::zencodec::WebpEncoderConfig;
+        use crate::{SharpYuvConfig, SharpYuvSetting};
+
+        let base = LossyVariant {
+            quality: 75.0,
+            method: 4,
+            internal: NamedLossyProbe::default_probe(),
+            sharp_yuv: false,
+            sns_strength: None,
+            filter_strength: None,
+            filter_sharpness: None,
+            segments: None,
+        };
+        let fingerprint_of = |v: &LossyVariant| fingerprint(&SweepVariant::Lossy(v.clone()));
+        let baseline = fingerprint_of(&base);
+        let image = ImageCharacteristics::new(153, 131, PixelFormat::RGB8_SRGB);
+        let mut digests = alloc::collections::BTreeSet::from([baseline]);
+        let check = |variant: LossyVariant, digests: &mut alloc::collections::BTreeSet<u64>| {
+            let variant = SweepVariant::Lossy(variant);
+            let digest = fingerprint(&variant);
+            assert!(
+                digests.insert(digest),
+                "duplicate fingerprint for {variant:?}"
+            );
+            let mut config = WebpEncoderConfig::lossy();
+            *config.inner_mut() = variant.build();
+            let point = config.try_resolve_operating_point(&image).unwrap();
+            assert_eq!(point.resolved_fingerprint(), Some(digest));
+        };
+
+        for probe in lossy_internal_probes() {
+            let mut variant = base.clone();
+            variant.internal = probe;
+            check(variant, &mut digests);
+        }
+        let mut sharp = base.clone();
+        sharp.sharp_yuv = true;
+        check(sharp.clone(), &mut digests);
+        for config in [
+            SharpYuvConfig {
+                max_iterations: 3,
+                ..Default::default()
+            },
+            SharpYuvConfig {
+                convergence_threshold: 0.2,
+                ..Default::default()
+            },
+            SharpYuvConfig {
+                refine_y: false,
+                ..Default::default()
+            },
+        ] {
+            let mut variant = base.clone();
+            variant.internal.params.sharp_yuv = Some(SharpYuvSetting::Custom(config));
+            check(variant.clone(), &mut digests);
+            variant.sharp_yuv = true; // The sweep flag wins over the internal bundle.
+            assert_eq!(fingerprint_of(&variant), fingerprint_of(&sharp));
+        }
+        let mut pinned_zero = base.clone();
+        pinned_zero.internal.params.partition_limit = Some(0);
+        check(pinned_zero, &mut digests);
+
+        let mut defaults = base.clone();
+        defaults.quality = 75.1; // Both round to 75 in the native encoder.
+        defaults.sns_strength = Some(50);
+        defaults.filter_strength = Some(60);
+        defaults.filter_sharpness = Some(0);
+        defaults.segments = Some(4);
+        defaults.internal.label = "alias".into();
+        defaults.internal.params.sharp_yuv = Some(SharpYuvSetting::Off);
+        assert_eq!(fingerprint_of(&defaults), baseline);
+
+        let mut fast = base.clone();
+        fast.method = 2;
+        let expected = fingerprint_of(&fast);
+        fast.internal.params.multi_pass_stats = Some(true);
+        assert_eq!(fingerprint_of(&fast), expected);
+
+        let mut one_segment = base;
+        one_segment.segments = Some(1);
+        let expected = fingerprint_of(&one_segment);
+        one_segment.internal.params.smooth_segment_map = Some(true);
+        assert_eq!(fingerprint_of(&one_segment), expected);
+    }
 
     #[test]
     fn cell_ids_roundtrip_to_their_variants() {

@@ -46,6 +46,7 @@ pub(crate) mod psy;
 pub mod quantize;
 /// Residual cost estimation (SIMD-optimized)
 mod residual_cost;
+pub(crate) mod resolved_state;
 /// Exact port of libwebp's SharpYUV RGB→YUV420 converter (#38).
 pub(crate) mod sharpyuv;
 /// Codec lookup tables.
@@ -69,11 +70,11 @@ pub mod zensim_target;
 // Re-export public API
 pub use analysis::{ClassifierDiag, ImageContentType};
 pub(crate) use api::EncoderParams;
-pub(crate) use api::alpha_is_opaque;
 pub use api::{
     CostModel, EncodeError, EncodeProgress, EncodeRequest, EncodeResult, EncodeStats,
     ImageMetadata, NoProgress, PixelLayout, Preset,
 };
+pub(crate) use api::{alpha_is_opaque, validate_frame_dimensions};
 pub use config::{EncoderConfig, LosslessConfig, LossyConfig};
 #[cfg(feature = "__expert")]
 pub use config::{InternalParams, SharpYuvSetting};

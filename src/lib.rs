@@ -235,9 +235,9 @@ mod whole_file;
 /// zencodec trait implementations for WebP encoding and decoding.
 pub mod zencodec {
     pub use crate::codec::{
-        WebpAnimationFrameDecoder, WebpAnimationFrameEncoder, WebpDecodeJob, WebpDecoder,
-        WebpDecoderConfig, WebpEncodeJob, WebpEncoder, WebpEncoderConfig, WebpRowEncoder,
-        WebpStreamingDecoder,
+        WebpAnimationFrameDecoder, WebpAnimationFrameEncoder, WebpCustomParams, WebpDecodeJob,
+        WebpDecoder, WebpDecoderConfig, WebpEncodeJob, WebpEncoder, WebpEncoderConfig,
+        WebpRowEncoder, WebpStreamingDecoder,
     };
 }
 

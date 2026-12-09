@@ -54,7 +54,7 @@ fn encode(durations: &[u32], plays: u32, metadata: zencodec::Metadata) -> (Vec<u
     let mut sources = Vec::new();
     for (i, &ms) in durations.iter().enumerate() {
         let f = frame(i as u8 * 40 + 1);
-        sources.push(f.as_view().as_strided_bytes().to_vec());
+        sources.push(f.as_strided().unwrap().0.to_vec());
         enc.push_frame(f.as_view(), FrameDuration::from_millis(ms), None)
             .unwrap();
     }

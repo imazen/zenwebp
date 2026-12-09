@@ -111,12 +111,12 @@ impl DecodeRowSink for CollectSink {
         let row_bytes = (strip.width as usize) * bpp;
         let start = (strip.y as usize) * row_bytes;
         let end = start + (strip.height as usize) * row_bytes;
-        PixelViewMut::new_with_format_cow(
+        PixelViewMut::new(
             &mut self.buf[start..end],
             strip.width,
             strip.height,
             row_bytes,
-            zenpixels::FormatCow::from_owned(descriptor.clone()),
+            descriptor.clone(),
         )
         .map_err(|e| SinkError::from(format!("slice: {e}")))
     }

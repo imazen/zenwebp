@@ -7,9 +7,7 @@ use zencodec::animation::FrameDuration;
 use zencodec::encode::{AnimationFrameEncoder, EncodeJob, Encoder, EncoderConfig, RowEncodeStart};
 use zencodec::errors::RequestError;
 use zencodec::{CodecErrorExt, ErrorCategory, Metadata};
-use zenpixels::{
-    AlphaMode, ColorSpace, FormatCow, PixelFormat, PixelView, RenderingIntent, SampleLayout,
-};
+use zenpixels::{AlphaMode, ColorSpace, PixelFormat, PixelView, RenderingIntent, SampleLayout};
 use zenwebp::zencodec::WebpEncoderConfig;
 
 const FIRST: [u8; 18] = [
@@ -20,12 +18,12 @@ const SECOND: [u8; 18] = [
 ];
 
 fn rgb(bytes: &[u8], color: ColorSpace) -> PixelView<'_> {
-    PixelView::new_with_format_cow(
+    PixelView::new(
         bytes,
         3,
         2,
         9,
-        FormatCow::from_owned(PixelFormat::new(SampleLayout::RGB8, color).unwrap()),
+        PixelFormat::new(SampleLayout::RGB8, color).unwrap(),
     )
     .unwrap()
 }
@@ -126,12 +124,12 @@ fn hlg_requires_rendering_and_preserves_an_explicit_rendered_profile() {
         &icc::tag(&profile, b"lumi").unwrap()[12..16],
         &(1000 * 65536u32).to_be_bytes()
     );
-    let rendered = ColorSpace::Icc {
-        profile: profile.clone(),
-        color_channels: 3,
-        alpha: AlphaMode::None,
-        intent: RenderingIntent::RelativeColorimetric,
-    };
+    let rendered = ColorSpace::icc(
+        profile.clone(),
+        3,
+        AlphaMode::None,
+        RenderingIntent::RelativeColorimetric,
+    );
     let job = || {
         WebpEncoderConfig::lossless()
             .job()

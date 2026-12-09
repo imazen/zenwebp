@@ -20,14 +20,22 @@
 //! | `AnimationFrameDecoder` | [`WebpAnimationFrameDecoder`] |
 
 mod byte_stride;
+mod operating_point;
+
+pub use operating_point::WebpCustomParams;
 
 use alloc::borrow::Cow;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use whereat::{At, ResultAtExt, at};
 use zencodec::decode::{AnimationFrame, DecodeOutput, OutputInfo, OwnedAnimationFrame, SinkError};
-use zencodec::encode::EncodeOutput;
+use zencodec::encode::{
+    DecodeComplexity, DecodeComplexityError, DecodeComplexityOption, Effort, EffortError,
+    EffortSupport, EncodeOutput, EncodeParams, EncodeParamsError, OperatingPoint,
+};
+use zencodec::estimate::ImageCharacteristics;
 use zencodec::{
     ImageFormat, ImageInfo, ImageSequence, Metadata, Orientation, OrientationHint, ResourceLimits,
     UnsupportedOperation,
@@ -117,24 +125,34 @@ fn wrap_sink_to_codec(e: SinkError) -> At<zencodec::CodecError> {
 
 /// WebP encoder configuration implementing [`zencodec::encode::EncoderConfig`].
 ///
-/// Wraps the native [`EncoderConfig`] (lossy/lossless enum) and tracks
-/// universal quality/effort settings for the trait interface.
+/// Wraps the native [`EncoderConfig`] and resolves zencodec parameter requests
+/// for VP8 and VP8L. Both use methods 0–6. Adaptive effort selects a method
+/// from raster dimensions. VP8L's archival stop selects method 6 at quality
+/// 100, which searches all viable transform configurations.
 ///
-/// # Examples
+/// VP8 offers filter-off decode profiles, optionally with segmentation
+/// disabled, alongside its unrestricted profile. VP8L has a single
+/// unrestricted profile. Row jobs accept strips and emit at finish.
 ///
-/// ```rust,ignore
-/// use zencodec::encode::EncoderConfig;
-/// use zenwebp::zencodec::WebpEncoderConfig;
+/// ```
+/// use zencodec::encode::{DecodeComplexity, Effort, EncodeParams};
+/// use zenwebp::zencodec::{WebpCustomParams, WebpEncoderConfig};
 ///
-/// let enc = WebpEncoderConfig::lossy()
-///     .with_quality(85.0)
-///     .with_sharp_yuv(true);
+/// let params = EncodeParams::new()
+///     .with_effort(Effort::Fixed(0.5))
+///     .with_decode_complexity(DecodeComplexity::Fast)
+///     .with_custom(WebpCustomParams::new().with_sns_strength(40));
+/// let encoder = params.apply(WebpEncoderConfig::lossy())?;
+/// assert_eq!(encoder.inner().as_lossy().unwrap().method, 3);
+/// # Ok::<(), zencodec::encode::EncodeParamsError>(())
 /// ```
 #[derive(Clone, Debug)]
 pub struct WebpEncoderConfig {
     inner: EncoderConfig,
     /// Trait-level effort (0-10 signed scale).
     trait_effort: Option<i32>,
+    effort_request: Option<Effort>,
+    decode_request: Option<DecodeComplexity>,
     /// Trait-level calibrated quality (0.0-100.0).
     trait_quality: Option<f32>,
 }
@@ -146,6 +164,8 @@ impl WebpEncoderConfig {
         Self {
             inner: EncoderConfig::new_lossy(),
             trait_effort: None,
+            effort_request: None,
+            decode_request: None,
             trait_quality: None,
         }
     }
@@ -156,6 +176,8 @@ impl WebpEncoderConfig {
         Self {
             inner: EncoderConfig::new_lossless(),
             trait_effort: None,
+            effort_request: None,
+            decode_request: None,
             trait_quality: None,
         }
     }
@@ -166,6 +188,8 @@ impl WebpEncoderConfig {
         Self {
             inner: EncoderConfig::with_preset(preset, quality),
             trait_effort: None,
+            effort_request: None,
+            decode_request: None,
             trait_quality: None,
         }
     }
@@ -179,15 +203,24 @@ impl WebpEncoderConfig {
 
     /// Set quality/speed tradeoff (0-10, mapped to WebP method 0-6).
     #[must_use]
-    pub fn with_effort_u32(mut self, effort: u32) -> Self {
+    pub fn with_effort_u32(self, effort: u32) -> Self {
         let method = ((effort as u64 * 6) / 10).min(6) as u8;
-        self.inner = self.inner.with_method(method);
-        self
+        self.with_method(method)
     }
 
     /// Enable or disable lossless encoding (inherent method).
     #[must_use]
     pub fn with_lossless_mode(mut self, lossless: bool) -> Self {
+        if self.inner.is_lossless() != lossless {
+            self.decode_request = None;
+            if !lossless
+                && self
+                    .effort_request
+                    .is_some_and(operating_point::is_archival)
+            {
+                self.effort_request = None;
+            }
+        }
         self.inner = self.inner.with_lossless(lossless);
         self
     }
@@ -277,14 +310,17 @@ impl WebpEncoderConfig {
     pub fn with_preset_value(mut self, preset: crate::Preset) -> Self {
         if let crate::encoder::config::EncoderConfig::Lossy(ref mut cfg) = self.inner {
             *cfg = cfg.clone().with_preset_value(preset);
+            self.decode_request = None;
         }
         self
     }
 
-    /// Set encoding method directly (0-6). Prefer `with_effort_u32` for normalized 0-100 input.
+    /// Set the native encoding method (0–6).
     #[must_use]
     pub fn with_method(mut self, method: u8) -> Self {
         self.inner = self.inner.with_method(method);
+        self.effort_request = None;
+        self.trait_effort = None;
         self
     }
 
@@ -296,6 +332,9 @@ impl WebpEncoderConfig {
 
     /// Mutably access the underlying [`EncoderConfig`].
     pub fn inner_mut(&mut self) -> &mut EncoderConfig {
+        self.effort_request = None;
+        self.trait_effort = None;
+        self.decode_request = None;
         &mut self.inner
     }
 
@@ -321,8 +360,8 @@ impl WebpEncoderConfig {
         <Self as zencodec::encode::EncoderConfig>::with_generic_effort(self, effort)
     }
 
-    /// Get effort (inherent convenience, delegates to trait).
-    pub fn effort(&self) -> Option<i32> {
+    /// Get the legacy generic effort (0–10), when explicitly set.
+    pub fn generic_effort(&self) -> Option<i32> {
         <Self as zencodec::encode::EncoderConfig>::generic_effort(self)
     }
 }
@@ -448,14 +487,62 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
 
     fn with_generic_effort(mut self, effort: i32) -> Self {
         let clamped = effort.clamp(0, 10);
-        self.trait_effort = Some(clamped);
         let method = ((clamped as u64 * 6) / 10).min(6) as u8;
-        self.inner = self.inner.with_method(method);
+        self = self.with_method(method);
+        self.trait_effort = Some(clamped);
         self
     }
 
     fn generic_effort(&self) -> Option<i32> {
         self.trait_effort
+    }
+
+    fn try_with_effort(self, effort: Effort) -> Result<Self, EffortError> {
+        self.apply_effort(effort)
+    }
+
+    fn effort(&self) -> Option<Effort> {
+        self.effort_request
+            .or_else(|| Some(Effort::CodecSpecific(i32::from(self.inner.get_method()))))
+    }
+
+    fn supported_efforts(&self) -> EffortSupport {
+        self.effort_support()
+    }
+
+    fn try_with_decode_complexity(
+        self,
+        tier: DecodeComplexity,
+    ) -> Result<Self, DecodeComplexityError> {
+        self.apply_decode_complexity(tier)
+    }
+
+    fn decode_complexity(&self) -> Option<DecodeComplexity> {
+        self.decode_request
+    }
+
+    fn supported_decode_complexities(&self) -> Cow<'static, [DecodeComplexityOption]> {
+        self.decode_options()
+    }
+
+    fn try_with_params(self, params: &EncodeParams) -> Result<Self, EncodeParamsError> {
+        self.configure_params(params).map(|(config, _)| config)
+    }
+
+    fn try_resolve_operating_point(
+        &self,
+        image: &ImageCharacteristics,
+    ) -> Result<OperatingPoint, EncodeParamsError> {
+        Ok(self.resolve_point(image, None, Vec::new()))
+    }
+
+    fn try_resolve_operating_point_with(
+        &self,
+        params: &EncodeParams,
+        image: &ImageCharacteristics,
+    ) -> Result<OperatingPoint, EncodeParamsError> {
+        let (config, adjustments) = self.clone().configure_params(params)?;
+        Ok(config.resolve_point(image, Some(params), adjustments))
     }
 
     /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively as
@@ -563,27 +650,38 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
         let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // zenwebp encode is single-threaded; model it as SERIAL.
-        let e = crate::heuristics::estimate_encode(image.width(), image.height(), bpp, &self.inner);
+        let inner = self.resolve_inner(image);
+        let e = crate::heuristics::estimate_encode(image.width(), image.height(), bpp, &inner);
         // heuristics models the encoder's working set (VmHWM marginal); the zencodec
         // convention (ResourceEstimate::conservative) is total peak = input buffer
         // (held by the caller during encode) + working, so add the input buffer.
         let input = image.uncompressed_frame_bytes();
-        ResourceEstimate::new(e.peak_memory_bytes.saturating_add(input), e.time_ms as u64)
+        // Exhaustive VP8L can run eight candidate encodes serially.
+        let attempts =
+            if inner.is_lossless() && inner.get_method() == 6 && inner.get_quality() >= 99.5 {
+                8
+            } else {
+                1
+            };
+        let time_ms = (e.time_ms * attempts as f32) as u64;
+        ResourceEstimate::new(e.peak_memory_bytes.saturating_add(input), time_ms)
             .with_peak_memory_bytes_max(e.peak_memory_bytes_max.saturating_add(input))
             .with_threading(ThreadingInformation::SERIAL)
             .at_cores(compute.cores())
     }
 
     fn with_alpha_quality(self, quality: f32) -> Self {
-        self.with_alpha_quality_value(quality)
+        if self.inner.is_lossless() {
+            self
+        } else {
+            self.with_alpha_quality_value(quality)
+        }
     }
 
     fn alpha_quality(&self) -> Option<f32> {
-        let aq = match &self.inner {
-            EncoderConfig::Lossy(cfg) => cfg.alpha_quality,
-            EncoderConfig::Lossless(cfg) => cfg.alpha_quality,
-        };
-        Some(aq as f32)
+        self.inner
+            .as_lossy()
+            .map(|cfg| f32::from(cfg.alpha_quality))
     }
 
     fn job(self) -> WebpEncodeJob {
@@ -746,7 +844,7 @@ impl WebpEncodeJob {
     }
 
     fn build_inner_config(&self) -> EncoderConfig {
-        let mut inner = self.config.inner.clone();
+        let mut inner = self.config.decode_config();
         let mut limits = crate::Limits::none();
         if let Some(px) = self.limits.max_pixels {
             limits = limits.max_total_pixels(px);
@@ -773,6 +871,41 @@ impl WebpEncodeJob {
         ));
         inner = inner.limits(limits);
         inner
+    }
+
+    fn row_plan(
+        &self,
+        declaration: &zencodec::encode::EncodeDeclaration,
+    ) -> Result<zencodec::encode::EncodePlan, At<zencodec::CodecError>> {
+        use zencodec::encode::{EncodePlan, InputRetention, OutputTiming, RowEncoder};
+
+        let (width, height) = (declaration.width, declaration.height);
+        crate::encoder::validate_frame_dimensions(width, height, !self.config.inner.is_lossless())
+            .map_err(zencodec::CodecError::of)?;
+        if let Some(canvas) = self.canvas_size
+            && canvas != (width, height)
+        {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize(
+                    "declared row-encode dimensions do not match canvas_size".into()
+                )
+            )));
+        }
+        if declaration.validate_format().is_err()
+            || !supports_still_input(&declaration.pixel_format)
+        {
+            return Err(WebpRowEncoder::reject(UnsupportedOperation::RowLevelEncode));
+        }
+        declaration.validate_exact_depth().map_err(|e| {
+            zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(alloc::format!("{e}"))))
+        })?;
+        self.limits.check_dimensions(width, height).map_err(|e| {
+            zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                e.kind(),
+                alloc::format!("{e}")
+            )))
+        })?;
+        Ok(EncodePlan::rows(OutputTiming::AT_FINISH).with_retention(InputRetention::FullFrame))
     }
 
     fn _build_metadata(&self) -> crate::ImageMetadata<'_> {
@@ -871,6 +1004,7 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
         // `do_encode` via `resolve_color_emit`, under this policy.
         Ok(WebpEncoder {
             inner_config,
+            adaptive_effort: self.config.adaptive_effort(),
             pulse: self.pulse,
             icc: self.icc,
             exif,
@@ -881,51 +1015,27 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
         })
     }
 
+    fn plan_encode(
+        &self,
+        declaration: &zencodec::encode::EncodeDeclaration,
+    ) -> Result<zencodec::encode::EncodePlan, zencodec::encode::BoxedError> {
+        Ok(self.row_plan(declaration)?)
+    }
+
     fn row_encoder(
         self,
         declaration: &zencodec::encode::EncodeDeclaration,
     ) -> Result<WebpRowEncoder, At<zencodec::CodecError>> {
-        use zencodec::encode::{EncodePlan, InputRetention, OutputTiming, RowEncoder};
-
         if let Some(pulse) = self.pulse.as_ref() {
             enough::Stop::check(pulse)
                 .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
         }
-        let (width, height) = (declaration.width, declaration.height);
-        if width == 0 || height == 0 || width > 16384 || height > 16384 {
-            return Err(zencodec::CodecError::of(at!(
-                EncodeError::InvalidDimensions
-            )));
-        }
-        if let Some(canvas) = self.canvas_size
-            && canvas != (width, height)
-        {
-            return Err(zencodec::CodecError::of(at!(
-                EncodeError::InvalidBufferSize(
-                    "declared row-encode dimensions do not match canvas_size".into()
-                )
-            )));
-        }
-        if declaration.validate_format().is_err()
-            || !supports_still_input(&declaration.pixel_format)
-        {
-            return Err(WebpRowEncoder::reject(UnsupportedOperation::RowLevelEncode));
-        }
-        declaration.validate_exact_depth().map_err(|e| {
-            zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(alloc::format!("{e}"))))
-        })?;
-        self.limits.check_dimensions(width, height).map_err(|e| {
-            zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
-                e.kind(),
-                alloc::format!("{e}")
-            )))
-        })?;
+        let plan = self.row_plan(declaration)?;
         let encoder = self.encoder()?;
         Ok(WebpRowEncoder {
             encoder,
             declaration: declaration.clone(),
-            plan: EncodePlan::rows(OutputTiming::AT_FINISH)
-                .with_retention(InputRetention::FullFrame),
+            plan,
             stream: None,
         })
     }
@@ -952,6 +1062,7 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
         };
         Ok(WebpAnimationFrameEncoder {
             inner_config,
+            adaptive_effort: self.config.adaptive_effort(),
             anim_enc: None,
             cumulative_ms: 0,
             timing: zencodec::animation::TimingQuantizer::new(1000, 0x00ff_ffff)
@@ -999,6 +1110,7 @@ enum StreamAccum {
 /// Single-image WebP encoder.
 pub struct WebpEncoder {
     inner_config: EncoderConfig,
+    adaptive_effort: Option<f32>,
     /// The operation pulse (a legacy `with_stop` token arrives wrapped in one).
     pulse: Option<how_far::SharedPulse>,
     icc: Option<Arc<[u8]>>,
@@ -1049,14 +1161,18 @@ impl WebpEncoder {
         // input+working convention as `estimate_encode_resources`. This is
         // the single encode-side memory enforcement point.
         let input_bytes = w as u64 * h as u64 * bpp;
-        let est = crate::heuristics::estimate_encode(w, h, bpp as u8, &self.inner_config);
+        let inner = operating_point::resolve_adaptive(
+            self.inner_config,
+            self.adaptive_effort,
+            &ImageCharacteristics::new(w, h, spec.clone()),
+        );
+        let est = crate::heuristics::estimate_encode(w, h, bpp as u8, &inner);
         let estimated_mem = est.peak_memory_bytes.saturating_add(input_bytes);
         self.limits
             .check_memory(estimated_mem)
             .map_err(|e| at!(EncodeError::LimitExceeded(e.kind(), alloc::format!("{e}"))))?;
 
-        let mut req =
-            EncodeRequest::new(&self.inner_config, pixels, layout, w, h).with_stride(stride_pixels);
+        let mut req = EncodeRequest::new(&inner, pixels, layout, w, h).with_stride(stride_pixels);
         let (stop, pulse) = native_controls(self.pulse.as_ref());
         if let Some(stop) = stop {
             req = req.with_stop(stop);
@@ -1096,7 +1212,7 @@ impl WebpEncoder {
 fn supports_still_input(spec: &PixelFormat) -> bool {
     match spec.layout().sample() {
         SampleType::U8 => {
-            color_range(spec.color()) == SignalRange::Full
+            spec.range().unwrap_or(SignalRange::Full) == SignalRange::Full
                 && spec.color().alpha() != AlphaMode::Premultiplied
                 && (spec.layout() == SampleLayout::GRAYA8
                     || ENCODE_DESCRIPTORS
@@ -1148,24 +1264,36 @@ fn pixels_to_webp_input<'a>(
             byte_stride::whole_pixel_rows(pixels).map_err(encode_buffer_error)?;
         Ok((bytes, PixelLayout::Rgba8, w, h, stride_pixels))
     } else if desc.layout() == SampleLayout::BGRA8 {
-        let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
-        let mut rgba = alloc::vec![0u8; raw.len()];
-        crate::packed_pixels::bgra_to_rgba(&raw, &mut rgba)
-            .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
+        let row_bytes = (w as usize) * 4;
+        let mut rgba = alloc::vec![0u8; row_bytes * (h as usize)];
+        for y in 0..h {
+            let dst = &mut rgba[(y as usize) * row_bytes..(y as usize + 1) * row_bytes];
+            crate::packed_pixels::bgra_to_rgba(pixels.row(y), dst).map_err(|e| {
+                EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}"))
+            })?;
+        }
         Ok((Cow::Owned(rgba), PixelLayout::Rgba8, w, h, w as usize))
     } else if desc.layout() == SampleLayout::RGBX8 {
-        // Byte 3 is padding — strip to 3-channel RGB.
-        let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
-        let mut rgb = alloc::vec![0u8; (w as usize) * (h as usize) * 3];
-        crate::packed_pixels::rgba_to_rgb(&raw, &mut rgb)
-            .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
+        // Byte 3 is padding — strip row-by-row to 3-channel RGB.
+        let row_bytes = (w as usize) * 3;
+        let mut rgb = alloc::vec![0u8; row_bytes * (h as usize)];
+        for y in 0..h {
+            let dst = &mut rgb[(y as usize) * row_bytes..(y as usize + 1) * row_bytes];
+            crate::packed_pixels::rgba_to_rgb(pixels.row(y), dst).map_err(|e| {
+                EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}"))
+            })?;
+        }
         Ok((Cow::Owned(rgb), PixelLayout::Rgb8, w, h, w as usize))
     } else if desc.layout() == SampleLayout::BGRX8 {
-        // BGRA layout with padding byte — strip to 3-channel RGB via swap.
-        let raw = pixels.to_contiguous_bytes().map_err(encode_buffer_error)?;
-        let mut rgb = alloc::vec![0u8; (w as usize) * (h as usize) * 3];
-        crate::packed_pixels::bgra_to_rgb(&raw, &mut rgb)
-            .map_err(|e| EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}")))?;
+        // BGRA layout with padding byte — strip row-by-row to 3-channel RGB via swap.
+        let row_bytes = (w as usize) * 3;
+        let mut rgb = alloc::vec![0u8; row_bytes * (h as usize)];
+        for y in 0..h {
+            let dst = &mut rgb[(y as usize) * row_bytes..(y as usize + 1) * row_bytes];
+            crate::packed_pixels::bgra_to_rgb(pixels.row(y), dst).map_err(|e| {
+                EncodeError::InvalidBufferSize(alloc::format!("pixel conversion: {e}"))
+            })?;
+        }
         Ok((Cow::Owned(rgb), PixelLayout::Rgb8, w, h, w as usize))
     } else if desc.layout() == SampleLayout::GRAY8 {
         let (bytes, stride_pixels) =
@@ -1385,6 +1513,7 @@ impl zencodec::encode::RowEncoder for WebpRowEncoder {
 /// (to determine canvas dimensions).
 pub struct WebpAnimationFrameEncoder {
     inner_config: EncoderConfig,
+    adaptive_effort: Option<f32>,
     anim_enc: Option<AnimationEncoder>,
     cumulative_ms: u32,
     timing: zencodec::animation::TimingQuantizer,
@@ -1506,7 +1635,7 @@ impl WebpAnimationFrameEncoder {
         }
         let desc = pixels.format();
         if desc.layout().sample() != SampleType::U8
-            || color_range(desc.color()) != zenpixels::SignalRange::Full
+            || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
             || matches!(
                 desc.color().alpha(),
                 AlphaMode::Premultiplied | AlphaMode::Undefined
@@ -1533,17 +1662,18 @@ impl WebpAnimationFrameEncoder {
             _ => return Err(Self::reject(UnsupportedOperation::PixelFormat)),
         };
         let (w, h) = (pixels.width(), pixels.height());
-        let buf = alloc::borrow::Cow::Borrowed(pixels.as_strided_bytes());
+
         let retained = self
             .anim_enc
             .as_ref()
             .map_or(0, AnimationEncoder::retained_bytes);
-        let estimate = crate::heuristics::estimate_encode(
-            w,
-            h,
-            layout.bytes_per_pixel() as u8,
-            &self.inner_config,
+        let inner = operating_point::resolve_adaptive(
+            self.inner_config.clone(),
+            self.adaptive_effort,
+            &ImageCharacteristics::new(w, h, desc.clone()),
         );
+        let estimate =
+            crate::heuristics::estimate_encode(w, h, layout.bytes_per_pixel() as u8, &inner);
         let memory = estimate
             .peak_memory_bytes
             .saturating_add(u64::from(w) * u64::from(h) * 8)
@@ -1560,10 +1690,11 @@ impl WebpAnimationFrameEncoder {
         // may be larger than width * bytes_per_pixel.
         let bpp = layout.bytes_per_pixel();
         let dst_stride_bytes = w as usize * bpp;
-        let buf: alloc::borrow::Cow<'_, [u8]> = if pixels.stride_bytes() == dst_stride_bytes {
-            buf
+        let buf: alloc::borrow::Cow<'_, [u8]> = if let Some((bytes, stride)) = pixels.as_strided()
+            && stride == dst_stride_bytes
+        {
+            alloc::borrow::Cow::Borrowed(bytes)
         } else {
-            let src_stride_bytes = pixels.stride_bytes();
             let mut packed = Vec::new();
             packed
                 .try_reserve_exact(dst_stride_bytes * h as usize)
@@ -1572,11 +1703,10 @@ impl WebpAnimationFrameEncoder {
                         "animation allocation failed".into()
                     )))
                 })?;
-            for row in 0..h as usize {
+            for row in 0..h {
                 enough::Stop::check(&stops)
                     .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
-                let src_off = row * src_stride_bytes;
-                packed.extend_from_slice(&buf[src_off..src_off + dst_stride_bytes]);
+                packed.extend_from_slice(pixels.row(row));
             }
             alloc::borrow::Cow::Owned(packed)
         };
@@ -1590,7 +1720,7 @@ impl WebpAnimationFrameEncoder {
             &buf,
             layout,
             timestamp_ms,
-            &self.inner_config,
+            &inner,
             &how_far::StopOnly::borrowed(&stops),
         )
         .map_err_at(mux_to_encode_err)
@@ -2483,15 +2613,11 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         .map_err(decode_color_error)
         .map_err(zencodec::CodecError::of)?;
         let base_info = self.apply_policy_to_info(base_info);
-        let mut frame_spec =
+        let native_spec =
             retained_decode_spec(source_desc, &base_info).map_err(zencodec::CodecError::of)?;
-        if frame_spec.layout() == SampleLayout::RGBA8
-            && preferred.contains(&PixelFormat::BGRA8_SRGB)
-        {
-            frame_spec = PixelFormat::new(SampleLayout::BGRA8, frame_spec.color().clone())
-                .map_err(decode_color_error)
-                .map_err(zencodec::CodecError::of)?;
-        }
+        let frame_spec =
+            negotiated_target_spec(&native_spec, preferred, zenpixels::SampleClaims::NONE)
+                .unwrap_or_else(|| native_spec.clone());
         let orientation = resolve_orientation(self.orientation, base_info.orientation);
         let shared_info = Arc::new(report_probe_for_hint(base_info, self.orientation));
         drop(probe_anim);
@@ -2510,11 +2636,10 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         )
         .map_err(zencodec::CodecError::of)?;
 
-        let has_alpha = anim_info.has_alpha;
         let canvas_width = anim_info.canvas_width;
         let canvas_height = anim_info.canvas_height;
-        let bpp: usize = if has_alpha { 4 } else { 3 };
-        let buf_size = canvas_width as usize * canvas_height as usize * bpp;
+        let bpp: usize = frame_spec.layout().bytes_per_pixel();
+        let buf_size = shared_info.width as usize * shared_info.height as usize * bpp;
         // Canvas-sized composited-frame buffer → fallible by default (#63).
         let frame_buf = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, true, buf_size)
             .map_err(|_| zencodec::CodecError::of(at!(DecodeError::MemoryLimitExceeded)))?;
@@ -2534,6 +2659,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
                     orientation,
                     origin: shared_info.source_color.color_origin(),
                     current_duration_ms: 0,
+                    native_spec,
                     frame_spec,
                     next_frame_index: 0,
                     start_frame_index: self.start_frame_index,
@@ -2832,27 +2958,53 @@ fn retained_decode_spec(
     Ok(spec)
 }
 
-/// Apply preferred format negotiation to decoded output.
+fn negotiated_target_spec(
+    source: &PixelFormat,
+    preferred: &[PixelFormat],
+    claims: zenpixels::SampleClaims,
+) -> Option<PixelFormat> {
+    const WEBP_DECODE_TARGETS: &[PixelFormat] = &[
+        PixelFormat::RGBA8_SRGB,
+        PixelFormat::RGB8_SRGB,
+        PixelFormat::BGRA8_SRGB,
+    ];
+    let target = zencodec::decode::negotiate_decode_target(
+        source,
+        preferred,
+        WEBP_DECODE_TARGETS,
+        claims,
+        zencodec::decode::DecodeNegotiationPolicy::PreferLosslessThenRequested,
+    )?;
+    source
+        .with_layout_adapting_alpha(target.layout(), AlphaMode::Opaque)
+        .ok()
+}
+
+/// Apply source-aware preferred format negotiation to decoded output.
 fn negotiate_format(
     mut pixels: PixelBuf,
     preferred: &[PixelFormat],
 ) -> Result<PixelBuf, At<DecodeError>> {
-    if preferred.contains(&PixelFormat::BGRA8_SRGB)
-        && pixels.format().layout() == SampleLayout::RGBA8
-    {
-        let desc = PixelFormat::new(SampleLayout::BGRA8, pixels.format().color().clone())
-            .map_err(decode_color_error)?;
-        let height = pixels.height();
-        {
-            let mut rows = pixels.as_view_mut();
-            for y in 0..height {
-                crate::packed_pixels::rgba_to_bgra_inplace(rows.row_mut(y))
-                    .expect("negotiate_format: validated 4bpp row");
-            }
-        }
-        return pixels.relabel_format(desc).map_err(decode_buffer_error);
+    let Some(dst_fmt) =
+        negotiated_target_spec(pixels.format(), preferred, pixels.attached_claims())
+    else {
+        return Ok(pixels);
+    };
+
+    // Fast zero-allocation in-place swizzle for RGBA8 -> BGRA8 preserving source color space.
+    if pixels.format().layout() == SampleLayout::RGBA8 && dst_fmt.layout() == SampleLayout::BGRA8 {
+        pixels
+            .swizzle_in_place(zenpixels::ChannelOrder::Bgra)
+            .map_err(decode_buffer_error)?;
+        return Ok(pixels);
     }
-    Ok(pixels)
+
+    let policy =
+        zenpixels_convert::ConvertPolicy::codec_fit().with_source_claims(pixels.attached_claims());
+    Ok(
+        zenpixels_convert::PixelPlan::convert(&pixels.as_view(), &dst_fmt, &policy)
+            .unwrap_or(pixels),
+    )
 }
 
 impl WebpDecoder<'_> {
@@ -3428,6 +3580,8 @@ struct NativeAnimationFrameDecoder {
     origin: zenpixels::ColorOrigin,
     /// Duration of the most recently decoded frame.
     current_duration_ms: u32,
+    /// Native format produced by `AnimationDecoder` before preferred-format conversion.
+    native_spec: PixelFormat,
     /// Interpretation shared by every composited frame.
     frame_spec: PixelFormat,
     /// Frame index of the next frame to yield.
@@ -3492,32 +3646,76 @@ impl NativeAnimationFrameDecoder {
         }
 
         let frame_buf = &mut self.frame_buf;
+        let native_layout = self.native_spec.layout();
+        let target_layout = self.frame_spec.layout();
+        let in_place_swizzle =
+            native_layout == SampleLayout::RGBA8 && target_layout == SampleLayout::BGRA8;
+        let same_bpp_path = native_layout == target_layout || in_place_swizzle;
+
         let result = self.decoder.with_dependent_mut(|_, anim| {
             let Some(frame) = anim.decode_next_with_pulse(pulse).at()? else {
                 return Ok(None);
             };
             let data = anim.current_frame_data();
-            if self.orientation.is_identity() {
-                frame_buf.copy_from_slice(data);
-            } else {
-                let mut spec = self.frame_spec.clone();
-                if spec.layout() == SampleLayout::BGRA8 {
-                    spec = PixelFormat::new(SampleLayout::RGBA8, spec.color().clone())
-                        .map_err(decode_color_error)?;
-                }
-                let src = PixelView::from_bytes(data, self.stored_width, self.stored_height, &spec)
+            if same_bpp_path {
+                if self.orientation.is_identity() {
+                    frame_buf[..expected_size].copy_from_slice(data);
+                } else {
+                    let src = PixelView::from_bytes(
+                        data,
+                        self.stored_width,
+                        self.stored_height,
+                        &self.native_spec,
+                    )
                     .map_err(decode_buffer_error)?;
-                let stride = self.info.width as usize * spec.layout().bytes_per_pixel();
-                let mut dst = zenpixels::PixelViewMut::new(
-                    frame_buf,
-                    self.info.width,
-                    self.info.height,
-                    stride,
-                    &spec,
+                    let stride = self.info.width as usize * native_layout.bytes_per_pixel();
+                    let mut dst = zenpixels::PixelViewMut::new(
+                        &mut frame_buf[..expected_size],
+                        self.info.width,
+                        self.info.height,
+                        stride,
+                        &self.native_spec,
+                    )
+                    .map_err(decode_buffer_error)?;
+                    zenpixels_convert::orient::apply_orientation_into(
+                        &src,
+                        self.orientation,
+                        &mut dst,
+                    )
+                    .map_err(decode_orientation_error)?;
+                }
+            } else {
+                let src = PixelView::from_bytes(
+                    data,
+                    self.stored_width,
+                    self.stored_height,
+                    &self.native_spec,
                 )
                 .map_err(decode_buffer_error)?;
-                zenpixels_convert::orient::apply_orientation_into(&src, self.orientation, &mut dst)
-                    .map_err(decode_orientation_error)?;
+                let dst_stride = self.info.width as usize * target_layout.bytes_per_pixel();
+                let mut dst = zenpixels::PixelViewMut::new(
+                    &mut frame_buf[..expected_size],
+                    self.info.width,
+                    self.info.height,
+                    dst_stride,
+                    &self.frame_spec,
+                )
+                .map_err(decode_buffer_error)?;
+                let policy = zenpixels_convert::ConvertPolicy::codec_fit();
+                if self.orientation.is_identity() {
+                    zenpixels_convert::PixelPlan::convert_into(&src, &mut dst, &policy)
+                        .map_err(|e| at!(DecodeError::InvalidParameter(e.to_string())))?;
+                } else {
+                    let oriented =
+                        zenpixels_convert::orient::apply_orientation(&src, self.orientation)
+                            .map_err(decode_orientation_error)?;
+                    zenpixels_convert::PixelPlan::convert_into(
+                        &oriented.as_view(),
+                        &mut dst,
+                        &policy,
+                    )
+                    .map_err(|e| at!(DecodeError::InvalidParameter(e.to_string())))?;
+                }
             }
             Ok::<_, At<DecodeError>>(Some(frame.duration_ms))
         })?;
@@ -3526,9 +3724,11 @@ impl NativeAnimationFrameDecoder {
             Some(duration_ms) => {
                 self.current_duration_ms = duration_ms;
                 // Apply RGBA→BGRA swizzle in-place if preferred.
-                if self.frame_spec.layout() == SampleLayout::BGRA8 {
-                    crate::packed_pixels::rgba_to_bgra_inplace(&mut self.frame_buf)
-                        .expect("validated 4bpp animation canvas");
+                if in_place_swizzle {
+                    crate::packed_pixels::rgba_to_bgra_inplace(
+                        &mut self.frame_buf[..expected_size],
+                    )
+                    .expect("validated 4bpp animation canvas");
                 }
                 Ok(true)
             }
@@ -3833,13 +4033,6 @@ impl enough::Stop for AnimationStops<'_> {
     }
 }
 
-fn color_range(color: &ColorSpace) -> SignalRange {
-    match color {
-        ColorSpace::Rgb { range, .. } | ColorSpace::Gray { range, .. } => *range,
-        _ => SignalRange::Full,
-    }
-}
-
 fn active_icc(color: &ColorSpace) -> Option<&Arc<[u8]>> {
     match color {
         ColorSpace::Icc { profile, .. } => Some(profile),
@@ -3888,13 +4081,13 @@ fn resolve_webp_icc<'a>(
             range,
             diffuse_white,
             ..
-        } => ColorSpace::Rgb {
-            primaries: zenpixels::Primaries::Bt709,
-            transfer: *transfer,
-            range: *range,
+        } => ColorSpace::rgb(
+            zenpixels::Primaries::Bt709,
+            *transfer,
+            *range,
             alpha,
-            diffuse_white: *diffuse_white,
-        },
+            *diffuse_white,
+        ),
         color => color.clone().with_alpha(alpha),
     };
     if spec.layout().sample() == SampleType::F32 {
@@ -3915,12 +4108,12 @@ fn resolve_webp_icc<'a>(
         }
         // The legacy metadata entry point also permits an explicit ICC
         // declaration for RGB byte views made with the default spec.
-        current = ColorSpace::Icc {
-            profile: icc.clone(),
-            color_channels: 3,
+        current = ColorSpace::icc(
+            icc.clone(),
+            3,
             alpha,
-            intent: zenpixels::RenderingIntent::RelativeColorimetric,
-        };
+            zenpixels::RenderingIntent::RelativeColorimetric,
+        );
         source = source
             .with_icc_profile(icc.clone())
             .with_color_authority(zencodec::color::ColorAuthority::Icc);
@@ -4188,7 +4381,7 @@ mod tests {
             .with_effort(5);
 
         assert_eq!(config.calibrated_quality(), Some(75.0));
-        assert_eq!(config.effort(), Some(5));
+        assert_eq!(config.generic_effort(), Some(5));
         assert!(!config.inner().is_lossless());
 
         let lossless = WebpEncoderConfig::lossless();
@@ -5699,5 +5892,85 @@ mod tests {
                 zencodec::errors::InvalidKind::Parameters
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod webp_negotiate_tests {
+    use super::*;
+    use alloc::vec;
+
+    #[test]
+    fn negotiate_rgb8_expands_to_rgba8_and_bgra8_and_swizzles_display_p3() {
+        let rgb = PixelBuf::from_bytes(vec![10, 20, 30], 1, 1, PixelFormat::RGB8_SRGB).unwrap();
+        let rgba = negotiate_format(rgb, &[PixelFormat::RGBA8_SRGB]).unwrap();
+        assert_eq!(rgba.format().layout(), SampleLayout::RGBA8);
+        assert_eq!(rgba.format().color().alpha(), AlphaMode::Opaque);
+        assert_eq!(rgba.row(0), &[10, 20, 30, 255]);
+
+        let p3_rgba =
+            PixelBuf::from_bytes(vec![10, 20, 30, 128], 1, 1, PixelFormat::RGBA8_DISPLAY_P3)
+                .unwrap();
+        let p3_bgra = negotiate_format(p3_rgba, &[PixelFormat::BGRA8_SRGB]).unwrap();
+        assert_eq!(p3_bgra.format().layout(), SampleLayout::BGRA8);
+        assert_eq!(
+            p3_bgra.format().color(),
+            PixelFormat::RGBA8_DISPLAY_P3.color()
+        );
+        assert_eq!(p3_bgra.row(0), &[30, 20, 10, 128]);
+    }
+
+    #[test]
+    fn banded_encode_rgb8_rgba8_bgra8_matches_single_slab_bit_for_bit() {
+        use zencodec::encode::{EncodeJob as _, Encoder as _, EncoderConfig as _};
+        let (w, h) = (32u32, 24u32);
+        for (name, fmt) in [
+            ("rgb8", PixelFormat::RGB8_SRGB),
+            ("rgba8", PixelFormat::RGBA8_SRGB),
+            ("bgra8", PixelFormat::BGRA8_SRGB),
+        ] {
+            let bpp = fmt.bytes_per_pixel();
+            let row_bytes = (w as usize) * bpp;
+            let mut slab = PixelBuf::new(w, h, fmt.clone()).unwrap();
+            let mut banded =
+                PixelBuf::new_banded(w, h, fmt, zenpixels::BandSizing::RowsPerBand(7)).unwrap();
+            assert!(
+                banded.as_strided().is_none(),
+                "{name}: expected multi-band buf"
+            );
+            for y in 0..h {
+                let mut row = alloc::vec![0u8; row_bytes];
+                for x in 0..(w as usize) {
+                    let base = x * bpp;
+                    row[base] = ((x * 7 + y as usize * 13) & 0xff) as u8;
+                    row[base + 1] = ((x * 11 + y as usize * 5) & 0xff) as u8;
+                    row[base + 2] = ((x * 3 + y as usize * 17) & 0xff) as u8;
+                    if bpp == 4 {
+                        row[base + 3] = if (x + y as usize) % 3 == 0 { 255 } else { 180 };
+                    }
+                }
+                slab.as_view_mut().row_mut(y).copy_from_slice(&row);
+                banded.as_view_mut().row_mut(y).copy_from_slice(&row);
+            }
+            let cfg = WebpEncoderConfig::lossy().with_quality(82.0);
+            let out_slab = cfg
+                .clone()
+                .job()
+                .encoder()
+                .unwrap()
+                .encode(slab.as_view())
+                .unwrap();
+            let out_banded = cfg
+                .job()
+                .encoder()
+                .unwrap()
+                .encode(banded.as_view())
+                .unwrap();
+            assert_eq!(
+                out_slab.data(),
+                out_banded.data(),
+                "{name}: banded WebP output must be bit-identical to single-slab"
+            );
+        }
     }
 }

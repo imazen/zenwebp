@@ -190,12 +190,12 @@ impl DecodeRowSink for Rows {
         let stride = strip.width as usize * descriptor.layout().bytes_per_pixel();
         self.buf.resize(strip.height as usize * stride, 0);
         self.rows += strip.height;
-        Ok(PixelViewMut::new_with_format_cow(
+        Ok(PixelViewMut::new(
             &mut self.buf,
             strip.width,
             strip.height,
             stride,
-            zenpixels::FormatCow::from_owned(descriptor.clone()),
+            descriptor.clone(),
         )
         .unwrap())
     }
