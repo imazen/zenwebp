@@ -17,12 +17,6 @@ features = ["inventory"]
 [dependencies.zencodec]
 version = ">=0.2.0, <0.4.0"
 
-# Runtime pins from the root integration cohort (zencodec 0.2 + zenpixels 0.6).
-[patch.crates-io]
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]

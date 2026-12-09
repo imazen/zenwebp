@@ -137,7 +137,7 @@ webpx = { version = "0.4.0", features = ["animation", "icc"] }
 yuv = "0.8"
 # Pareto sweep harness uses zenresize for size variants (Lanczos),
 # matching the project-wide resampling used elsewhere in zen* benches.
-zenresize = "0.3"
+zenresize = "0.4"
 serde_json = "1"
 sha2 = "0.11"
 zenbench = { version = "0.1.12", features = ["criterion-compat"] }
@@ -512,21 +512,8 @@ required-features = ["_dev"]
 # still resolves to a single source and the `Offer` types unify. Delete this
 # block once zenanalyze-api 0.1.1 / zenanalyze 0.2.x are published.
 [patch.crates-io]
-# The dev-only resampler shares the converged pixel type identity.
-zenresize = { git = "https://github.com/imazen/zenresize", rev = "766718c658d1fde9ec2ffdc622e2bd62011a6c94" }
-
-zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "d21abbdd718ca7c9624eec32af57998bce28b91b" }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "d21abbdd718ca7c9624eec32af57998bce28b91b" }
-
-
-# Unreleased zencodec 0.2 + zenpixels 0.6 integration cohort.
-# Repeat runtime pins in fuzz/ and tools/color-contract/ until the paired 0.6 / framework releases publish.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "12a0f5bb1a8f924c467194f42a6543da6f5e52dc" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-zencodec-io = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-zencodec-testkit = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "008dc990a5e8fe20e425755c0fb26a2db0d1d944" }
+zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "659e1b23156f5a19d3cc6aa244a680271a82c59b" }
+zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "659e1b23156f5a19d3cc6aa244a680271a82c59b" }
 
 # Wide-corpus decoder parity sweep vs libwebp (rgba/rgb/nofancy/yuv/anim,
 # tolerance 0) over existing .webp files plus libwebp- and zenwebp-encoded
