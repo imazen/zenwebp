@@ -1915,10 +1915,7 @@ fn whereat_trace_from_native_errors_has_crate_info_at_caller() {
     for (error, line) in [(encode, encode_line), (decode, decode_line)] {
         assert_eq!(error.crate_info().unwrap().name(), "zenwebp");
         let location = error.frames().next().unwrap().location().unwrap();
-        assert!(
-            location.file().ends_with("src/codec/tests.rs"),
-            "{location}"
-        );
+        assert_eq!(location.file(), file!(), "{location}");
         assert_eq!(location.line(), line);
     }
 }
