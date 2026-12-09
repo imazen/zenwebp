@@ -4081,13 +4081,13 @@ fn resolve_webp_icc<'a>(
             range,
             diffuse_white,
             ..
-        } => ColorSpace::Rgb {
-            primaries: zenpixels::Primaries::Bt709,
-            transfer: *transfer,
-            range: *range,
+        } => ColorSpace::rgb(
+            zenpixels::Primaries::Bt709,
+            *transfer,
+            *range,
             alpha,
-            diffuse_white: *diffuse_white,
-        },
+            *diffuse_white,
+        ),
         color => color.clone().with_alpha(alpha),
     };
     if spec.layout().sample() == SampleType::F32 {
@@ -4108,12 +4108,12 @@ fn resolve_webp_icc<'a>(
         }
         // The legacy metadata entry point also permits an explicit ICC
         // declaration for RGB byte views made with the default spec.
-        current = ColorSpace::Icc {
-            profile: icc.clone(),
-            color_channels: 3,
+        current = ColorSpace::icc(
+            icc.clone(),
+            3,
             alpha,
-            intent: zenpixels::RenderingIntent::RelativeColorimetric,
-        };
+            zenpixels::RenderingIntent::RelativeColorimetric,
+        );
         source = source
             .with_icc_profile(icc.clone())
             .with_color_authority(zencodec::color::ColorAuthority::Icc);

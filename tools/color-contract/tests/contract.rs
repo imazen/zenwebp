@@ -124,12 +124,12 @@ fn hlg_requires_rendering_and_preserves_an_explicit_rendered_profile() {
         &icc::tag(&profile, b"lumi").unwrap()[12..16],
         &(1000 * 65536u32).to_be_bytes()
     );
-    let rendered = ColorSpace::Icc {
-        profile: profile.clone(),
-        color_channels: 3,
-        alpha: AlphaMode::None,
-        intent: RenderingIntent::RelativeColorimetric,
-    };
+    let rendered = ColorSpace::icc(
+        profile.clone(),
+        3,
+        AlphaMode::None,
+        RenderingIntent::RelativeColorimetric,
+    );
     let job = || {
         WebpEncoderConfig::lossless()
             .job()
