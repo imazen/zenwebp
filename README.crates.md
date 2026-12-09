@@ -21,7 +21,7 @@ runtime CPU detection, and tracks libwebp on both features and performance.
 
 ```toml
 [dependencies]
-zenwebp = "0.4.5"
+zenwebp = "0.5.0"
 ```
 
 ```rust
@@ -313,7 +313,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 
 ```toml
 [dependencies]
-zenwebp = { version = "0.4.5", default-features = false }
+zenwebp = { version = "0.5.0", default-features = false }
 ```
 
 Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the

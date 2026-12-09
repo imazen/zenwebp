@@ -28,7 +28,7 @@ runtime CPU detection, and tracks libwebp on both features and performance.
 
 ```toml
 [dependencies]
-zenwebp = "0.4.5"
+zenwebp = "0.5.0"
 ```
 
 ```rust
@@ -493,7 +493,7 @@ zenwebp produces files within 1–5% of libwebp's size with comparable visual qu
 
 ```toml
 [dependencies]
-zenwebp = { version = "0.4.5", default-features = false }
+zenwebp = { version = "0.5.0", default-features = false }
 ```
 
 Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the
