@@ -1,0 +1,327 @@
+//! WebP animation frame encoder adapter.
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use whereat::{At, ResultAtExt, at};
+use zencodec::encode::EncodeOutput;
+use zencodec::estimate::ImageCharacteristics;
+use zencodec::{ImageFormat, ResourceLimits, UnsupportedOperation};
+use zenpixels::{AlphaMode, ChannelOrder, ColorSpace, PixelView, SampleType};
+
+use super::AnimationStops;
+use super::color::resolve_webp_icc;
+use super::operating_point;
+use crate::encoder::config::EncoderConfig;
+use crate::mux::{AnimationConfig, AnimationEncoder, MuxError};
+use crate::{EncodeError, PixelLayout};
+
+// ── Full Frame Encoder ──────────────────────────────────────────────────────
+
+/// Animation WebP full-frame encoder.
+///
+/// The animation encoder is created lazily on the first frame push
+/// (to determine canvas dimensions).
+pub struct WebpAnimationFrameEncoder {
+    pub(super) inner_config: EncoderConfig,
+    pub(super) adaptive_effort: Option<f32>,
+    pub(super) anim_enc: Option<AnimationEncoder>,
+    pub(super) cumulative_ms: u32,
+    pub(super) timing: zencodec::animation::TimingQuantizer,
+    pub(super) last_frame_duration_ms: u32,
+    pub(super) canvas_size: Option<(u32, u32)>,
+    pub(super) loop_count: crate::decoder::LoopCount,
+    pub(super) limits: ResourceLimits,
+    /// The job's pulse: checked with each call's pulse; one unit per accepted
+    /// frame.
+    pub(super) pulse: Option<how_far::SharedPulse>,
+    pub(super) icc: Option<Arc<[u8]>>,
+    pub(super) exif: Option<Arc<[u8]>>,
+    pub(super) xmp: Option<Arc<[u8]>>,
+    pub(super) cicp: Option<zencodec::Cicp>,
+    pub(super) color_policy: zencodec::ColorEmitPolicy,
+    pub(super) frames: u32,
+    pub(super) frame_color: Option<ColorSpace>,
+    pub(super) failed: bool,
+}
+
+/// Convert a [`MuxError`] to an [`EncodeError`].
+fn mux_to_encode_err(e: MuxError) -> EncodeError {
+    use alloc::string::ToString;
+    match e {
+        MuxError::EncodeError(e) => e,
+        MuxError::InvalidDimensions { .. } => EncodeError::InvalidDimensions,
+        other => EncodeError::InvalidBufferSize(other.to_string()),
+    }
+}
+
+impl WebpAnimationFrameEncoder {
+    fn ensure_encoder(
+        &mut self,
+        frame_w: u32,
+        frame_h: u32,
+        layout: PixelLayout,
+        pixels: &PixelView<'_>,
+    ) -> Result<(), At<EncodeError>> {
+        let (cw, ch) = self.canvas_size.unwrap_or((frame_w, frame_h));
+        if (cw, ch) != (frame_w, frame_h) {
+            return Err(at!(EncodeError::InvalidDimensions));
+        }
+        if self.anim_enc.is_none() {
+            let config = AnimationConfig {
+                loop_count: self.loop_count,
+                ..AnimationConfig::default()
+            };
+            let mut enc = AnimationEncoder::new(cw, ch, config).map_err_at(mux_to_encode_err)?;
+            if let Some(icc) = resolve_webp_icc(
+                pixels.format(),
+                self.icc.as_ref(),
+                self.cicp,
+                self.color_policy,
+                layout,
+            )? {
+                enc.icc_profile(icc.into_owned());
+            }
+            if let Some(exif) = &self.exif {
+                enc.exif(exif.to_vec());
+            }
+            if let Some(xmp) = &self.xmp {
+                enc.xmp(xmp.to_vec());
+            }
+            self.canvas_size = Some((cw, ch));
+            self.anim_enc = Some(enc);
+        }
+        Ok(())
+    }
+
+    fn push_frame_ms(
+        &mut self,
+        pixels: PixelView<'_>,
+        duration_ms: u32,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<(), At<zencodec::CodecError>> {
+        use zencodec::encode::AnimationFrameEncoder;
+        if self.failed {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize("animation encoder has failed".into())
+            )));
+        }
+        if duration_ms > 0x00ff_ffff {
+            return Err(Self::reject(UnsupportedOperation::AnimationTiming));
+        }
+        let next_ms = self
+            .cumulative_ms
+            .checked_add(duration_ms)
+            .ok_or_else(|| Self::reject(UnsupportedOperation::AnimationTiming))?;
+        let job = self.pulse.clone();
+        let stops = AnimationStops {
+            job: job.as_ref().map(|p| p as &dyn enough::Stop),
+            call: pulse.map(|p| p as &dyn enough::Stop),
+        };
+        enough::Stop::check(&stops)
+            .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+        let frames = self
+            .frames
+            .checked_add(1)
+            .ok_or_else(|| Self::reject(UnsupportedOperation::AnimationTiming))?;
+        self.limits
+            .check_frames(frames)
+            .and_then(|_| {
+                self.limits
+                    .check_dimensions(pixels.width(), pixels.height())
+            })
+            .map_err(|e| {
+                zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                    e.kind(),
+                    alloc::format!("{e}")
+                )))
+            })?;
+        if self
+            .canvas_size
+            .is_some_and(|size| size != (pixels.width(), pixels.height()))
+        {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidDimensions
+            )));
+        }
+        let desc = pixels.format();
+        if desc.layout().sample() != SampleType::U8
+            || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
+            || matches!(
+                desc.color().alpha(),
+                AlphaMode::Premultiplied | AlphaMode::Undefined
+            )
+        {
+            return Err(Self::reject(UnsupportedOperation::PixelFormat));
+        }
+        if self.frame_color.as_ref().is_some_and(|previous| {
+            previous.clone().with_alpha(AlphaMode::None)
+                != desc.color().clone().with_alpha(AlphaMode::None)
+        }) {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize(
+                    "animation frames must share one color interpretation".into()
+                )
+            )));
+        }
+        let layout = match desc.layout().order() {
+            ChannelOrder::Rgb => PixelLayout::Rgb8,
+            ChannelOrder::Rgba => PixelLayout::Rgba8,
+            ChannelOrder::Bgra => PixelLayout::Bgra8,
+            ChannelOrder::Gray => PixelLayout::L8,
+            ChannelOrder::GrayAlpha => PixelLayout::La8,
+            _ => return Err(Self::reject(UnsupportedOperation::PixelFormat)),
+        };
+        let (w, h) = (pixels.width(), pixels.height());
+
+        let retained = self
+            .anim_enc
+            .as_ref()
+            .map_or(0, AnimationEncoder::retained_bytes);
+        let inner = operating_point::resolve_adaptive(
+            self.inner_config.clone(),
+            self.adaptive_effort,
+            &ImageCharacteristics::new(w, h, desc.clone()),
+        );
+        let estimate =
+            crate::heuristics::estimate_encode(w, h, layout.bytes_per_pixel() as u8, &inner);
+        let memory = estimate
+            .peak_memory_bytes
+            .saturating_add(u64::from(w) * u64::from(h) * 8)
+            .saturating_add(retained);
+        self.limits.check_memory(memory).map_err(|e| {
+            zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                e.kind(),
+                alloc::format!("{e}")
+            )))
+        })?;
+        // AnimationEncoder::add_frame assumes tightly-packed rows
+        // (stride == width). Pack to contiguous if the caller's PixelView has
+        // padded rows — e.g. imageflow's SIMD-aligned bitmaps, where the t_stride
+        // may be larger than width * bytes_per_pixel.
+        let bpp = layout.bytes_per_pixel();
+        let dst_stride_bytes = w as usize * bpp;
+        let buf: alloc::borrow::Cow<'_, [u8]> = if let Some((bytes, stride)) = pixels.as_strided()
+            && stride == dst_stride_bytes
+        {
+            alloc::borrow::Cow::Borrowed(bytes)
+        } else {
+            let mut packed = Vec::new();
+            packed
+                .try_reserve_exact(dst_stride_bytes * h as usize)
+                .map_err(|_| {
+                    zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(
+                        "animation allocation failed".into()
+                    )))
+                })?;
+            for row in 0..h {
+                enough::Stop::check(&stops)
+                    .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+                packed.extend_from_slice(pixels.row(row));
+            }
+            alloc::borrow::Cow::Owned(packed)
+        };
+        self.ensure_encoder(w, h, layout, &pixels)
+            .map_err(zencodec::CodecError::of)?;
+        let timestamp_ms = self.cumulative_ms;
+        let enc = self.anim_enc.as_mut().unwrap();
+        // Cancellation only: the job's pulse counts frames, not the frame's
+        // encode percent.
+        enc.add_frame_with_pulse(
+            &buf,
+            layout,
+            timestamp_ms,
+            &inner,
+            &how_far::StopOnly::borrowed(&stops),
+        )
+        .map_err_at(mux_to_encode_err)
+        .map_err(zencodec::CodecError::of)?;
+        if let Err(error) = self.limits.check_memory(enc.retained_bytes()) {
+            self.failed = true;
+            return Err(zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                error.kind(),
+                alloc::format!("{error}")
+            ))));
+        }
+        self.cumulative_ms = next_ms;
+        self.last_frame_duration_ms = duration_ms;
+        self.frames = frames;
+        self.frame_color = Some(desc.color().clone());
+        if let Some(pulse) = &self.pulse {
+            how_far::Report::advance(pulse, 1);
+        }
+        Ok(())
+    }
+}
+
+impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
+    type Error = At<zencodec::CodecError>;
+
+    fn reject(op: UnsupportedOperation) -> At<zencodec::CodecError> {
+        EncodeError::from(op).into()
+    }
+
+    fn push_frame(
+        &mut self,
+        pixels: PixelView<'_>,
+        duration: zencodec::animation::FrameDuration,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<zencodec::animation::FrameDuration, Self::Error> {
+        let mut timing = self.timing.clone();
+        let encoded = timing
+            .quantize(duration)
+            .map_err(|_| Self::reject(UnsupportedOperation::AnimationTiming))?;
+        self.push_frame_exact(pixels, encoded, pulse)?;
+        self.timing = timing;
+        Ok(encoded)
+    }
+
+    fn push_frame_exact(
+        &mut self,
+        pixels: PixelView<'_>,
+        duration: zencodec::animation::FrameDuration,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<(), Self::Error> {
+        let ticks = duration
+            .ticks_at(1000)
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| Self::reject(UnsupportedOperation::AnimationTiming))?;
+        self.push_frame_ms(pixels, ticks, pulse)
+    }
+
+    fn finish(
+        self,
+        pulse: Option<&dyn zencodec::Pulse>,
+    ) -> Result<EncodeOutput, At<zencodec::CodecError>> {
+        if self.failed {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize("animation encoder has failed".into())
+            )));
+        }
+        let job = self.pulse.clone();
+        let stops = AnimationStops {
+            job: job.as_ref().map(|p| p as &dyn enough::Stop),
+            call: pulse.map(|p| p as &dyn enough::Stop),
+        };
+        enough::Stop::check(&stops)
+            .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+        let enc = self
+            .anim_enc
+            .ok_or_else(|| EncodeError::InvalidBufferSize("no frames added".into()))
+            .map_err(|e| zencodec::CodecError::of(at!(e)))?;
+        let data = enc
+            .finalize(self.last_frame_duration_ms)
+            .map_err_at(mux_to_encode_err)
+            .map_err(zencodec::CodecError::of)?;
+        self.limits
+            .check_output_size(data.len() as u64)
+            .map_err(|e| {
+                zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                    e.kind(),
+                    alloc::format!("{e}")
+                )))
+            })?;
+        Ok(EncodeOutput::new(data, ImageFormat::WebP))
+    }
+}

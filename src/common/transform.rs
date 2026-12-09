@@ -4,8 +4,6 @@
 
 // Allow dead code when std is disabled - some functions are encoder-only
 #![cfg_attr(not(feature = "std"), allow(dead_code))]
-// Allow dead code when std is disabled - some functions are encoder-only
-#![cfg_attr(not(feature = "std"), allow(dead_code))]
 
 use archmage::prelude::*;
 
