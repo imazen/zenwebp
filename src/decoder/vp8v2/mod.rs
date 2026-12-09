@@ -79,7 +79,9 @@ impl DecoderContext {
         data: &[u8],
         stop: Option<&dyn enough::Stop>,
     ) -> Result<Frame, At<DecodeError>> {
-        let (mut hdr, mut parts) = self.parse_header_borrowed(data)?;
+        let (mut hdr, mut parts) = self
+            .parse_header_borrowed(data)
+            .at_named("parse VP8 keyframe header")?;
         self.decode_to_frame_internal(&mut hdr, &mut parts, stop, None)
             .map_err_at(DecodeError::from)
     }
@@ -92,7 +94,7 @@ impl DecoderContext {
         stop: Option<&dyn enough::Stop>,
         report: Option<&dyn how_far::Report>,
     ) -> Result<Frame, At<InternalDecodeError>> {
-        self.decode_mb_rows(hdr, parts, stop, report)?;
+        self.decode_mb_rows(hdr, parts, stop, report).at()?;
 
         let tables = &self.tables;
 
@@ -167,7 +169,9 @@ impl DecoderContext {
         }
         let bpp = format.bpp();
 
-        let (mut hdr, mut parts) = self.parse_header_borrowed(data)?;
+        let (mut hdr, mut parts) = self
+            .parse_header_borrowed(data)
+            .at_named("parse VP8 keyframe header")?;
         let w = self.tables.width;
         let h = self.tables.height;
         let pixel_count = usize::from(w)
@@ -207,7 +211,9 @@ impl DecoderContext {
         if let Some(stop) = stop {
             stop.check().map_err(|e| at!(DecodeError::from(e)))?;
         }
-        let (mut hdr, mut parts) = self.parse_header_borrowed(data)?;
+        let (mut hdr, mut parts) = self
+            .parse_header_borrowed(data)
+            .at_named("parse VP8 keyframe header")?;
         let w = self.tables.width;
         let h = self.tables.height;
         if let Some((ew, eh)) = expected_dims
@@ -255,10 +261,12 @@ impl DecoderContext {
         let sampled = self.upsampling == crate::decoder::UpsamplingMethod::Simple;
         if self.tables.extra_y_rows >= 2 && !sampled {
             self.decode_mb_rows_to_slice(hdr, parts, output, dst_stride, format, stop, report)
+                .at_named("decode VP8 macroblock rows")
                 .map_err_at(DecodeError::from)?;
         } else {
             let frame = self
                 .decode_to_frame_internal(hdr, parts, stop, report)
+                .at_named("decode VP8 macroblock rows")
                 .map_err_at(DecodeError::from)?;
             if let Some(stop) = stop {
                 stop.check().map_err(|e| at!(DecodeError::from(e)))?;
@@ -347,7 +355,7 @@ impl DecoderContext {
                     .map_err(|r| at!(InternalDecodeError::from(r)))?;
             }
             self.process_mb_row_with(mby, hdr, parts)
-                .map_err(|e| at!(e))?;
+                .map_err(|e| at!(e).at_skipped_frames().at_data(|| mby))?;
 
             // Output cache to Y/U/V frame buffers
             self.output_row_from_cache(mby, mbheight, mbwidth);
@@ -401,7 +409,7 @@ impl DecoderContext {
                     .map_err(|r| at!(InternalDecodeError::from(r)))?;
             }
             self.process_mb_row_with(mby, hdr, parts)
-                .map_err(|e| at!(e))?;
+                .map_err(|e| at!(e).at_skipped_frames().at_data(|| mby))?;
 
             // Convert cache rows directly to output
             yuv_exact::convert_cache_rows_to_slice(

@@ -9,15 +9,23 @@ use zenpixels::{AlphaMode, ColorSpace, PixelFormat, SampleType, Transfer};
 use super::encode::ENCODE_CAPABILITIES;
 use crate::{DecodeError, EncodeError, PixelLayout};
 
+#[track_caller]
 pub(super) fn decode_color_error(error: At<zenpixels::ColorError>) -> At<DecodeError> {
-    at!(DecodeError::InvalidParameter(alloc::format!("{error}")))
+    error
+        .at()
+        .at_crate(crate::at_crate_info())
+        .map_error(|error| DecodeError::InvalidParameter(alloc::format!("{error}")))
 }
 
+#[track_caller]
 pub(super) fn decode_buffer_error(error: At<zenpixels::BufferError>) -> At<DecodeError> {
-    match error.error() {
-        zenpixels::BufferError::AllocationFailed => at!(DecodeError::MemoryLimitExceeded),
-        _ => at!(DecodeError::InvalidParameter(alloc::format!("{error}"))),
-    }
+    error
+        .at()
+        .at_crate(crate::at_crate_info())
+        .map_error(|error| match error {
+            zenpixels::BufferError::AllocationFailed => DecodeError::MemoryLimitExceeded,
+            _ => DecodeError::InvalidParameter(alloc::format!("{error}")),
+        })
 }
 
 pub(super) fn active_icc(color: &ColorSpace) -> Option<&Arc<[u8]>> {
@@ -27,14 +35,18 @@ pub(super) fn active_icc(color: &ColorSpace) -> Option<&Arc<[u8]>> {
     }
 }
 
+#[track_caller]
 pub(super) fn encode_buffer_error(error: At<zenpixels::BufferError>) -> At<EncodeError> {
-    match error.error() {
-        zenpixels::BufferError::AllocationFailed => at!(EncodeError::LimitExceeded(
-            zencodec::errors::LimitKind::Memory,
-            "pixel row packing allocation failed".into(),
-        )),
-        _ => at!(EncodeError::InvalidBufferSize(alloc::format!("{error}"))),
-    }
+    error
+        .at()
+        .at_crate(crate::at_crate_info())
+        .map_error(|error| match error {
+            zenpixels::BufferError::AllocationFailed => EncodeError::LimitExceeded(
+                zencodec::errors::LimitKind::Memory,
+                "pixel row packing allocation failed".into(),
+            ),
+            _ => EncodeError::InvalidBufferSize(alloc::format!("{error}")),
+        })
 }
 
 /// Shared still/animation lowering: WebP has ICC as its sole color carrier.

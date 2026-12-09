@@ -21,7 +21,7 @@
 use alloc::vec::Vec;
 
 #[allow(unused_imports)]
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use crate::decoder::{DecodeConfig, DecodeError, LoopCount, UpsamplingMethod, WebPDecoder};
 
@@ -115,7 +115,8 @@ impl<'a> AnimationDecoder<'a> {
             config.limits.clone(),
             None,
             None,
-        )?;
+        )
+        .at_named("open animated WebP")?;
         if !decoder.is_animated() {
             return Err(at!(DecodeError::InvalidParameter(
                 alloc::string::String::from("not an animated WebP"),
@@ -286,7 +287,7 @@ impl<'a> AnimationDecoder<'a> {
                 }))
             }
             Err(ref e) if matches!(e.error(), DecodeError::NoMoreFrames) => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(e.at().at_data(|| self.frames_read)),
         })();
         if result.is_err() {
             self.failed = true;
@@ -306,7 +307,7 @@ impl<'a> AnimationDecoder<'a> {
 
     /// Reset the decoder to the first frame.
     pub fn reset(&mut self) -> Result<(), whereat::At<DecodeError>> {
-        self.decoder.reset_animation()?;
+        self.decoder.reset_animation().at()?;
         self.cumulative_ms = 0;
         self.failed = false;
         self.frames_read = 0;

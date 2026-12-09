@@ -519,6 +519,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
                 // until the container walk sees the frames.
                 let mut reader = crate::slice_reader::SliceReader::new(&data[20..30]);
                 let header = crate::decoder::extended::read_extended_header(&mut reader)
+                    .at()
                     .map_err(zencodec::CodecError::of)?;
                 let mut info =
                     ImageInfo::new(header.canvas_width, header.canvas_height, ImageFormat::WebP)
@@ -593,29 +594,26 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             }
         }
         let stop = self.pulse.clone();
-        let mut check = || -> Result<(), crate::inventory::WalkError> {
+        let mut check = || -> Result<(), At<crate::inventory::WalkError>> {
             if let Some(ref s) = stop {
                 use enough::Stop;
                 s.check()
-                    .map_err(|e| crate::inventory::WalkError::Decode(DecodeError::from(e)))?;
+                    .map_err(|e| at!(crate::inventory::WalkError::Decode(DecodeError::from(e))))?;
             }
             Ok(())
         };
-        crate::inventory::walk(data, &mut check, &job).map_err(|e| match e {
-            crate::inventory::WalkError::Decode(e) => zencodec::CodecError::of(at!(e)),
-            crate::inventory::WalkError::Parts(e) => {
-                use zencodec::errors::CategorizedError;
-                at!(zencodec::CodecError::from_parts(
-                    Some("zenwebp"),
-                    e.category(),
-                    alloc::boxed::Box::new(e)
-                ))
-            }
-        })
+        crate::inventory::walk(data, &mut check, &job)
+            .at()
+            .map_err_at(|error| match error {
+                crate::inventory::WalkError::Decode(e) => zencodec::CodecError::from_native(e),
+                crate::inventory::WalkError::Parts(e) => super::categorized_error(e),
+            })
     }
 
     fn output_info(&self, data: &[u8]) -> Result<OutputInfo, At<zencodec::CodecError>> {
-        let native = crate::ImageInfo::from_webp(data).map_err(zencodec::CodecError::of)?;
+        let native = crate::ImageInfo::from_webp(data)
+            .at()
+            .map_err(zencodec::CodecError::of)?;
         let mut desc = if native.has_alpha {
             PixelFormat::RGBA8_SRGB
         } else {
@@ -635,8 +633,10 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             None,
         )
         .map_err(decode_color_error)
+        .at()
         .map_err(zencodec::CodecError::of)?;
         desc = retained_decode_spec(desc, &self.apply_policy_to_info(info))
+            .at()
             .map_err(zencodec::CodecError::of)?;
         // Report the post-orientation output geometry + the transform the
         // decoder will apply. `Preserve` applies nothing (output = stored dims);
@@ -680,7 +680,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         preferred: &[PixelFormat],
     ) -> Result<WebpStreamingDecoder, At<zencodec::CodecError>> {
         use zencodec::decode::Decode;
-        let info = self.probe(&data)?;
+        let info = self.probe(&data).at()?;
         self.limits.check_image_info(&info).map_err(|error| {
             use zencodec::errors::CategorizedError;
             at!(zencodec::CodecError::from_parts(
@@ -764,7 +764,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
                 ))
             })?;
             let emitted = self.start_frame_index != 0;
-            let output = self.decoder(data, preferred)?.decode()?;
+            let output = self.decoder(data, preferred).at()?.decode().at()?;
             let (pixels, details) = output.into_parts();
             return Ok(WebpAnimationFrameDecoder {
                 inner: WebpAnimationInner::Still(alloc::boxed::Box::new(StillAnimation {
@@ -776,8 +776,9 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         }
 
         // Probe animation metadata with a temporary decoder.
-        let probe_anim =
-            AnimationDecoder::new_with_config(&data, &cfg).map_err(zencodec::CodecError::of)?;
+        let probe_anim = AnimationDecoder::new_with_config(&data, &cfg)
+            .at()
+            .map_err(zencodec::CodecError::of)?;
         let anim_info = probe_anim.info();
         let total_frames = anim_info.frame_count;
         let anim_loop_count = match anim_info.loop_count {
@@ -811,10 +812,12 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             None,
         )
         .map_err(decode_color_error)
+        .at()
         .map_err(zencodec::CodecError::of)?;
         let base_info = self.apply_policy_to_info(base_info);
-        let native_spec =
-            retained_decode_spec(source_desc, &base_info).map_err(zencodec::CodecError::of)?;
+        let native_spec = retained_decode_spec(source_desc, &base_info)
+            .at()
+            .map_err(zencodec::CodecError::of)?;
         let frame_spec =
             negotiated_target_spec(&native_spec, preferred, zenpixels::SampleClaims::NONE)
                 .unwrap_or_else(|| native_spec.clone());
@@ -834,6 +837,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             },
             |owner| AnimationDecoder::new_with_config(&owner.data, &owner.config),
         )
+        .at()
         .map_err(zencodec::CodecError::of)?;
 
         let canvas_width = anim_info.canvas_width;
@@ -987,7 +991,7 @@ impl WebpDecoder<'_> {
         if let Some(ref stop) = self.pulse {
             enough::Stop::check(stop).map_err(|e| at!(DecodeError::Cancelled(e)))?;
         }
-        check_input_size(data.len(), self.input_size_limit)?;
+        check_input_size(data.len(), self.input_size_limit).at()?;
 
         if let Ok(info) = crate::ImageInfo::from_webp(data) {
             self.limits
@@ -1014,11 +1018,14 @@ impl WebpDecoder<'_> {
         let has_alpha = native_info.as_ref().is_some_and(|i| i.has_alpha);
         let (out_fmt, base_spec) = self.select_output_format(has_alpha);
 
-        let (pixels, w, h) = self.decode_request(data).decode_lossy_format(out_fmt)?;
+        let (pixels, w, h) = self
+            .decode_request(data)
+            .decode_lossy_format(out_fmt)
+            .at()?;
         let w = u32::from(w);
         let h = u32::from(h);
-        let buf = PixelBuf::from_bytes(pixels, w, h, base_spec)
-            .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?;
+        let buf =
+            PixelBuf::from_bytes(pixels, w, h, base_spec).map_err(decoded_pixel_count_error)?;
 
         self.finalize_decode_output(data, buf, w, h, has_alpha, native_info.as_ref())
     }
@@ -1028,26 +1035,21 @@ impl WebpDecoder<'_> {
         let native_info = crate::ImageInfo::from_webp(data).ok();
         let (buf, w, h) = if let Some(ref ni) = native_info {
             let (out_fmt, base_spec) = self.select_output_format(ni.has_alpha);
-            let (pixels, w, h) = self.decode_request(data).decode_format(out_fmt)?;
-            let buf = PixelBuf::from_bytes(pixels, w, h, base_spec)
-                .map_err(|_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())))?;
+            let (pixels, w, h) = self.decode_request(data).decode_format(out_fmt).at()?;
+            let buf =
+                PixelBuf::from_bytes(pixels, w, h, base_spec).map_err(decoded_pixel_count_error)?;
             (buf, w, h)
         } else {
-            let (pixels, w, h, layout) = self.decode_request(data).decode()?;
+            let (pixels, w, h, layout) = self.decode_request(data).decode().at()?;
             let buf = match layout {
                 PixelLayout::Rgb8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGB8_SRGB)
-                    .map_err(|_| {
-                        at!(DecodeError::InvalidParameter("pixel count mismatch".into()))
-                    })?,
+                    .map_err(decoded_pixel_count_error)?,
                 PixelLayout::Rgba8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGBA8_SRGB)
-                    .map_err(|_| {
-                    at!(DecodeError::InvalidParameter("pixel count mismatch".into()))
-                })?,
+                    .map_err(decoded_pixel_count_error)?,
                 _ => {
-                    let (rgba_pixels, rw, rh) = self.decode_request(data).decode_rgba()?;
-                    PixelBuf::from_bytes(rgba_pixels, rw, rh, PixelFormat::RGBA8_SRGB).map_err(
-                        |_| at!(DecodeError::InvalidParameter("pixel count mismatch".into())),
-                    )?
+                    let (rgba_pixels, rw, rh) = self.decode_request(data).decode_rgba().at()?;
+                    PixelBuf::from_bytes(rgba_pixels, rw, rh, PixelFormat::RGBA8_SRGB)
+                        .map_err(decoded_pixel_count_error)?
                 }
             };
             (buf, w, h)
@@ -1056,6 +1058,14 @@ impl WebpDecoder<'_> {
         let has_alpha = buf.format().layout().order().has_alpha_slot();
         self.finalize_decode_output(data, buf, w, h, has_alpha, native_info.as_ref())
     }
+}
+
+#[track_caller]
+fn decoded_pixel_count_error(error: At<zenpixels::BufferError>) -> At<DecodeError> {
+    error
+        .at()
+        .at_crate(crate::at_crate_info())
+        .map_error(|_| DecodeError::InvalidParameter("pixel count mismatch".into()))
 }
 
 pub(super) fn retained_decode_spec(
@@ -1136,13 +1146,15 @@ impl WebpDecoder<'_> {
     ) -> Result<(DecodeOutput, Orientation), At<zencodec::CodecError>> {
         let output = self
             .do_decode(&self.data)
+            .at()
             .map_err(zencodec::CodecError::of)?;
         let output = if self.preferred.is_empty() {
             output
         } else {
             let (pixels, details) = output.into_parts();
-            let pixels =
-                negotiate_format(pixels, &self.preferred).map_err(zencodec::CodecError::of)?;
+            let pixels = negotiate_format(pixels, &self.preferred)
+                .at()
+                .map_err(zencodec::CodecError::of)?;
             DecodeOutput::from_parts(pixels, details)
         };
         // Honor the orientation hint. On the default `Preserve` path this is a
@@ -1150,7 +1162,9 @@ impl WebpDecoder<'_> {
         // info keeps the intrinsic EXIF tag. On `Correct`/`ExactTransform`/
         // `CorrectAndTransform` the resolved orientation is baked into the
         // pixels and the info reports display dims + `Identity`.
-        apply_orientation_to_output(output, self.orientation).map_err(zencodec::CodecError::of)
+        apply_orientation_to_output(output, self.orientation)
+            .at()
+            .map_err(zencodec::CodecError::of)
     }
 }
 

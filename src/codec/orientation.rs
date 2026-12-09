@@ -1,18 +1,22 @@
 //! Orientation baking and probe-dimension adjustment for WebP EXIF orientation.
 
-use whereat::{At, at};
+use whereat::{At, ResultAtExt};
 use zencodec::decode::DecodeOutput;
 use zencodec::{ImageInfo, Orientation, OrientationHint};
 
 use crate::DecodeError;
 
+#[track_caller]
 pub(super) fn decode_orientation_error(
     error: At<zenpixels_convert::ConvertError>,
 ) -> At<DecodeError> {
-    match error.error() {
-        zenpixels_convert::ConvertError::AllocationFailed => at!(DecodeError::MemoryLimitExceeded),
-        _ => at!(DecodeError::InvalidParameter(alloc::format!("{error}"))),
-    }
+    error
+        .at()
+        .at_crate(crate::at_crate_info())
+        .map_error(|error| match error {
+            zenpixels_convert::ConvertError::AllocationFailed => DecodeError::MemoryLimitExceeded,
+            _ => DecodeError::InvalidParameter(alloc::format!("{error}")),
+        })
 }
 
 // ── Orientation baking ──────────────────────────────────────────────────────
@@ -74,7 +78,9 @@ pub(super) fn apply_orientation_to_output(
     let (buf, mut details) = output.into_parts();
     let resolved = resolve_orientation(hint, details.info.orientation);
     let baked = zenpixels_convert::orient::apply_orientation_owned(buf, resolved)
-        .map_err(decode_orientation_error)?;
+        .map_err(decode_orientation_error)
+        .at_named("bake WebP orientation")
+        .at_data(|| resolved.to_exif())?;
 
     details.info.width = baked.width();
     details.info.height = baked.height();

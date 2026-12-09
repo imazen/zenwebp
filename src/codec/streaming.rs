@@ -3,7 +3,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use whereat::{At, at};
+use whereat::{At, ResultAtExt, at};
 use zencodec::ImageInfo;
 use zencodec::decode::DecodeOutput;
 use zenpixels::{ChannelOrder, PixelBuf, PixelFormat, PixelView};
@@ -148,7 +148,7 @@ impl Vp8StreamingDecoder {
         // Set the allocation-fallibility policy BEFORE `read_frame_header`,
         // which triggers `ensure_capacity` (the untrusted-sized VP8 row cache).
         ctx.set_alloc_pref(alloc_pref);
-        ctx.read_frame_header(vp8_data)?;
+        ctx.read_frame_header(vp8_data).at()?;
 
         let width = ctx.width();
         let height = ctx.height();
@@ -276,10 +276,13 @@ impl zencodec::decode::StreamingDecode for Vp8StreamingDecoder {
             row_bytes,
             &self.descriptor,
         )
-        .map_err(|_| {
-            zencodec::CodecError::of(at!(DecodeError::InvalidParameter(
-                "strip slice mismatch".into()
-            )))
+        .map_err(|error| {
+            zencodec::CodecError::of(
+                error
+                    .at()
+                    .at_crate(crate::at_crate_info())
+                    .map_error(|_| DecodeError::InvalidParameter("strip slice mismatch".into())),
+            )
         })?;
 
         Ok(Some((y_start as u32, slice.with_origin(&self.origin))))

@@ -291,7 +291,7 @@ pub(crate) fn emit_alpha_green_rows(
 fn traced<T>(r: Result<T, InternalDecodeError>) -> Result<T, At<InternalDecodeError>> {
     match r {
         Ok(v) => Ok(v),
-        Err(e) => Err(at!(e)),
+        Err(e) => Err(at!(e).at_skipped_frames()),
     }
 }
 
@@ -476,9 +476,10 @@ impl<'a> LosslessDecoder<'a> {
         stride_bytes: usize,
         emit_rows: EmitRowsFn,
     ) -> Result<(), At<InternalDecodeError>> {
-        self.read_header(width, height, implicit_dimensions)?;
+        self.read_header(width, height, implicit_dimensions)
+            .at_named("read VP8L frame header")?;
 
-        let transformed_width = self.read_transforms()?;
+        let transformed_width = self.read_transforms().at_named("read VP8L transforms")?;
         let tw = usize::from(transformed_width);
         let fw = usize::from(self.width);
         let h = usize::from(self.height);
@@ -538,13 +539,16 @@ impl<'a> LosslessDecoder<'a> {
             self.main_dump.cache_bits = color_cache_bits;
         }
 
-        let huffman_info = self.read_huffman_codes(is_argb_img, xsize, ysize, color_cache)?;
+        let huffman_info = self
+            .read_huffman_codes(is_argb_img, xsize, ysize, color_cache)
+            .at_named("read VP8L Huffman tables")?;
         #[cfg(feature = "mode_debug")]
         if is_argb_img {
             self.main_dump.pixel_data_start = self.bit_reader.bits_consumed();
         }
         let report = if is_argb_img { self.report } else { None };
         traced(self.decode_image_data(xsize, ysize, huffman_info, data, report, processor))
+            .at_str("decode VP8L image symbols")
     }
 
     fn read_transforms(&mut self) -> Result<u16, At<InternalDecodeError>> {

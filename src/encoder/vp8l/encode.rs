@@ -905,7 +905,7 @@ fn encode_argb_single_config(
             is_palette,
             &stop,
         )
-        .map_err(|e| at!(EncodeError::from(e)))?;
+        .map_err(|e| at!(EncodeError::from(e)).at_str("encode VP8L image data"))?;
 
         // Trial 2: the cache-optimized stream.
         stop.check().map_err(|e| at!(EncodeError::from(e)))?;
@@ -920,7 +920,7 @@ fn encode_argb_single_config(
             is_palette,
             &stop,
         )
-        .map_err(|e| at!(EncodeError::from(e)))?;
+        .map_err(|e| at!(EncodeError::from(e)).at_str("encode VP8L image data"))?;
 
         #[cfg(feature = "std")]
         if std::env::var_os("ZENWEBP_CACHE_TRIAL_TRACE").is_some() {
@@ -948,7 +948,7 @@ fn encode_argb_single_config(
             is_palette,
             &stop,
         )
-        .map_err(|e| at!(EncodeError::from(e)))
+        .map_err(|e| at!(EncodeError::from(e)).at_str("encode VP8L image data"))
     }
 }
 

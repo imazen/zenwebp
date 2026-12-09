@@ -142,7 +142,7 @@ impl zencodec::decode::AnimationFrameDecoder for WebpAnimationFrameDecoder {
         if let WebpAnimationInner::Native(native) = &mut self.inner {
             return native.render_next_frame_to_sink(pulse, sink);
         }
-        zencodec::helpers::copy_frame_to_sink(self, pulse, sink)
+        whereat::at_crate!(zencodec::helpers::copy_frame_to_sink(self, pulse, sink).at())
     }
 }
 
@@ -235,7 +235,10 @@ impl NativeAnimationFrameDecoder {
         let same_bpp_path = native_layout == target_layout || in_place_swizzle;
 
         let result = self.decoder.with_dependent_mut(|_, anim| {
-            let Some(frame) = anim.decode_next_with_pulse(pulse).at()? else {
+            let Some(frame) = anim
+                .decode_next_with_pulse(pulse)
+                .at_named("decode WebP animation frame")?
+            else {
                 return Ok(None);
             };
             let data = anim.current_frame_data();
@@ -354,7 +357,7 @@ impl NativeAnimationFrameDecoder {
         let ctl = how_far::WithStop::borrowed(base, &stops);
         let result = (|| {
             enough::Stop::check(&ctl).map_err(|e| at!(DecodeError::from(e)))?;
-            self.skip_to_start(&ctl)?;
+            self.skip_to_start(&ctl).at()?;
             if !self.decode_next_into_buf(&ctl)? {
                 return Ok(None);
             }
@@ -392,7 +395,7 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<AnimationFrame<'_>>, At<zencodec::CodecError>> {
-        let Some(idx) = self.advance(pulse).map_err(zencodec::CodecError::of)? else {
+        let Some(idx) = self.advance(pulse).at().map_err(zencodec::CodecError::of)? else {
             return Ok(None);
         };
 
@@ -403,6 +406,7 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
             &self.frame_spec,
         )
         .map_err(decode_buffer_error)
+        .at()
         .map_err(zencodec::CodecError::of)?
         .with_origin(&self.origin);
         Ok(Some(AnimationFrame::new(
@@ -416,7 +420,7 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<OwnedAnimationFrame>, At<zencodec::CodecError>> {
-        let Some(idx) = self.advance(pulse).map_err(zencodec::CodecError::of)? else {
+        let Some(idx) = self.advance(pulse).at().map_err(zencodec::CodecError::of)? else {
             return Ok(None);
         };
 
@@ -429,10 +433,13 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
             self.info.height,
             self.frame_spec.clone(),
         )
-        .map_err(|_| {
-            zencodec::CodecError::of(at!(DecodeError::InvalidParameter(
-                "frame size mismatch".into()
-            )))
+        .map_err(|error| {
+            zencodec::CodecError::of(
+                error
+                    .at()
+                    .at_crate(crate::at_crate_info())
+                    .map_error(|_| DecodeError::InvalidParameter("frame size mismatch".into())),
+            )
         })?;
         let buf = buf.with_origin(self.origin.clone());
         Ok(Some(OwnedAnimationFrame::new(
@@ -448,7 +455,9 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
         sink: &mut dyn zencodec::decode::DecodeRowSink,
     ) -> Result<Option<OutputInfo>, Self::Error> {
         let orientation = self.orientation;
-        Ok(zencodec::helpers::copy_frame_to_sink(self, pulse, sink)?
-            .map(|info| info.with_orientation_applied(orientation)))
+        Ok(
+            whereat::at_crate!(zencodec::helpers::copy_frame_to_sink(self, pulse, sink).at())?
+                .map(|info| info.with_orientation_applied(orientation)),
+        )
     }
 }

@@ -97,17 +97,26 @@ fn alloc_pref_from_zencodec(
 impl From<EncodeError> for At<zencodec::CodecError> {
     #[track_caller]
     fn from(e: EncodeError) -> Self {
-        use whereat::ErrorAtExt;
-        zencodec::CodecError::of(e.start_at())
+        zencodec::CodecError::of(at!(e))
     }
 }
 
 impl From<DecodeError> for At<zencodec::CodecError> {
     #[track_caller]
     fn from(e: DecodeError) -> Self {
-        use whereat::ErrorAtExt;
-        zencodec::CodecError::of(e.start_at())
+        zencodec::CodecError::of(at!(e))
     }
+}
+
+#[cfg(feature = "inventory")]
+fn categorized_error(
+    error: impl zencodec::errors::CategorizedError + core::error::Error + Send + Sync + 'static,
+) -> zencodec::CodecError {
+    zencodec::CodecError::from_parts(
+        Some("zenwebp"),
+        error.category(),
+        alloc::boxed::Box::new(error),
+    )
 }
 
 /// Bridge a decode-sink error into the same envelope used by native decode.

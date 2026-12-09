@@ -72,7 +72,9 @@ impl WebpAnimationFrameEncoder {
                 loop_count: self.loop_count,
                 ..AnimationConfig::default()
             };
-            let mut enc = AnimationEncoder::new(cw, ch, config).map_err_at(mux_to_encode_err)?;
+            let mut enc = AnimationEncoder::new(cw, ch, config)
+                .at()
+                .map_err_at(mux_to_encode_err)?;
             if let Some(icc) = resolve_webp_icc(
                 pixels.format(),
                 self.icc.as_ref(),
@@ -222,6 +224,7 @@ impl WebpAnimationFrameEncoder {
             alloc::borrow::Cow::Owned(packed)
         };
         self.ensure_encoder(w, h, layout, &pixels)
+            .at()
             .map_err(zencodec::CodecError::of)?;
         let timestamp_ms = self.cumulative_ms;
         let enc = self.anim_enc.as_mut().unwrap();
@@ -235,6 +238,7 @@ impl WebpAnimationFrameEncoder {
             &how_far::StopOnly::borrowed(&stops),
         )
         .map_err_at(mux_to_encode_err)
+        .at()
         .map_err(zencodec::CodecError::of)?;
         if let Err(error) = self.limits.check_memory(enc.retained_bytes()) {
             self.failed = true;
@@ -271,7 +275,7 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
         let encoded = timing
             .quantize(duration)
             .map_err(|_| Self::reject(UnsupportedOperation::AnimationTiming))?;
-        self.push_frame_exact(pixels, encoded, pulse)?;
+        self.push_frame_exact(pixels, encoded, pulse).at()?;
         self.timing = timing;
         Ok(encoded)
     }
@@ -313,6 +317,7 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
         let data = enc
             .finalize(self.last_frame_duration_ms)
             .map_err_at(mux_to_encode_err)
+            .at()
             .map_err(zencodec::CodecError::of)?;
         self.limits
             .check_output_size(data.len() as u64)

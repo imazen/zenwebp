@@ -157,7 +157,7 @@ impl AnimationEncoder {
         if let Some(prev) = self.pending.take() {
             let mut frame = prev.mux_frame;
             frame.duration_ms = duration;
-            self.mux.push_frame(frame)?;
+            self.mux.push_frame(frame).at()?;
         }
 
         let mux_frame = MuxFrame {
@@ -517,7 +517,7 @@ impl AnimationEncoder {
         if let Some(prev) = self.pending.take() {
             let mut frame = prev.mux_frame;
             frame.duration_ms = last_frame_duration_ms;
-            self.mux.push_frame(frame)?;
+            self.mux.push_frame(frame).at()?;
         }
 
         // If only one frame was pushed, downgrade to a static WebP.
@@ -526,7 +526,7 @@ impl AnimationEncoder {
         // without knowing the frame count in advance.
         self.mux.downgrade_single_frame_to_static();
 
-        self.mux.assemble()
+        self.mux.assemble().at()
     }
 
     /// Set ICC profile on the output.
@@ -718,6 +718,7 @@ fn encode_frame_data(
             stop,
             progress,
         )
+        .at()
         .map_err_at(MuxError::EncodeError)?;
 
         let alpha_data = if lossy_with_alpha {
@@ -735,6 +736,7 @@ fn encode_frame_data(
                 params.alloc_pref,
                 stop,
             )
+            .at()
             .map_err_at(MuxError::EncodeError)?;
             Some(alpha)
         } else {
@@ -758,6 +760,7 @@ fn encode_frame_data(
             params.clone(),
             stop,
         )
+        .at()
         .map_err_at(MuxError::EncodeError)?;
         progress
             .on_progress(100)

@@ -5,7 +5,7 @@
 //! `VP8SliceBitReader` / `VP8BorrowedPartitions` from `bit_reader.rs`.
 
 #[allow(unused_imports)]
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use super::context::DecoderContext;
 use super::tables::{DequantPair, PrecomputedFilterParams};
@@ -22,7 +22,7 @@ impl DecoderContext {
         &mut self,
         data: &[u8],
     ) -> Result<(), whereat::At<DecodeError>> {
-        let (b, parts) = self.parse_header_borrowed(data)?;
+        let (b, parts) = self.parse_header_borrowed(data).at()?;
         let part0_owned = b.data().to_vec();
         self.header_reader
             .init_with_state(part0_owned, b.into_state());
@@ -42,7 +42,9 @@ impl DecoderContext {
         let mut r = SliceReader::new(data);
 
         // ---- Frame tag (3 bytes) ----
-        let tag = r.read_u24_le()?;
+        let tag = r
+            .read_u24_le()
+            .map_err(|error| at!(error).at_str("read VP8 frame tag"))?;
 
         let keyframe = tag & 1 == 0;
         if !keyframe {
@@ -58,14 +60,14 @@ impl DecoderContext {
 
         // ---- Start code ----
         let mut start_code = [0u8; 3];
-        r.read_exact(&mut start_code)?;
+        r.read_exact(&mut start_code).map_err(|error| at!(error))?;
         if start_code != [0x9d, 0x01, 0x2a] {
             return Err(at!(DecodeError::Vp8MagicInvalid(start_code)));
         }
 
         // ---- Dimensions ----
-        let w = r.read_u16_le()?;
-        let h = r.read_u16_le()?;
+        let w = r.read_u16_le().map_err(|error| at!(error))?;
+        let h = r.read_u16_le().map_err(|error| at!(error))?;
         self.tables.width = w & 0x3FFF;
         self.tables.height = h & 0x3FFF;
 
@@ -100,7 +102,8 @@ impl DecoderContext {
             .checked_add(size)
             .filter(|&end| end <= data.len())
             .ok_or_else(|| at!(DecodeError::BitStreamError))?;
-        let mut b = VP8SliceBitReader::new(&data[part0_start..part0_end])?;
+        let mut b = VP8SliceBitReader::new(&data[part0_start..part0_end])
+            .at_named("initialize VP8 header partition")?;
         let token_rest = &data[part0_end..];
 
         // ---- Color space & pixel type ----
@@ -147,10 +150,12 @@ impl DecoderContext {
             self.tables.mbwidth,
             self.tables.mbheight,
             self.tables.extra_y_rows,
-        )?;
+        )
+        .at()?;
 
         // ---- Initialize borrowed token partitions (zero-copy) ----
-        let parts = Self::init_partitions_borrowed(token_rest, num_partitions)?;
+        let parts = Self::init_partitions_borrowed(token_rest, num_partitions)
+            .at_named("initialize VP8 token partitions")?;
 
         // ---- Quantization ----
         self.read_quantization_indices(&mut b)?;

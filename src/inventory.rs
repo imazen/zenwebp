@@ -27,6 +27,9 @@ use zencodec::inventory::{
     Disposition, Inventory, InventoryError, MetadataKind, Part, PartId, PartKind, PartTag,
 };
 
+use whereat::{At, ResultAtExt, at};
+
+#[derive(Debug)]
 pub(crate) enum WalkError {
     Decode(crate::DecodeError),
     Parts(InventoryError),
@@ -54,10 +57,10 @@ pub(crate) struct JobView {
 /// then periodically, and may abort it (cooperative cancellation).
 pub(crate) fn walk(
     data: &[u8],
-    check: &mut dyn FnMut() -> Result<(), WalkError>,
+    check: &mut dyn FnMut() -> Result<(), At<WalkError>>,
     job: &JobView,
-) -> Result<Inventory, WalkError> {
-    check()?;
+) -> Result<Inventory, At<WalkError>> {
+    check().at()?;
     let mut w = Walker {
         data,
         len: data.len() as u64,
@@ -67,13 +70,14 @@ pub(crate) fn walk(
         unplaced: Vec::new(),
         probe_icc_ids: Vec::new(),
     };
-    w.run()?;
+    w.run().at_named("walk WebP inventory")?;
     w.apply_job(job);
     Ok(w.inv)
 }
 
-fn parts_err(e: InventoryError) -> WalkError {
-    WalkError::Parts(e)
+#[track_caller]
+fn parts_err(e: InventoryError) -> At<WalkError> {
+    at!(WalkError::Parts(e))
 }
 
 /// A chunk header found in the byte stream (not yet classified).
@@ -117,7 +121,7 @@ struct Walker<'a, 'c> {
     data: &'a [u8],
     len: u64,
     inv: Inventory,
-    check: &'c mut dyn FnMut() -> Result<(), WalkError>,
+    check: &'c mut dyn FnMut() -> Result<(), At<WalkError>>,
     ticks: u32,
     /// First-ANMF scan ranges not inside one sub-chunk's payload.
     unplaced: Vec<([u8; 4], Range<u64>)>,
@@ -140,15 +144,15 @@ fn fourcc_label(f: &[u8; 4]) -> String {
 }
 
 impl Walker<'_, '_> {
-    fn tick(&mut self) -> Result<(), WalkError> {
+    fn tick(&mut self) -> Result<(), At<WalkError>> {
         self.ticks = self.ticks.wrapping_add(1);
         if self.ticks.is_multiple_of(CHECK_EVERY) {
-            (self.check)()?;
+            (self.check)().at()?;
         }
         Ok(())
     }
 
-    fn push(&mut self, parent: Option<PartId>, part: Part) -> Result<PartId, WalkError> {
+    fn push(&mut self, parent: Option<PartId>, part: Part) -> Result<PartId, At<WalkError>> {
         self.inv.push(parent, part).map_err(parts_err)
     }
 
@@ -202,7 +206,7 @@ impl Walker<'_, '_> {
         disposition: Disposition,
         detail: Option<String>,
         body: bool,
-    ) -> Result<PartId, WalkError> {
+    ) -> Result<PartId, At<WalkError>> {
         self.emit_ex(parent, c, disposition, detail, body, false)
     }
 
@@ -217,7 +221,7 @@ impl Walker<'_, '_> {
         detail: Option<String>,
         body: bool,
         keep_truncated: bool,
-    ) -> Result<PartId, WalkError> {
+    ) -> Result<PartId, At<WalkError>> {
         let zero_pad = c.pad.filter(|&p| self.pad_is_zero(p));
         let end = zero_pad.map_or(c.payload.end, |p| p + 1);
         let (disposition, detail) = if c.truncated && keep_truncated {
@@ -284,7 +288,7 @@ impl Walker<'_, '_> {
         kind: MetadataKind,
         detail: String,
         probe: bool,
-    ) -> Result<PartId, WalkError> {
+    ) -> Result<PartId, At<WalkError>> {
         let s = c.payload.start as usize;
         let e = c.payload.end as usize;
         let payload = self.data.get(s..e).unwrap_or(&[]);
@@ -340,7 +344,7 @@ impl Walker<'_, '_> {
 
     /// The 10 VP8X bytes `detect::probe` reads (flags, reserved, canvas) as a
     /// `Structure` child of a chunk reported unread.
-    fn vp8x_probe_child(&mut self, id: PartId, c: &RawChunk) -> Result<(), WalkError> {
+    fn vp8x_probe_child(&mut self, id: PartId, c: &RawChunk) -> Result<(), At<WalkError>> {
         let s = c.payload.start;
         if c.payload.end >= s + 10 {
             self.child(
@@ -479,7 +483,7 @@ impl Walker<'_, '_> {
         parent: Option<PartId>,
         c: &RawChunk,
         why: &str,
-    ) -> Result<PartId, WalkError> {
+    ) -> Result<PartId, At<WalkError>> {
         if c.is_known() {
             self.emit(
                 parent,
@@ -501,7 +505,7 @@ impl Walker<'_, '_> {
         range: Range<u64>,
         disposition: Disposition,
         detail: Option<String>,
-    ) -> Result<PartId, WalkError> {
+    ) -> Result<PartId, At<WalkError>> {
         let mut p = Part::new(
             PartKind::Field,
             PartTag::Name(name.into()),
@@ -525,7 +529,7 @@ impl Walker<'_, '_> {
     /// Every chunk from `start` to the end of the data, stepping like the
     /// decoder's walks (size rounded up to even). Also returns where the walk
     /// stopped.
-    fn collect_chunks(&mut self, start: u64) -> Result<(Vec<RawChunk>, u64), WalkError> {
+    fn collect_chunks(&mut self, start: u64) -> Result<(Vec<RawChunk>, u64), At<WalkError>> {
         let mut v: Vec<RawChunk> = Vec::new();
         let mut pos = start;
         while let Some(c) = self.read_chunk(pos, self.len, self.len) {
@@ -541,7 +545,7 @@ impl Walker<'_, '_> {
         Ok((v, pos))
     }
 
-    fn run(&mut self) -> Result<(), WalkError> {
+    fn run(&mut self) -> Result<(), At<WalkError>> {
         let len = self.len;
         if len == 0 {
             return Ok(());
@@ -628,7 +632,7 @@ impl Walker<'_, '_> {
         parent: Option<PartId>,
         pos: u64,
         end: u64,
-    ) -> Result<(), WalkError> {
+    ) -> Result<(), At<WalkError>> {
         let end = end.min(self.len);
         if pos < end {
             self.push(
@@ -739,8 +743,8 @@ impl Walker<'_, '_> {
         riff_end: u64,
         why: &str,
         probe_first: Option<&RawChunk>,
-    ) -> Result<(), WalkError> {
-        let (chunks, end_pos) = self.collect_chunks(start)?;
+    ) -> Result<(), At<WalkError>> {
+        let (chunks, end_pos) = self.collect_chunks(start).at()?;
         let det = probe_first.and_then(|f| {
             let all: Vec<&RawChunk> = core::iter::once(f).chain(chunks.iter()).collect();
             self.detect_model(&all).ok()
@@ -833,7 +837,7 @@ impl Walker<'_, '_> {
 
     /// Simple format: the first chunk is the image; `WebPDecoder::read_data`
     /// never looks past it (`decoder/api.rs`, `WebPRiffChunk::VP8` / `VP8L` arms).
-    fn walk_simple(&mut self, first: RawChunk, riff_end: u64) -> Result<(), WalkError> {
+    fn walk_simple(&mut self, first: RawChunk, riff_end: u64) -> Result<(), At<WalkError>> {
         let kind = if &first.fourcc == b"VP8 " {
             "lossy"
         } else {
@@ -906,7 +910,7 @@ impl Walker<'_, '_> {
 
     /// First chunk is not VP8/VP8L/VP8X: the decoder returns
     /// `ChunkHeaderInvalid`. Report everything as unread.
-    fn walk_rejected(&mut self, first: RawChunk, riff_end: u64) -> Result<(), WalkError> {
+    fn walk_rejected(&mut self, first: RawChunk, riff_end: u64) -> Result<(), At<WalkError>> {
         let why = "decoder rejects the file: first chunk is not VP8, VP8L or VP8X";
         self.unread(None, &first, why)?;
         self.walk_tail(first.next, riff_end, why, None)
@@ -930,9 +934,9 @@ impl Walker<'_, '_> {
         vp8x: RawChunk,
         riff_size: u64,
         riff_end: u64,
-    ) -> Result<(), WalkError> {
+    ) -> Result<(), At<WalkError>> {
         let len = self.len;
-        let (chunks, end_pos) = self.collect_chunks(vp8x.next)?;
+        let (chunks, end_pos) = self.collect_chunks(vp8x.next).at()?;
         let m = self.model(&vp8x, &chunks, riff_size);
 
         // --- the VP8X chunk ---------------------------------------------------
@@ -1268,7 +1272,7 @@ impl Walker<'_, '_> {
     /// already consumed becomes `Metadata(kind)` (with a detail), and any span
     /// no top-level part covers gets its own `Metadata(kind)` part. Runs before
     /// the final `fill_gaps(None, Trailing)`.
-    fn place_unplaced(&mut self) -> Result<(), WalkError> {
+    fn place_unplaced(&mut self) -> Result<(), At<WalkError>> {
         let ranges = core::mem::take(&mut self.unplaced);
         if ranges.is_empty() {
             return Ok(());
@@ -1583,7 +1587,7 @@ impl Walker<'_, '_> {
     /// The VP8X chunk: flags, the three reserved bytes (read and discarded) and
     /// the canvas size, with anything past the 10 bytes the decoder reads left
     /// `Unreferenced`.
-    fn emit_vp8x(&mut self, vp8x: &RawChunk, m: &Model) -> Result<PartId, WalkError> {
+    fn emit_vp8x(&mut self, vp8x: &RawChunk, m: &Model) -> Result<PartId, At<WalkError>> {
         let s = vp8x.payload.start;
         let payload_len = vp8x.payload.end - s;
         let f = m.flags;
@@ -1642,7 +1646,7 @@ impl Walker<'_, '_> {
         disposition: Disposition,
         detail: &str,
         canvas: (u32, u32),
-    ) -> Result<(), WalkError> {
+    ) -> Result<(), At<WalkError>> {
         let s = c.payload.start;
         let plane = 1 + u64::from(canvas.0) * u64::from(canvas.1);
         let uncompressed =
@@ -1678,7 +1682,7 @@ impl Walker<'_, '_> {
     /// ANIM: background colour (native API only) + loop count (zencodec
     /// `ImageSequence::Animation::loop_count`, `codec.rs`
     /// `animation_frame_decoder`).
-    fn emit_anim(&mut self, c: &RawChunk) -> Result<(), WalkError> {
+    fn emit_anim(&mut self, c: &RawChunk) -> Result<(), At<WalkError>> {
         if c.truncated || c.size != 6 {
             self.emit(
                 None,
@@ -1729,7 +1733,7 @@ impl Walker<'_, '_> {
         reachable: bool,
         is_first: bool,
         quirk: &[([u8; 4], Range<u64>)],
-    ) -> Result<Option<PartId>, WalkError> {
+    ) -> Result<Option<PartId>, At<WalkError>> {
         self.emit_anmf_ex(c, reachable, is_first, quirk, false)
     }
 
@@ -1740,7 +1744,7 @@ impl Walker<'_, '_> {
         &mut self,
         c: &RawChunk,
         quirk: &[([u8; 4], Range<u64>)],
-    ) -> Result<(), WalkError> {
+    ) -> Result<(), At<WalkError>> {
         self.emit_anmf_ex(c, false, true, quirk, true).map(|_| ())
     }
 
@@ -1751,7 +1755,7 @@ impl Walker<'_, '_> {
         is_first: bool,
         quirk: &[([u8; 4], Range<u64>)],
         still: bool,
-    ) -> Result<Option<PartId>, WalkError> {
+    ) -> Result<Option<PartId>, At<WalkError>> {
         let payload_len = c.payload.end - c.payload.start;
         if c.truncated || payload_len < 16 {
             self.emit(
@@ -1981,7 +1985,7 @@ impl Walker<'_, '_> {
         parent: PartId,
         sc: &RawChunk,
         anmf_size: u64,
-    ) -> Result<(), WalkError> {
+    ) -> Result<(), At<WalkError>> {
         let s = sc.payload.start;
         let plen = sc.payload.end - s;
         if sc.truncated || plen == 0 {

@@ -18,7 +18,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use thiserror::Error;
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use super::config;
 use super::vec_writer::VecWriter;
@@ -1229,17 +1229,17 @@ impl<'a> EncodeRequest<'a> {
     /// targets-met flag).
     #[track_caller]
     pub fn encode(self) -> EncodeResult<Vec<u8>> {
-        if let Some(bytes) = self.try_encode_target_zensim_bytes()? {
+        if let Some(bytes) = self.try_encode_target_zensim_bytes().at()? {
             return Ok(bytes);
         }
-        let (output, _stats) = self.encode_inner()?;
+        let (output, _stats) = self.encode_inner().at()?;
         Ok(output)
     }
 
     /// Encode to WebP bytes, appending to an existing Vec.
     #[track_caller]
     pub fn encode_into(self, output: &mut Vec<u8>) -> EncodeResult<()> {
-        let encoded = self.encode()?;
+        let encoded = self.encode().at()?;
         output.extend_from_slice(&encoded);
         Ok(())
     }
@@ -1289,7 +1289,7 @@ impl<'a> EncodeRequest<'a> {
         if let Some((bytes, _stats, metrics)) = self.try_encode_target_zensim_with_metrics()? {
             return Ok((bytes, metrics));
         }
-        let (output, _stats) = self.encode_inner()?;
+        let (output, _stats) = self.encode_inner().at()?;
         let len = output.len();
         Ok((
             output,
@@ -1352,7 +1352,7 @@ impl<'a> EncodeRequest<'a> {
         if lossy.target_zensim.is_none() {
             return Ok(None);
         }
-        validate_frame_dimensions(self.width, self.height, true)?;
+        validate_frame_dimensions(self.width, self.height, true).at()?;
         match self.color_type {
             PixelLayout::Rgb8 | PixelLayout::Rgba8 => {}
             other => {
@@ -1428,7 +1428,7 @@ impl<'a> EncodeRequest<'a> {
     #[cfg(feature = "std")]
     #[track_caller]
     pub fn encode_to<W: std::io::Write>(self, mut writer: W) -> EncodeResult<()> {
-        let encoded = self.encode()?;
+        let encoded = self.encode().at()?;
         writer
             .write_all(&encoded)
             .map_err(|e| at!(EncodeError::IoError(e)))?;
@@ -1500,7 +1500,8 @@ impl<'a> EncodeRequest<'a> {
     }
 
     pub(crate) fn encode_inner(self) -> EncodeResult<(Vec<u8>, EncodeStats)> {
-        validate_frame_dimensions(self.width, self.height, self.config.to_params().use_lossy)?;
+        validate_frame_dimensions(self.width, self.height, self.config.to_params().use_lossy)
+            .at()?;
         // Validate dimensions against limits
         self.config
             .get_limits()
@@ -2247,7 +2248,7 @@ impl<'a> WebPEncoder<'a> {
         stride: usize,
         color: PixelLayout,
     ) -> EncodeResult<EncodeStats> {
-        validate_frame_dimensions(width, height, self.params.use_lossy)?;
+        validate_frame_dimensions(width, height, self.params.use_lossy).at()?;
         let mut frame = Vec::new();
 
         // Content-based, like libwebp's WebPPictureHasTransparency: an opaque
@@ -2274,7 +2275,8 @@ impl<'a> WebPEncoder<'a> {
                 &self.params,
                 self.stop,
                 self.progress,
-            )?;
+            )
+            .at_named("encode VP8 payload")?;
             b"VP8 "
         } else {
             encode_frame_lossless(
@@ -2286,7 +2288,8 @@ impl<'a> WebPEncoder<'a> {
                 color,
                 self.params,
                 self.stop,
-            )?;
+            )
+            .at_named("encode VP8L payload")?;
             // VP8L has no intermediate progress points; report completion.
             self.progress
                 .on_progress(100)
@@ -2332,7 +2335,8 @@ impl<'a> WebPEncoder<'a> {
                     alpha_cost_model,
                     alloc_pref,
                     self.stop,
-                )?;
+                )
+                .at_named("encode ALPH payload")?;
 
                 total_bytes += chunk_size(alpha_chunk.len());
                 Some(alpha_chunk)
@@ -2410,7 +2414,7 @@ impl<'a> WebPEncoder<'a> {
         stride: usize,
         color: PixelLayout,
     ) -> EncodeResult<(EncodeStats, EncodeDiagnostics)> {
-        validate_frame_dimensions(width, height, self.params.use_lossy)?;
+        validate_frame_dimensions(width, height, self.params.use_lossy).at()?;
         // Lossless and the no-target-zensim diagnostic path don't have
         // segment_map. Emit an empty diagnostics struct in those cases —
         // the iteration loop will fall back to global-q.
@@ -2446,7 +2450,8 @@ impl<'a> WebPEncoder<'a> {
                 &self.params,
                 self.stop,
                 self.progress,
-            )?;
+            )
+            .at_named("encode VP8 payload")?;
             stats = s;
             diagnostics = d;
         }
@@ -2488,7 +2493,8 @@ impl<'a> WebPEncoder<'a> {
                     alpha_cost_model,
                     alloc_pref,
                     self.stop,
-                )?;
+                )
+                .at_named("encode ALPH payload")?;
                 total_bytes += chunk_size(alpha_chunk.len());
                 Some(alpha_chunk)
             } else {

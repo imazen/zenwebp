@@ -274,11 +274,11 @@ impl DecoderContext {
         // that already have the capacity allocate nothing on either path.
         use crate::decoder::alloc_util::try_resize_zeroed;
         try_resize_zeroed(self.alloc_pref, true, &mut self.cache_y, cache_y_size)
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded).at_str("allocate VP8 row cache"))?;
         try_resize_zeroed(self.alloc_pref, true, &mut self.cache_u, cache_uv_size)
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded).at_str("allocate VP8 row cache"))?;
         try_resize_zeroed(self.alloc_pref, true, &mut self.cache_v, cache_uv_size)
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded).at_str("allocate VP8 row cache"))?;
 
         // Initialize extra rows region (filter context for first MB row).
         // Only fills the small extra region, not the entire cache.

@@ -1790,3 +1790,135 @@ mod webp_negotiate_tests {
         }
     }
 }
+
+fn assert_linked_webp_trace<E: core::fmt::Debug + core::fmt::Display>(error: &whereat::At<E>) {
+    assert!(error.frame_count() >= 2, "{}", error.full_trace());
+    assert_eq!(error.crate_info().unwrap().name(), "zenwebp");
+    let linked = alloc::format!("{}", error.display_with_meta());
+    assert!(linked.contains("github.com/imazen/zenwebp/"), "{linked}");
+}
+
+#[test]
+fn whereat_trace_survives_native_and_adapter_decode() {
+    use zencodec::decode::{Decode, DecodeJob};
+
+    // The RIFF signature is present but the chunk length word is missing.
+    let data = b"RIFF";
+    let native = crate::DecodeRequest::new(&crate::DecodeConfig::default(), data)
+        .decode_rgb()
+        .unwrap_err();
+    assert_linked_webp_trace(&native);
+
+    let adapter = WebpDecoderConfig::new()
+        .job()
+        .decoder(Cow::Borrowed(data), &[])
+        .unwrap()
+        .decode()
+        .expect_err("truncated RIFF header must fail");
+    assert_linked_webp_trace(&adapter);
+    assert_eq!(adapter.error().codec(), Some("zenwebp"));
+    for name in ["read RIFF header", "read WebP container"] {
+        let trace = alloc::format!("{}", adapter.full_trace());
+        assert!(trace.contains(name), "{trace}");
+    }
+}
+
+#[test]
+fn whereat_trace_survives_native_and_adapter_encode() {
+    let width = 16384;
+    let pixels = vec![0; width as usize * 3];
+    let native = crate::EncodeRequest::lossy(
+        &crate::LossyConfig::new(),
+        &pixels,
+        PixelLayout::Rgb8,
+        width,
+        1,
+    )
+    .encode()
+    .unwrap_err();
+    assert_linked_webp_trace(&native);
+
+    let format = PixelFormat::RGB8_SRGB;
+    let view = PixelView::new(&pixels, width, 1, pixels.len(), &format).unwrap();
+    let adapter = WebpEncoderConfig::lossy()
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(view)
+        .unwrap_err();
+    assert_linked_webp_trace(&adapter);
+    assert_eq!(adapter.error().codec(), Some("zenwebp"));
+}
+
+#[test]
+fn whereat_trace_survives_dependency_error_mapping() {
+    use super::color::{decode_buffer_error, decode_color_error, encode_buffer_error};
+    use super::orientation::decode_orientation_error;
+    use zenpixels::{ColorSpace, SampleLayout};
+
+    fn assert_dependency_boundary<E: core::fmt::Debug + core::fmt::Display>(
+        mapped: whereat::At<E>,
+        frames: usize,
+        dependency: &str,
+    ) {
+        assert_eq!(mapped.frame_count(), frames + 1);
+        assert_eq!(mapped.crate_info().unwrap().name(), dependency);
+        let trace = alloc::format!("{}", mapped.full_trace());
+        assert!(trace.contains("[crate: zenwebp]"), "{trace}");
+        let linked = alloc::format!("{}", mapped.display_with_meta());
+        assert!(linked.contains("github.com/imazen/zenpixels/"), "{linked}");
+        assert!(linked.contains("github.com/imazen/zenwebp/"), "{linked}");
+    }
+
+    let buffer_error = || {
+        PixelBuf::from_bytes(vec![], 2, 2, PixelFormat::RGB8_SRGB)
+            .unwrap_err()
+            .at()
+    };
+    let incoming = buffer_error();
+    let frames = incoming.frame_count();
+    assert_dependency_boundary(encode_buffer_error(incoming), frames, "zenpixels");
+    assert_dependency_boundary(decode_buffer_error(buffer_error()), frames, "zenpixels");
+
+    let incoming = PixelFormat::new(SampleLayout::RGB8, ColorSpace::GRAY_SRGB)
+        .unwrap_err()
+        .at();
+    let frames = incoming.frame_count();
+    assert_dependency_boundary(decode_color_error(incoming), frames, "zenpixels");
+
+    let src = make_rgb8_pixels(3, 2);
+    let mut dst = make_rgb8_pixels(3, 2);
+    let incoming = zenpixels_convert::orient::apply_orientation_into(
+        &src.as_view(),
+        Orientation::Rotate90,
+        &mut dst.as_view_mut(),
+    )
+    .unwrap_err()
+    .at();
+    let frames = incoming.frame_count();
+    assert_dependency_boundary(
+        decode_orientation_error(incoming),
+        frames,
+        "zenpixels-convert",
+    );
+}
+
+#[test]
+fn whereat_trace_from_native_errors_has_crate_info_at_caller() {
+    use whereat::At;
+    use zencodec::CodecError;
+
+    let encode_line = line!() + 1;
+    let encode = <At<CodecError>>::from(crate::EncodeError::InvalidDimensions);
+    let decode_line = line!() + 1;
+    let decode = <At<CodecError>>::from(crate::DecodeError::BitStreamError);
+    for (error, line) in [(encode, encode_line), (decode, decode_line)] {
+        assert_eq!(error.crate_info().unwrap().name(), "zenwebp");
+        let location = error.frames().next().unwrap().location().unwrap();
+        assert!(
+            location.file().ends_with("src/codec/tests.rs"),
+            "{location}"
+        );
+        assert_eq!(location.line(), line);
+    }
+}

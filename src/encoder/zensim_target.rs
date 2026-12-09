@@ -772,7 +772,7 @@ pub(crate) mod iteration {
             }
             let _ = (q, stats, diag, overrides, encode_seconds);
             let (z, pre) = production.as_ref().expect("A scorer without candidate");
-            let score = measure_score(z, pre, bytes, layout, width, height)?;
+            let score = measure_score(z, pre, bytes, layout, width, height).at()?;
             Ok((score, SpatialMap::ScoreOnly))
         };
         // 1. Detect bucket from a quick classifier pass on the source.
@@ -1389,11 +1389,13 @@ pub(crate) mod iteration {
         height: u32,
     ) -> Result<f32, At<EncodeError>> {
         // Preserve the decode trace across the DecodeError → EncodeError boundary.
-        let (rgb, w, h) = crate::oneshot::decode_rgb(webp).map_err_at(|inner| {
-            EncodeError::InvalidBufferSize(format!(
-                "target_zensim: decode for measurement failed: {inner:?}",
-            ))
-        })?;
+        let (rgb, w, h) = crate::oneshot::decode_rgb(webp)
+            .at_named("decode WebP for Zensim")
+            .map_err_at(|inner| {
+                EncodeError::InvalidBufferSize(format!(
+                    "target_zensim: decode for measurement failed: {inner:?}",
+                ))
+            })?;
         if w != width || h != height {
             return Err(at!(EncodeError::InvalidBufferSize(format!(
                 "target_zensim: decoded dims {}x{} != source {}x{}",
@@ -1425,11 +1427,13 @@ pub(crate) mod iteration {
         height: u32,
     ) -> Result<f32, At<EncodeError>> {
         // Preserve the decode trace across the DecodeError → EncodeError boundary.
-        let (rgba, w, h) = crate::oneshot::decode_rgba(webp).map_err_at(|inner| {
-            EncodeError::InvalidBufferSize(format!(
-                "target_zensim: rgba decode for measurement failed: {inner:?}",
-            ))
-        })?;
+        let (rgba, w, h) = crate::oneshot::decode_rgba(webp)
+            .at_named("decode WebP for Zensim")
+            .map_err_at(|inner| {
+                EncodeError::InvalidBufferSize(format!(
+                    "target_zensim: rgba decode for measurement failed: {inner:?}",
+                ))
+            })?;
         if w != width || h != height {
             return Err(at!(EncodeError::InvalidBufferSize(format!(
                 "target_zensim: decoded dims {}x{} != source {}x{}",

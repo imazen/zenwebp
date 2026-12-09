@@ -23,7 +23,7 @@
 use alloc::vec::Vec;
 
 #[allow(unused_imports)]
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use super::error::{MuxError, MuxResult};
 use crate::decoder::LoopCount;
@@ -121,7 +121,7 @@ impl<'a> WebPDemuxer<'a> {
     /// No pixel decoding is performed.
     #[track_caller]
     pub fn new(data: &'a [u8]) -> MuxResult<Self> {
-        Self::new_inner(data)
+        Self::new_inner(data).at()
     }
 
     fn new_inner(data: &'a [u8]) -> MuxResult<Self> {
@@ -155,7 +155,7 @@ impl<'a> WebPDemuxer<'a> {
             .map_err(|e| at!(MuxError::from(e)))?;
         let chunk_size = r.read_u32_le().map_err(|e| at!(MuxError::from(e)))? as usize;
 
-        match &fourcc {
+        let parsed = match &fourcc {
             b"VP8 " => Self::parse_simple_lossy(data, r, chunk_size),
             b"VP8L" => Self::parse_simple_lossless(data, r, chunk_size),
             b"VP8X" => Self::parse_extended(data, r, chunk_size, riff_size),
@@ -163,7 +163,10 @@ impl<'a> WebPDemuxer<'a> {
                 "Unknown first chunk: {:?}",
                 fourcc
             )))),
-        }
+        };
+        parsed
+            .at_named("demux first WebP chunk")
+            .at_data(|| u32::from_be_bytes(fourcc))
     }
 
     fn parse_simple_lossy(
