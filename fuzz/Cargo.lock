@@ -380,6 +380,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenmeta"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f48f9eb3cc5b843c3fdb6186e3fb06b4f08f602c94a7d6d5d1fff0c971afe0f7"
+dependencies = [
+ "zencodec",
+ "zenpixels",
+]
+
+[[package]]
 name = "zenpixels"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -428,6 +438,7 @@ dependencies = [
  "thiserror",
  "whereat",
  "zencodec",
+ "zenmeta",
  "zenpixels",
  "zenpixels-convert",
  "zenyuv",

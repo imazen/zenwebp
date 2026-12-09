@@ -34,7 +34,7 @@ use archmage::prelude::*;
 use core::mem;
 
 #[allow(unused_imports)]
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use super::analysis::analyze_image_with_hint_gate;
 use super::api::EncodeError;
@@ -1523,7 +1523,8 @@ impl<'a> Vp8Encoder<'a> {
         self.num_segments = params.num_segments.clamp(1, 4);
         self.preset = params.preset;
         self.partition_limit = params.partition_limit.unwrap_or(0).min(100);
-        self.prepare_input_for_encoding(data, color, width, height, stride, params)?;
+        self.prepare_input_for_encoding(data, color, width, height, stride, params)
+            .at()?;
 
         // Calculate initial level costs for mode selection and trellis
         if self.level_costs.is_dirty() {
@@ -3066,7 +3067,7 @@ pub(crate) fn encode_frame_lossy(
     stop: &dyn enough::Stop,
     progress: &dyn super::api::EncodeProgress,
 ) -> super::api::EncodeResult<super::api::EncodeStats> {
-    super::api::validate_frame_dimensions(width, height, true)?;
+    super::api::validate_frame_dimensions(width, height, true).at()?;
     let width_u16: u16 = width
         .try_into()
         .map_err(|_| at!(EncodeError::InvalidDimensions))?;
@@ -3268,7 +3269,7 @@ pub(crate) fn encode_frame_lossy_with_diagnostics(
     stop: &dyn enough::Stop,
     progress: &dyn super::api::EncodeProgress,
 ) -> super::api::EncodeResult<(super::api::EncodeStats, super::api::EncodeDiagnostics)> {
-    super::api::validate_frame_dimensions(width, height, true)?;
+    super::api::validate_frame_dimensions(width, height, true).at()?;
     let width_u16: u16 = width
         .try_into()
         .map_err(|_| at!(EncodeError::InvalidDimensions))?;

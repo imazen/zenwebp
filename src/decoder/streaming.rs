@@ -32,7 +32,7 @@
 use alloc::vec::Vec;
 
 #[allow(unused_imports)]
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use super::api::{DecodeConfig, DecodeError, DecodeResult, ImageInfo, WebPDecoder};
 
@@ -104,7 +104,8 @@ impl StreamingDecoder {
         // this the buffer grew without limit (#78).
         self.config
             .limits
-            .check_file_size((self.buf.len() as u64).saturating_add(data.len() as u64))?;
+            .check_file_size((self.buf.len() as u64).saturating_add(data.len() as u64))
+            .at()?;
         self.buf.extend_from_slice(data);
 
         // Try to parse RIFF header (12 bytes minimum)
@@ -198,7 +199,7 @@ impl StreamingDecoder {
     ///
     /// Returns an error if data is incomplete.
     pub fn finish_rgba(self) -> DecodeResult<(Vec<u8>, u32, u32)> {
-        self.ensure_complete()?;
+        self.ensure_complete().at()?;
         super::api::DecodeRequest::new(&self.config, &self.buf).decode_rgba()
     }
 
@@ -206,7 +207,7 @@ impl StreamingDecoder {
     ///
     /// Returns an error if data is incomplete.
     pub fn finish_rgb(self) -> DecodeResult<(Vec<u8>, u32, u32)> {
-        self.ensure_complete()?;
+        self.ensure_complete().at()?;
         super::api::DecodeRequest::new(&self.config, &self.buf).decode_rgb()
     }
 
@@ -214,7 +215,7 @@ impl StreamingDecoder {
     ///
     /// Returns an error if data is incomplete.
     pub fn finish_rgba_into(self, output: &mut [u8]) -> DecodeResult<(u32, u32)> {
-        self.ensure_complete()?;
+        self.ensure_complete().at()?;
         super::api::DecodeRequest::new(&self.config, &self.buf).decode_rgba_into(output)
     }
 

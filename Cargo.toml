@@ -15,7 +15,6 @@ license = "(AGPL-3.0-only OR LicenseRef-Imazen-Commercial) AND (MIT OR Apache-2.
 rust-version = "1.93"
 
 description = "High-performance WebP encoding and decoding in pure Rust"
-homepage = "https://github.com/imazen/zenwebp"
 repository = "https://github.com/imazen/zenwebp"
 documentation = "https://docs.rs/zenwebp"
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
@@ -37,6 +36,7 @@ thiserror = { version = "2.0.21", default-features = false }
 whereat = { version = "0.1.5", default-features = false }
 libm = "0.2.16"
 zencodec = ">=0.2.0, <0.4.0"
+zenmeta = { version = "0.1.0", default-features = false }
 # zennode = { path = "../zennode/zennode", optional = true, default-features = false, features = ["derive"] }
 zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false }
 # Used by the zencodec encode path to synthesize an ICC profile from a

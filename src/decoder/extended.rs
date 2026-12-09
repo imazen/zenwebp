@@ -1,7 +1,7 @@
 use alloc::vec::Vec;
 
 #[allow(unused_imports)]
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use super::alpha_blending::do_alpha_blending;
 use super::api::DecodeError;
@@ -353,7 +353,7 @@ pub(crate) fn apply_alpha_to_strided_output(
 pub(crate) fn read_extended_header(
     reader: &mut SliceReader,
 ) -> Result<WebPExtendedInfo, whereat::At<DecodeError>> {
-    let chunk_flags = reader.read_u8()?;
+    let chunk_flags = reader.read_u8().map_err(|error| at!(error))?;
 
     let icc_profile = chunk_flags & 0b00100000 != 0;
     let alpha = chunk_flags & 0b00010000 != 0;
@@ -362,10 +362,10 @@ pub(crate) fn read_extended_header(
     let animation = chunk_flags & 0b00000010 != 0;
 
     // reserved bytes are ignored
-    let _reserved_bytes = read_3_bytes(reader)?;
+    let _reserved_bytes = read_3_bytes(reader).map_err(|error| at!(error))?;
 
-    let canvas_width = read_3_bytes(reader)? + 1;
-    let canvas_height = read_3_bytes(reader)? + 1;
+    let canvas_width = read_3_bytes(reader).map_err(|error| at!(error))? + 1;
+    let canvas_height = read_3_bytes(reader).map_err(|error| at!(error))? + 1;
 
     //product of canvas dimensions cannot be larger than u32 max
     if u32::checked_mul(canvas_width, canvas_height).is_none() {
@@ -461,7 +461,7 @@ pub(crate) fn read_alpha_chunk_with_stop(
     let alpha_data = &data[1..];
     let decoded_data = if lossless_compression {
         let green_size = usize::from(width) * usize::from(height);
-        limits.check_memory(green_size)?;
+        limits.check_memory(green_size).at()?;
 
         let mut decoder = LosslessDecoder::new(alpha_data);
         decoder.set_stop(stop);
@@ -472,18 +472,20 @@ pub(crate) fn read_alpha_chunk_with_stop(
         let mut green =
             crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, green_size)
                 .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        decoder.decode_frame_into(
-            u32::from(width),
-            u32::from(height),
-            true,
-            &mut green,
-            usize::from(width),
-            super::lossless::emit_alpha_green_rows,
-        )?;
+        decoder
+            .decode_frame_into(
+                u32::from(width),
+                u32::from(height),
+                true,
+                &mut green,
+                usize::from(width),
+                super::lossless::emit_alpha_green_rows,
+            )
+            .at_named("decode compressed ALPH payload")?;
         green
     } else {
         let required = usize::from(width) * usize::from(height);
-        limits.check_memory(required)?;
+        limits.check_memory(required).at()?;
         if alpha_data.len() < required {
             return Err(at!(DecodeError::BitStreamError));
         }

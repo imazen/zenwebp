@@ -32,7 +32,7 @@
 use alloc::vec::Vec;
 
 #[allow(unused_imports)]
-use whereat::at;
+use whereat::{ResultAtExt, at};
 
 use super::demux::{BlendMethod, DisposeMethod, WebPDemuxer};
 use super::error::{MuxError, MuxResult};
@@ -120,7 +120,7 @@ impl WebPMux {
     /// This allows modifying an existing file (e.g., adding metadata, replacing frames).
     #[track_caller]
     pub fn from_data(data: &[u8]) -> MuxResult<Self> {
-        let demuxer = WebPDemuxer::new(data)?;
+        let demuxer = WebPDemuxer::new(data).at()?;
         let mut mux = Self::new(demuxer.canvas_width(), demuxer.canvas_height());
 
         if let Some(icc) = demuxer.icc_profile() {
@@ -299,9 +299,9 @@ impl WebPMux {
             }));
         }
         if self.animation.is_some() {
-            self.assemble_animated()
+            self.assemble_animated().at_named("assemble animated WebP")
         } else {
-            self.assemble_single()
+            self.assemble_single().at_named("assemble still WebP")
         }
     }
 

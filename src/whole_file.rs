@@ -37,6 +37,7 @@ where
         }
     }
 
+    #[track_caller]
     fn limit_error(&self, error: LimitExceeded) -> StepError<At<CodecError>> {
         StepError::Codec(at!(CodecError::from_parts(
             Some(self.codec),
@@ -86,12 +87,21 @@ where
                 // A resource refusal is final, not an incomplete header. The
                 // shared adapter otherwise treats every probe error as Need.
                 Err(e) if matches!(e.error().category(), zencodec::ErrorCategory::Resource(_)) => {
-                    return Err(StepError::Codec(e));
+                    return Err(StepError::Codec(
+                        e.at().at_str("probe whole-file WebP input"),
+                    ));
                 }
                 Err(_) => {}
             }
         }
-        let progress = self.inner.step(input, sink, pulse)?;
+        let progress = self.inner.step(input, sink, pulse).map_err(|error| {
+            error.map_codec(|error| {
+                error
+                    .at()
+                    .at_crate(crate::at_crate_info())
+                    .at_str("step whole-file WebP decoder")
+            })
+        })?;
         if let Some(info) = self.inner.info() {
             self.limits
                 .check_image_info(info)
