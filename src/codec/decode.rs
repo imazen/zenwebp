@@ -298,19 +298,12 @@ impl WebpDecodeJob {
             return Ok(None);
         }
 
-        if data.len() < 20 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        let Ok(hdr) = crate::container::parse_riff_header(data) else {
             return Ok(None);
-        }
+        };
 
-        let first_chunk = &data[12..16];
-        let (vp8_data, alpha_data_opt): (&'a [u8], Option<&'a [u8]>) = match first_chunk {
-            b"VP8 " => {
-                let chunk_size =
-                    u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
-                let vp8_start = 20;
-                let vp8_end = (vp8_start + chunk_size).min(data.len());
-                (&data[vp8_start..vp8_end], None)
-            }
+        let (vp8_data, alpha_data_opt): (&'a [u8], Option<&'a [u8]>) = match &hdr.first_fourcc {
+            b"VP8 " => (hdr.first_payload_clamped(data), None),
             b"VP8X" => {
                 let Ok(demuxer) = crate::mux::WebPDemuxer::new(data) else {
                     return Ok(None);
@@ -937,7 +930,7 @@ impl WebpDecoder<'_> {
         }
 
         // Try lossy VP8 direct path first (single-pass RGB / RGBA / BGRA, preserves
-        // WebPDemuxer last-chunk & simple-VP8 truncation semantics).
+        // unified first-chunk & simple-VP8 truncation semantics).
         match self.do_decode_lossy(data) {
             Ok(result) => return Ok(result),
             // Preserve the cancellation trace — don't retry the general path.

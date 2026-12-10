@@ -86,9 +86,7 @@ pub use zensim_target::{AblationToggles, set_toggles as set_ablation_toggles};
 pub use zensim_target::{ZensimEncodeMetrics, ZensimTarget};
 
 // Crate-internal re-exports for mux module
-pub(crate) use api::{
-    WebPEncoder, chunk_size, encode_alpha_lossless, encode_frame_lossless, write_chunk,
-};
+pub(crate) use api::{WebPEncoder, encode_alpha_lossless, encode_frame_lossless, write_chunk};
 pub(crate) use vec_writer::VecWriter;
 
 /// #38 alpha-parity diagnostics surface for `dev/alphadiff.rs`.

@@ -921,10 +921,11 @@ impl<'a> DecodeRequest<'a> {
 
     /// Single-pass lossy VP8 decode directly into `format`.
     ///
-    /// Uses `WebPDemuxer` on VP8X containers (last-chunk semantics) and clamps
-    /// truncated simple `VP8 ` chunks to `data.len()`, matching `native_streaming_decoder`.
-    /// When `format` has an alpha slot (`Rgba`/`Bgra`/`Argb`) and an `ALPH` chunk
-    /// is present, alpha is applied directly into `format.alpha_offset()`.
+    /// Uses `WebPDemuxer` on VP8X containers (first-chunk semantics, matching
+    /// `WebPDecoder`) and clamps truncated simple `VP8 ` chunks to `data.len()`,
+    /// matching `native_streaming_decoder`. When `format` has an alpha slot
+    /// (`Rgba`/`Bgra`/`Argb`) and an `ALPH` chunk is present, alpha is applied
+    /// directly into `format.alpha_offset()`.
     pub(crate) fn decode_lossy_format(
         self,
         format: OutputFormat,
@@ -947,32 +948,25 @@ impl<'a> DecodeRequest<'a> {
         }
         let data = self.data;
         let dither_strength = self.config.dithering_strength;
-        if data.len() < 20 {
-            return Err(whereat::at!(DecodeError::NotEnoughInitData));
-        }
 
-        // Parse RIFF/WebP container to find the VP8 chunk
-        if &data[..4] != b"RIFF" {
-            let mut sig = [0u8; 4];
-            sig.copy_from_slice(&data[..4]);
-            return Err(whereat::at!(DecodeError::RiffSignatureInvalid(sig)));
-        }
-        if &data[8..12] != b"WEBP" {
-            let mut sig = [0u8; 4];
-            sig.copy_from_slice(&data[8..12]);
-            return Err(whereat::at!(DecodeError::WebpSignatureInvalid(sig)));
-        }
+        let hdr = match crate::container::parse_riff_header(data) {
+            Ok(h) => h,
+            Err(
+                crate::container::RiffHeaderError::TooShort
+                | crate::container::RiffHeaderError::TruncatedFirstChunkHeader,
+            ) => return Err(whereat::at!(DecodeError::NotEnoughInitData)),
+            Err(crate::container::RiffHeaderError::InvalidRiff(sig)) => {
+                return Err(whereat::at!(DecodeError::RiffSignatureInvalid(sig)));
+            }
+            Err(crate::container::RiffHeaderError::InvalidWebp(sig)) => {
+                return Err(whereat::at!(DecodeError::WebpSignatureInvalid(sig)));
+            }
+        };
 
-        let first_chunk = &data[12..16];
-
-        match first_chunk {
+        match &hdr.first_fourcc {
             b"VP8 " => {
                 // Simple lossy VP8
-                let chunk_size =
-                    u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
-                let vp8_start = 20;
-                let vp8_end = (vp8_start + chunk_size).min(data.len());
-                let vp8_data = &data[vp8_start..vp8_end];
+                let vp8_data = hdr.first_payload_clamped(data);
 
                 let mut ctx = DecoderContext::new().with_dithering_strength(dither_strength);
                 ctx.set_upsampling(self.config.upsampling);
@@ -1040,8 +1034,8 @@ impl<'a> DecodeRequest<'a> {
 
                 Ok((output, w, h))
             }
-            _ => Err(whereat::at!(DecodeError::UnsupportedFeature(
-                alloc::format!("lossy decoder only supports VP8, got {:?}", first_chunk)
+            other => Err(whereat::at!(DecodeError::UnsupportedFeature(
+                alloc::format!("lossy decoder only supports VP8, got {:?}", other)
             ))),
         }
     }
@@ -1259,20 +1253,25 @@ impl<'a> WebPDecoder<'a> {
     }
 
     fn read_data(&mut self) -> DecodeResult<()> {
-        let (WebPRiffChunk::RIFF, riff_size, _) = read_chunk_header(&mut self.r)
-            .map_err(|error| at!(error).at_str("read RIFF header"))?
-        else {
-            return Err(at!(DecodeError::ChunkHeaderInvalid(*b"RIFF")));
+        use crate::container::{RiffChunkCursor, RiffHeaderError, parse_riff_header};
+
+        let hdr = match parse_riff_header(self.r.get_ref()) {
+            Ok(h) => h,
+            Err(RiffHeaderError::TooShort | RiffHeaderError::TruncatedFirstChunkHeader) => {
+                return Err(at!(DecodeError::BitStreamError).at_str("read RIFF header"));
+            }
+            Err(RiffHeaderError::InvalidRiff(_)) => {
+                return Err(at!(DecodeError::ChunkHeaderInvalid(*b"RIFF")));
+            }
+            Err(RiffHeaderError::InvalidWebp(fourcc)) => {
+                return Err(at!(DecodeError::WebpSignatureInvalid(fourcc)));
+            }
         };
 
-        match &read_fourcc(&mut self.r).map_err(|error| at!(error).at_str("read WEBP signature"))? {
-            WebPRiffChunk::WEBP => {}
-            fourcc => return Err(at!(DecodeError::WebpSignatureInvalid(fourcc.to_fourcc()))),
-        }
-
-        let (chunk, chunk_size, chunk_size_rounded) = read_chunk_header(&mut self.r)
-            .map_err(|error| at!(error).at_str("read WebP chunk header"))?;
-        let start = self.r.stream_position();
+        self.r
+            .seek_from_start(hdr.first_payload_start)
+            .map_err(|error| at!(error))?;
+        let chunk = WebPRiffChunk::from_fourcc(hdr.first_fourcc);
 
         match chunk {
             WebPRiffChunk::VP8 => {
@@ -1302,8 +1301,10 @@ impl<'a> WebPDecoder<'a> {
 
                 self.limits.check_dimensions(self.width, self.height).at()?;
 
-                self.chunks
-                    .insert(WebPRiffChunk::VP8, start..start + chunk_size);
+                self.chunks.insert(
+                    WebPRiffChunk::VP8,
+                    hdr.first_payload_start..hdr.first_declared_end(),
+                );
                 self.kind = ImageKind::Lossy;
                 self.is_lossy = true;
             }
@@ -1326,8 +1327,10 @@ impl<'a> WebPDecoder<'a> {
                 self.width = (header & 0x3FFF) + 1;
                 self.height = ((header >> 14) & 0x3FFF) + 1;
                 self.limits.check_dimensions(self.width, self.height).at()?;
-                self.chunks
-                    .insert(WebPRiffChunk::VP8L, start..start + chunk_size);
+                self.chunks.insert(
+                    WebPRiffChunk::VP8L,
+                    hdr.first_payload_start..hdr.first_declared_end(),
+                );
                 self.kind = ImageKind::Lossless;
                 self.has_alpha = (header >> 28) & 1 != 0;
             }
@@ -1338,24 +1341,23 @@ impl<'a> WebPDecoder<'a> {
                 self.height = info.canvas_height;
                 self.limits.check_dimensions(self.width, self.height).at()?;
 
-                let mut position = start + chunk_size_rounded;
                 // Chunks live inside the RIFF payload: a chunk header must
-                // fit before `8 + riff_size`. Bytes after it are trailing data
-                // (#107: the old bound, `position + riff_size - 12`, ran ten
-                // bytes past the RIFF end and parsed trailing bytes as chunks).
-                self.riff_end = riff_size.saturating_add(8);
-                self.r
-                    .seek_from_start(position)
-                    .map_err(|error| at!(error))?;
+                // fit before `8 + riff_size`. Bytes after it are trailing data (#107).
+                self.riff_end = hdr.riff_end;
+                let data = self.r.get_ref();
+                let data_len = data.len() as u64;
+                if hdr.second_chunk_pos > data_len {
+                    return Err(at!(DecodeError::BitStreamError));
+                }
 
                 // Whether compositing can leave transparent canvas pixels even
                 // though no frame carries alpha (see `anim_can_be_transparent`).
                 let mut anim_transparent = false;
-                // (dispose_to_background, frame covers canvas and is opaque) of
-                // the previous ANMF frame.
+                // (dispose_to_background) of the previous ANMF frame.
                 let mut prev_anmf: Option<bool> = None;
 
-                while position.saturating_add(8) <= self.riff_end {
+                let mut cursor = RiffChunkCursor::new(data, hdr.second_chunk_pos, self.riff_end);
+                while let Some(raw) = cursor.next_chunk() {
                     // A stream of tiny chunks keeps this walk running —
                     // poll the stop/pulse token each chunk so the scan stays killable.
                     if let Some(stop) = self.stop {
@@ -1364,96 +1366,73 @@ impl<'a> WebPDecoder<'a> {
                     if let Some(pulse) = self.pulse {
                         pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
                     }
-                    match read_chunk_header(&mut self.r) {
-                        Ok((chunk, chunk_size, chunk_size_rounded)) => {
-                            let range = position + 8..position + 8 + chunk_size;
-                            position += 8 + chunk_size_rounded;
 
-                            if !chunk.is_unknown() {
-                                self.chunks.entry(chunk).or_insert(range);
-                            }
+                    let chunk = WebPRiffChunk::from_fourcc(raw.fourcc);
+                    if !chunk.is_unknown() {
+                        self.chunks
+                            .entry(chunk)
+                            .or_insert(raw.payload_start..raw.declared_end);
+                    }
 
-                            if chunk == WebPRiffChunk::ANMF {
-                                self.num_frames += 1;
-                                self.limits.check_frame_count(self.num_frames as usize)?;
-                                if chunk_size < 24 {
-                                    return Err(at!(DecodeError::InvalidChunkSize));
-                                }
-
-                                let fx = extended::read_3_bytes(&mut self.r)
-                                    .map_err(|error| at!(error))?
-                                    * 2;
-                                let fy = extended::read_3_bytes(&mut self.r)
-                                    .map_err(|error| at!(error))?
-                                    * 2;
-                                let fw = extended::read_3_bytes(&mut self.r)
-                                    .map_err(|error| at!(error))?
-                                    + 1;
-                                let fh = extended::read_3_bytes(&mut self.r)
-                                    .map_err(|error| at!(error))?
-                                    + 1;
-                                let duration_flags =
-                                    self.r.read_u32_le().map_err(|error| at!(error))?;
-                                let duration = duration_flags & 0xffffff;
-                                let dispose_bg = (duration_flags >> 24) & 1 != 0;
-                                self.loop_duration =
-                                    self.loop_duration.wrapping_add(u64::from(duration));
-
-                                // If the image is animated, the image data chunk will be inside the
-                                // ANMF chunks, so we must inspect them to determine whether the
-                                // image contains any lossy image data. VP8 chunks store lossy data
-                                // and the spec says that lossless images SHOULD NOT contain ALPH
-                                // chunks, so we treat both as indicators of lossy images.
-                                let (subchunk, ..) =
-                                    read_chunk_header(&mut self.r).map_err(|error| at!(error))?;
-                                if let WebPRiffChunk::VP8 | WebPRiffChunk::ALPH = subchunk {
-                                    self.is_lossy = true;
-                                }
-                                let mut consumed = 24i64;
-                                let frame_alpha = match subchunk {
-                                    WebPRiffChunk::ALPH => true,
-                                    WebPRiffChunk::VP8 => false,
-                                    // VP8L `alpha_is_used`: bit 28 after the
-                                    // 0x2f signature byte.
-                                    WebPRiffChunk::VP8L if chunk_size >= 29 => {
-                                        let mut hdr = [0u8; 5];
-                                        self.r.read_exact(&mut hdr).map_err(|error| at!(error))?;
-                                        consumed += 5;
-                                        (u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) >> 28)
-                                            & 1
-                                            != 0
-                                    }
-                                    _ => true,
-                                };
-                                let opaque_full = !frame_alpha
-                                    && fx == 0
-                                    && fy == 0
-                                    && fw == info.canvas_width
-                                    && fh == info.canvas_height;
-                                anim_transparent |= frame_alpha
-                                    || match prev_anmf {
-                                        // Frame 1 must cover the zero-filled canvas.
-                                        None => !opaque_full,
-                                        // A background dispose leaves a hole
-                                        // unless this frame repaints everything.
-                                        Some(prev_dispose_bg) => prev_dispose_bg && !opaque_full,
-                                    };
-                                prev_anmf = Some(dispose_bg);
-                                self.r
-                                    .seek_relative(chunk_size_rounded as i64 - consumed)
-                                    .map_err(|error| at!(error))?;
-
-                                continue;
-                            }
-
-                            self.r
-                                .seek_relative(chunk_size_rounded as i64)
-                                .map_err(|error| at!(error))?;
+                    if chunk == WebPRiffChunk::ANMF {
+                        self.num_frames += 1;
+                        self.limits.check_frame_count(self.num_frames as usize)?;
+                        if raw.size < 24 {
+                            return Err(at!(DecodeError::InvalidChunkSize));
                         }
-                        Err(DecodeError::BitStreamError) => {
-                            break;
+
+                        let mut fr = SliceReader::new(&data[raw.payload_start_usize()..]);
+                        let fx = extended::read_3_bytes(&mut fr).map_err(|error| at!(error))? * 2;
+                        let fy = extended::read_3_bytes(&mut fr).map_err(|error| at!(error))? * 2;
+                        let fw = extended::read_3_bytes(&mut fr).map_err(|error| at!(error))? + 1;
+                        let fh = extended::read_3_bytes(&mut fr).map_err(|error| at!(error))? + 1;
+                        let duration_flags = fr.read_u32_le().map_err(|error| at!(error))?;
+                        let duration = duration_flags & 0xffffff;
+                        let dispose_bg = (duration_flags >> 24) & 1 != 0;
+                        self.loop_duration = self.loop_duration.wrapping_add(u64::from(duration));
+
+                        // If the image is animated, the image data chunk will be inside the
+                        // ANMF chunks, so we must inspect them to determine whether the
+                        // image contains any lossy image data. VP8 chunks store lossy data
+                        // and the spec says that lossless images SHOULD NOT contain ALPH
+                        // chunks, so we treat both as indicators of lossy images.
+                        let (subchunk, ..) =
+                            read_chunk_header(&mut fr).map_err(|error| at!(error))?;
+                        if let WebPRiffChunk::VP8 | WebPRiffChunk::ALPH = subchunk {
+                            self.is_lossy = true;
                         }
-                        Err(e) => return Err(at!(e)),
+                        let frame_alpha = match subchunk {
+                            WebPRiffChunk::ALPH => true,
+                            WebPRiffChunk::VP8 => false,
+                            // VP8L `alpha_is_used`: bit 28 after the 0x2f signature byte.
+                            WebPRiffChunk::VP8L if raw.size >= 29 => {
+                                let mut hdr = [0u8; 5];
+                                fr.read_exact(&mut hdr).map_err(|error| at!(error))?;
+                                (u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) >> 28) & 1
+                                    != 0
+                            }
+                            _ => true,
+                        };
+                        let opaque_full = !frame_alpha
+                            && fx == 0
+                            && fy == 0
+                            && fw == info.canvas_width
+                            && fh == info.canvas_height;
+                        anim_transparent |= frame_alpha
+                            || match prev_anmf {
+                                // Frame 1 must cover the zero-filled canvas.
+                                None => !opaque_full,
+                                // A background dispose leaves a hole
+                                // unless this frame repaints everything.
+                                Some(prev_dispose_bg) => prev_dispose_bg && !opaque_full,
+                            };
+                        prev_anmf = Some(dispose_bg);
+                    }
+
+                    // Match the old seek_relative check: a chunk whose padded
+                    // payload runs past EOF fails the strict container walk.
+                    if raw.next_pos > data_len {
+                        return Err(at!(DecodeError::BitStreamError));
                     }
                 }
                 self.is_lossy = self.is_lossy || self.chunks.contains_key(&WebPRiffChunk::VP8);
@@ -1843,25 +1822,31 @@ impl<'a> WebPDecoder<'a> {
         // Walk to the next ANMF the way `read_data` counted it: chunks are
         // padded to even size (#108), and other chunks may sit between frames
         // (#109).
-        self.r
-            .seek_from_start(self.animation.next_frame_start)
-            .map_err(|error| at!(error))?;
-        let anmf_size_rounded = loop {
-            if self.r.stream_position().saturating_add(8) > self.riff_end {
+        let data_len = self.r.get_ref().len() as u64;
+        let mut cursor = crate::container::RiffChunkCursor::new(
+            self.r.get_ref(),
+            self.animation.next_frame_start,
+            self.riff_end,
+        );
+        let anmf = loop {
+            let Some(raw) = cursor.next_chunk() else {
+                return Err(at!(DecodeError::ChunkHeaderInvalid(*b"ANMF")));
+            };
+            if &raw.fourcc == b"ANMF" {
+                if raw.size >= 32 {
+                    break raw;
+                }
                 return Err(at!(DecodeError::ChunkHeaderInvalid(*b"ANMF")));
             }
-            match read_chunk_header(&mut self.r).map_err(|error| at!(error))? {
-                (WebPRiffChunk::ANMF, size, rounded) if size >= 32 => break rounded,
-                (WebPRiffChunk::ANMF, ..) => {
-                    return Err(at!(DecodeError::ChunkHeaderInvalid(*b"ANMF")));
-                }
-                (_, _, rounded) => self
-                    .r
-                    .seek_relative(rounded as i64)
-                    .map_err(|error| at!(error))?,
+            if raw.next_pos > data_len {
+                return Err(at!(DecodeError::BitStreamError));
             }
         };
-        let anmf_start = self.r.stream_position() - 8;
+        self.r
+            .seek_from_start(anmf.payload_start)
+            .map_err(|error| at!(error))?;
+        let anmf_size_rounded = anmf.next_pos - anmf.payload_start;
+        let anmf_start = anmf.chunk_start;
 
         // Read ANMF chunk
         let frame_x = extended::read_3_bytes(&mut self.r).map_err(|error| at!(error))? * 2;

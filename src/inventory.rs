@@ -2,19 +2,18 @@
 //! zencodec decode path does with it.
 //!
 //! The walk never decodes pixels. Dispositions follow what each zencodec
-//! entry point returns. Three readers disagree about the same VP8X file:
-//! [`WebPDecoder`](crate::decoder::WebPDecoder)`::read_data` (`probe()`,
-//! `ImageInfo`, animation, lossless pixels), `mux::WebPDemuxer` (the pixels of
-//! a lossy still in `decode()`) and `detect::probe` (`source_encoding_details`).
-//! `walk_extended` models all three and says in each part's detail which one
-//! decides it.
+//! entry point returns. [`WebPDecoder`](crate::decoder::WebPDecoder)`::read_data`,
+//! `mux::WebPDemuxer`, and `detect::probe` share the same RIFF container walker
+//! (bounded to `8 + riff_size`, first-wins on duplicate chunks, stopping after
+//! the image chunk in simple-format files). `walk_extended` models the
+//! remaining decoder vs. demuxer / probe distinctions (such as strict limit or
+//! flag checks in `read_data` vs. clamped still lossy decode in `WebPDemuxer`).
 //!
 //! Conventions:
 //! - A chunk part spans its 8-byte header, payload and a **zero** pad byte. A
 //!   non-zero pad byte is its own `Padding` part, so a pad byte that carries
 //!   data is visible.
-//! - Bytes past `8 + riff_size` are `Trailing`, except chunks `detect::probe`
-//!   reads there (it walks to the end of the data, see `walk_extended`).
+//! - Bytes past `8 + riff_size` are `Trailing` (ignored by every reader).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -100,20 +99,7 @@ struct RawChunk {
 
 impl RawChunk {
     fn is_known(&self) -> bool {
-        matches!(
-            &self.fourcc,
-            b"RIFF"
-                | b"WEBP"
-                | b"VP8 "
-                | b"VP8L"
-                | b"VP8X"
-                | b"ANIM"
-                | b"ANMF"
-                | b"ALPH"
-                | b"ICCP"
-                | b"EXIF"
-                | b"XMP "
-        )
+        crate::container::is_known_fourcc(self.fourcc)
     }
 }
 
@@ -340,26 +326,6 @@ impl Walker<'_, '_> {
             )?;
         }
         Ok(id)
-    }
-
-    /// The 10 VP8X bytes `detect::probe` reads (flags, reserved, canvas) as a
-    /// `Structure` child of a chunk reported unread.
-    fn vp8x_probe_child(&mut self, id: PartId, c: &RawChunk) -> Result<(), At<WalkError>> {
-        let s = c.payload.start;
-        if c.payload.end >= s + 10 {
-            self.child(
-                id,
-                "detect::probe header",
-                s..s + 10,
-                Disposition::Structure,
-                Some(
-                    "detect::probe reads flags and canvas here; WebPProbe width, height and \
-                     has_alpha come from the last VP8X it meets"
-                        .to_string(),
-                ),
-            )?;
-        }
-        Ok(())
     }
 
     /// Every part id, parents before children.
@@ -611,18 +577,6 @@ impl Walker<'_, '_> {
         self.inv
             .fill_gaps(None, Disposition::Trailing)
             .map_err(parts_err)?;
-        // Other readers still look at trailing bytes (the safe direction: the
-        // bytes stay unconsumed, the detail names the reader).
-        for id in self.inv.children(None) {
-            let Some(p) = self.inv.get(id) else { continue };
-            if p.disposition() != Disposition::Trailing || p.range().end - p.range().start < 8 {
-                continue;
-            }
-            self.append_detail(
-                id,
-                "detect::probe walks chunk headers to the end of the data and reads them here",
-            );
-        }
         Ok(())
     }
 
@@ -669,19 +623,26 @@ impl Walker<'_, '_> {
             && (10 + (tag >> 5) as usize).min(d.len()) >= 12
     }
 
-    /// What `detect::probe` makes of the file, in file order over the chunks
-    /// `all` (the first chunk included): `None` when it returns an error (so
-    /// zencodec attaches no `WebPProbe`), else the index of the last non-empty
-    /// ICCP it keeps and of the chunk that owns the bitstream (first top-level
-    /// VP8/VP8L, or the first sub-chunk of an ANMF that comes earlier while
-    /// the animation flag is set), plus whether that owner is inside an ANMF.
-    /// One computation serves both the ICC claim and the bitstream-owner detail.
-    fn detect_model(&self, all: &[&RawChunk]) -> Result<DetectModel, Option<usize>> {
-        let mut animated = false;
-        let mut last_vp8x: Option<usize> = None;
+    /// What `detect::probe` makes of a VP8X file's body chunks inside
+    /// `riff_end` (`8 + riff_size`), in file order: `None` when it returns an
+    /// error (so zencodec attaches no `WebPProbe`), else the index of the first
+    /// ICCP (if non-empty) and of the chunk that owns the bitstream (first
+    /// top-level VP8/VP8L, or the first sub-chunk of an ANMF that comes earlier
+    /// while the first VP8X's animation flag is set), plus whether that owner is
+    /// inside an ANMF.
+    fn detect_model(
+        &self,
+        animated: bool,
+        chunks: &[RawChunk],
+        riff_end: u64,
+    ) -> Result<DetectModel, Option<usize>> {
         let mut owner: Option<(usize, bool)> = None;
+        let mut seen_icc = false;
         let mut icc: Option<usize> = None;
-        for (i, c) in all.iter().enumerate() {
+        for (i, c) in chunks.iter().enumerate() {
+            if c.pos + 8 > riff_end {
+                break;
+            }
             match &c.fourcc {
                 b"VP8 " if owner.is_none() => {
                     if !self.vp8_header_ok(&c.payload) {
@@ -690,10 +651,6 @@ impl Walker<'_, '_> {
                     owner = Some((i, false));
                 }
                 b"VP8L" if owner.is_none() => owner = Some((i, false)),
-                b"VP8X" if c.payload.end - c.payload.start >= 10 => {
-                    animated = self.data[c.payload.start as usize] & 0x02 != 0;
-                    last_vp8x = Some(i);
-                }
                 b"ANMF" if animated && owner.is_none() && c.payload.end - c.payload.start >= 24 => {
                     let sub = c.payload.start + 16;
                     if sub + 8 <= c.payload.end {
@@ -710,7 +667,12 @@ impl Walker<'_, '_> {
                         }
                     }
                 }
-                b"ICCP" if c.payload.end > c.payload.start => icc = Some(i),
+                b"ICCP" if !seen_icc => {
+                    seen_icc = true;
+                    if c.payload.end > c.payload.start {
+                        icc = Some(i);
+                    }
+                }
                 _ => {}
             }
         }
@@ -719,7 +681,6 @@ impl Walker<'_, '_> {
                 icc,
                 owner: o,
                 owner_in_anmf: in_anmf,
-                last_vp8x,
             })
             .ok_or(None)
     }
@@ -731,58 +692,18 @@ impl Walker<'_, '_> {
         RIFF size it answers from the VP8X canvas header and attaches detect::probe's WebPProbe";
 
     const PROBE_ICC: &'static str = "reported through source_encoding_details() \
-        (WebPProbe::icc_profile: detect::probe keeps the last ICCP and ignores the RIFF size), \
+        (WebPProbe::icc_profile: detect::probe keeps the first ICCP inside the RIFF size), \
         not through ImageInfo";
 
-    /// Chunks after the first one, none of them read by the decoder.
-    /// `probe_first` is the image chunk when the file decodes: `detect::probe`
-    /// then adds its own view (the last ICCP) if it succeeds on this file.
-    fn walk_tail(
-        &mut self,
-        start: u64,
-        riff_end: u64,
-        why: &str,
-        probe_first: Option<&RawChunk>,
-    ) -> Result<(), At<WalkError>> {
+    /// Chunks after the first one in simple-format or rejected files: no reader
+    /// scans past the first chunk.
+    fn walk_tail(&mut self, start: u64, riff_end: u64, why: &str) -> Result<(), At<WalkError>> {
         let (chunks, end_pos) = self.collect_chunks(start).at()?;
-        let det = probe_first.and_then(|f| {
-            let all: Vec<&RawChunk> = core::iter::once(f).chain(chunks.iter()).collect();
-            self.detect_model(&all).ok()
-        });
-        let p_icc = det
-            .as_ref()
-            .and_then(|m| m.icc)
-            .and_then(|i| i.checked_sub(1));
-        let p_vp8x = det
-            .as_ref()
-            .and_then(|m| m.last_vp8x)
-            .and_then(|i| i.checked_sub(1));
-        for (i, c) in chunks.iter().enumerate() {
-            let exposed = Some(i) == p_icc;
-            if c.pos >= riff_end && !exposed && Some(i) != p_vp8x {
+        for c in &chunks {
+            if c.pos >= riff_end {
                 continue;
             }
-            if Some(i) == p_vp8x {
-                let id = self.unread(None, c, why)?;
-                self.vp8x_probe_child(id, c)?;
-                continue;
-            }
-            if exposed {
-                let past = if c.pos >= riff_end {
-                    "; starts past the RIFF end"
-                } else {
-                    ""
-                };
-                self.emit_meta(
-                    None,
-                    c,
-                    MetadataKind::Icc,
-                    format!("{}{past}", Self::PROBE_ICC),
-                    true,
-                )?;
-            } else {
-                self.unread(None, c, why)?;
-            }
+            self.unread(None, c, why)?;
         }
         if end_pos < riff_end {
             self.truncated_header(None, end_pos, riff_end)?;
@@ -852,7 +773,7 @@ impl Walker<'_, '_> {
                 Some(why.clone()),
                 false,
             )?;
-            return self.walk_tail(first.next, riff_end, &why, None);
+            return self.walk_tail(first.next, riff_end, &why);
         }
         // A truncated simple VP8 still decodes when the bytes present suffice
         // (`decode_lossy_internal` clamps); a truncated VP8L fails in `chunk_slice`.
@@ -902,9 +823,7 @@ impl Walker<'_, '_> {
         self.walk_tail(
             first.next,
             riff_end,
-            "simple-format file: the decoder reads nothing after the image chunk (detect::probe \
-             walks every chunk header)",
-            Some(&first),
+            "simple-format file: no reader looks past the image chunk",
         )
     }
 
@@ -913,21 +832,21 @@ impl Walker<'_, '_> {
     fn walk_rejected(&mut self, first: RawChunk, riff_end: u64) -> Result<(), At<WalkError>> {
         let why = "decoder rejects the file: first chunk is not VP8, VP8L or VP8X";
         self.unread(None, &first, why)?;
-        self.walk_tail(first.next, riff_end, why, None)
+        self.walk_tail(first.next, riff_end, why)
     }
 
-    /// Extended (VP8X) format. Three walkers read a VP8X file, and the
-    /// zencodec entry points use different ones:
+    /// Extended (VP8X) format. All three container walkers (`WebPDecoder::read_data`,
+    /// `WebPDemuxer`, and `detect::probe`) share the same RIFF bounds (`8 + riff_size`)
+    /// and first-wins chunk selection:
     ///
-    /// - `WebPDecoder::read_data` (`decoder/api.rs`) feeds `probe()`,
-    ///   `ImageInfo` metadata, animation, and the pixels of lossless and
-    ///   non-lossy-still files. Its chunk loop reads a chunk header only if
-    ///   it fits before the RIFF end (`8 + riff_size`).
+    /// - `WebPDecoder::read_data` feeds `probe()`, `ImageInfo`, animation, and
+    ///   lossless pixels, enforcing `Limits::default()` and flag-set-without-chunk
+    ///   checks.
     /// - `WebPDemuxer` supplies the pixels of a non-animated lossy still for
-    ///   `decode()`, `push_decoder` and `streaming_decoder`: it keeps the
-    ///   *last* VP8/VP8L and the last ALPH inside the RIFF size.
-    /// - `detect::probe` (`source_encoding_details()`) walks to the end of the
-    ///   data and keeps the last ICCP.
+    ///   `decode()`, `push_decoder`, and `streaming_decoder`: it clamps truncated
+    ///   still chunks and does not fail on `read_data`'s flag/limit errors.
+    /// - `detect::probe` (`source_encoding_details()`) reads the first `ICCP` and
+    ///   first bitstream header inside `8 + riff_size`.
     fn walk_extended(
         &mut self,
         hdr: PartId,
@@ -971,28 +890,15 @@ impl Walker<'_, '_> {
         let mut frame_chain_ok = true;
         for (i, c) in chunks.iter().enumerate() {
             self.tick()?;
-            let p_icc = m.p_icc == Some(i);
-            // Past the RIFF end only a chunk some walker keeps is a chunk; the rest
-            // stays Trailing.
-            let kept_past_end = p_icc
-                || m.p_last_vp8x == Some(i)
-                || (c.is_known() && m.first(&c.fourcc) == Some(i));
-            // `read_data` and `WebPDemuxer` read a chunk only when its header
-            // fits before the RIFF end.
-            let outside = c.pos + 8 > 8 + riff_size;
-            if outside && !kept_past_end {
+            // All three walkers stop once a chunk header would cross `8 + riff_size`.
+            // Anything past the RIFF end stays `Trailing`.
+            if c.pos + 8 > 8 + riff_size {
                 continue;
             }
-            let past = if outside {
-                "; lies past the RIFF end"
-            } else {
-                ""
-            };
+            let p_icc = m.p_icc == Some(i);
             if let Some(reason) = &m.rejected {
                 let mut why = format!("decoder rejects this file: {reason}");
-                let probe_reads = m.p_icc == Some(i)
-                    || m.p_last_vp8x == Some(i)
-                    || m.p_bitstream.is_some_and(|(o, _)| o == i);
+                let probe_reads = m.p_icc == Some(i) || m.p_bitstream.is_some_and(|(o, _)| o == i);
                 if m.probe_fallback && probe_reads {
                     why.push_str(Self::PROBE_FALLBACK);
                     why.push_str("; detect::probe reads this chunk for that WebPProbe");
@@ -1003,19 +909,13 @@ impl Walker<'_, '_> {
             let dup_note = "duplicate chunk";
             match &c.fourcc {
                 b"VP8X" => {
-                    let id = self.emit(
+                    self.emit(
                         None,
                         c,
                         Disposition::Skipped,
-                        Some(format!(
-                            "second VP8X chunk; detect::probe re-reads every VP8X, so \
-                             WebPProbe width/height/has_alpha come from the last one{past}"
-                        )),
+                        Some("duplicate VP8X chunk: all readers keep the first".to_string()),
                         false,
                     )?;
-                    if m.p_last_vp8x == Some(i) {
-                        self.vp8x_probe_child(id, c)?;
-                    }
                 }
                 b"VP8 " | b"VP8L" => {
                     let owner = if m.p_bitstream == Some((i, false)) {
@@ -1033,29 +933,15 @@ impl Walker<'_, '_> {
                             format!("animated file: frames are read from ANMF{owner}"),
                         )
                     } else if m.d_viable {
-                        if m.d_last_img == Some(i) {
-                            let w_first = m.first(&c.fourcc);
-                            let extra = if w_first != Some(i) {
-                                "; the native WebPDecoder would use the first one instead"
-                            } else {
-                                ""
-                            };
+                        if m.d_first_img == Some(i) {
                             (
                                 Disposition::ImageData,
-                                format!(
-                                    "lossy still: decode() takes the last image chunk \
-                                     (WebPDemuxer) when the bitstream decodes, else it falls \
-                                     back to WebPDecoder (first chunks){extra}{owner}"
-                                ),
+                                format!("lossy still: first image chunk{owner}"),
                             )
                         } else {
                             (
                                 Disposition::Skipped,
-                                format!(
-                                    "decode() takes the last image chunk (WebPDemuxer); \
-                                     WebPDecoder would use the first one, or reject the file \
-                                     when both VP8 and VP8L are present{owner}"
-                                ),
+                                format!("{dup_note}: all readers keep the first{owner}"),
                             )
                         }
                     } else if m.first(&c.fourcc) == Some(i) {
@@ -1063,7 +949,7 @@ impl Walker<'_, '_> {
                     } else {
                         (
                             Disposition::Skipped,
-                            format!("{dup_note}: the decoder keeps the first{owner}"),
+                            format!("{dup_note}: all readers keep the first{owner}"),
                         )
                     };
                     let n = if d == Disposition::ImageData {
@@ -1077,13 +963,13 @@ impl Walker<'_, '_> {
                     } else {
                         n
                     };
-                    self.emit_ex(None, c, d, Some(format!("{n}{past}")), false, keep)?;
+                    self.emit_ex(None, c, d, Some(n), false, keep)?;
                 }
                 b"ALPH" => {
                     let used = if m.animated {
                         None
                     } else if m.d_viable {
-                        (m.d_last_alph == Some(i)).then_some(
+                        (m.d_first_alph == Some(i)).then_some(
                             if m.alpha_flag && m.native_err.is_none() {
                                 Disposition::ImageData
                             } else {
@@ -1113,35 +999,19 @@ impl Walker<'_, '_> {
                             } else {
                                 "alpha plane for the VP8 image"
                             };
-                            let fallback = if m.d_viable && m.first(b"ALPH") != Some(i) {
-                                "; if the demuxer path fails, decode() falls back to \
-                                 WebPDecoder, which uses the first ALPH"
-                            } else {
-                                ""
-                            };
-                            self.emit_alph(c, d, &format!("{n}{fallback}{past}"), m.canvas)?;
+                            self.emit_alph(c, d, n, m.canvas)?;
                         }
                         None => {
                             let n = if m.animated {
                                 "animated file: alpha is read from the ANMF sub-chunk"
-                            } else if m.d_viable && m.first(b"ALPH") == Some(i) {
-                                "decode() takes the last ALPH chunk (WebPDemuxer); if the \
-                                 demuxer path fails, decode() falls back to WebPDecoder, which \
-                                 uses this first ALPH"
                             } else if m.d_viable {
-                                "decode() takes the last ALPH chunk (WebPDemuxer)"
+                                "duplicate ALPH chunk: all readers keep the first"
                             } else if !m.alpha_flag {
                                 "VP8X alpha flag is clear: ALPH is ignored"
                             } else {
                                 "not used: the image is VP8L, or this is a duplicate ALPH"
                             };
-                            self.emit(
-                                None,
-                                c,
-                                Disposition::Skipped,
-                                Some(format!("{n}{past}")),
-                                false,
-                            )?;
+                            self.emit(None, c, Disposition::Skipped, Some(n.to_string()), false)?;
                         }
                     }
                 }
@@ -1151,9 +1021,8 @@ impl Walker<'_, '_> {
                         b"EXIF" => MetadataKind::Exif,
                         _ => MetadataKind::Xmp,
                     };
-                    // `chunks.entry(chunk).or_insert(range)`: the first one wins and the
-                    // VP8X flags are not consulted (`icc_profile`/`exif_metadata`/
-                    // `xmp_metadata` -> `ImageInfo::from_webp`).
+                    // All readers keep the first occurrence and do not gate on
+                    // the VP8X metadata flags.
                     let is_first = m.first(&c.fourcc) == Some(i);
                     let exposed =
                         p_icc && kind == MetadataKind::Icc && !(is_first && m.native_err.is_none());
@@ -1170,16 +1039,12 @@ impl Walker<'_, '_> {
                         (Disposition::Skipped, dup_note.to_string())
                     };
                     if exposed && !matches!(d, Disposition::Metadata(_)) {
-                        let why = if is_first {
-                            "ImageInfo::from_webp fails for this file".to_string()
-                        } else {
-                            "duplicate: ImageInfo keeps the first ICCP".to_string()
-                        };
+                        let why = "ImageInfo::from_webp fails for this file";
                         self.emit_meta(
                             None,
                             c,
                             MetadataKind::Icc,
-                            format!("{why}; {}{past}", Self::PROBE_ICC),
+                            format!("{why}; {}", Self::PROBE_ICC),
                             true,
                         )?;
                     } else if let Disposition::Metadata(kind) = d {
@@ -1190,9 +1055,9 @@ impl Walker<'_, '_> {
                         };
                         // `p_icc`: WebPProbe delivers it too, whether or not it is
                         // also ImageInfo's copy.
-                        self.emit_meta(None, c, kind, format!("{n}{past}"), p_icc)?;
+                        self.emit_meta(None, c, kind, n, p_icc)?;
                     } else {
-                        self.emit(None, c, d, Some(format!("{n}{past}")), false)?;
+                        self.emit(None, c, d, Some(n), false)?;
                     }
                 }
                 b"ANIM" => {
@@ -1249,13 +1114,7 @@ impl Walker<'_, '_> {
                 }
                 _ => {
                     let d = self.unknown_detail(c);
-                    self.emit(
-                        None,
-                        c,
-                        Disposition::Unknown,
-                        Some(format!("{d}{past}")),
-                        false,
-                    )?;
+                    self.emit(None, c, Disposition::Unknown, Some(d), false)?;
                 }
             }
         }
@@ -1508,44 +1367,64 @@ impl Walker<'_, '_> {
             }
         }
 
-        // --- WebPDemuxer (non-animated lossy stills) -------------------------------
+        // --- WebPDemuxer (non-animated lossy stills, unified first-wins) -----------
         let max_pos = 8 + riff_size;
-        let d_in: Vec<bool> = chunks.iter().map(|c| c.pos + 8 <= max_pos).collect();
-        let last_of = |pred: &dyn Fn(&RawChunk) -> bool| {
-            (0..chunks.len())
-                .rev()
-                .find(|&i| d_in[i] && pred(&chunks[i]))
+        let mut d_first_img = None;
+        let mut d_first_alph = None;
+        let d_viable = if !animated && vp8x.size >= 10 && vp8x.next <= len {
+            let mut seen_anim = false;
+            let mut seen_vp8 = false;
+            let mut seen_vp8l = false;
+            let mut layout_err = false;
+            for (i, c) in chunks.iter().enumerate() {
+                if c.pos + 8 > max_pos {
+                    break;
+                }
+                match &c.fourcc {
+                    b"ANIM" => seen_anim = true,
+                    b"VP8 " => {
+                        if seen_anim {
+                            layout_err = true;
+                            break;
+                        }
+                        seen_vp8 = true;
+                        if d_first_img.is_none() {
+                            d_first_img = Some(i);
+                        }
+                    }
+                    b"VP8L" => {
+                        if seen_anim {
+                            layout_err = true;
+                            break;
+                        }
+                        seen_vp8l = true;
+                        if d_first_img.is_none() {
+                            d_first_img = Some(i);
+                        }
+                    }
+                    b"ALPH" => {
+                        if seen_anim {
+                            layout_err = true;
+                            break;
+                        }
+                        if d_first_alph.is_none() {
+                            d_first_alph = Some(i);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            !layout_err && seen_vp8 && !seen_vp8l
+        } else {
+            false
         };
-        let d_last_img = last_of(&|c| matches!(&c.fourcc, b"VP8 " | b"VP8L"));
-        let d_last_alph = last_of(&|c| &c.fourcc == b"ALPH");
-        // The demuxer clamps a chunk that runs past EOF; whether the bytes
-        // present suffice is a bitstream question (see `TRUNCATED_NOTE`).
-        let d_viable = !animated
-            && vp8x.size >= 10
-            && d_last_img.is_some_and(|i| &chunks[i].fourcc == b"VP8 ");
 
-        // --- detect::probe ----------------------------------------------------------
-        let all: Vec<&RawChunk> = core::iter::once(vp8x).chain(chunks.iter()).collect();
-        let det = self.detect_model(&all);
-        let p_fail = det
-            .as_ref()
-            .err()
-            .copied()
-            .flatten()
-            .and_then(|i| i.checked_sub(1));
-        let p_last_vp8x = det
-            .as_ref()
-            .ok()
-            .and_then(|d| d.last_vp8x)
-            .and_then(|i| i.checked_sub(1));
+        // --- detect::probe (unified RIFF-bounded first-wins) -----------------------
+        let det = self.detect_model(vp8x.size >= 10 && animated, chunks, max_pos);
+        let p_fail = det.as_ref().err().copied().flatten();
         let det = det.ok();
-        let p_icc = det
-            .as_ref()
-            .and_then(|d| d.icc)
-            .and_then(|i| i.checked_sub(1));
-        let p_bitstream = det
-            .as_ref()
-            .and_then(|d| d.owner.checked_sub(1).map(|o| (o, d.owner_in_anmf)));
+        let p_icc = det.as_ref().and_then(|d| d.icc);
+        let p_bitstream = det.as_ref().map(|d| (d.owner, d.owner_in_anmf));
 
         let rejected = if d_viable { None } else { native_err.clone() };
         // `WebpDecodeJob::probe`'s fallback: `ChunkMissing` on input shorter
@@ -1572,14 +1451,13 @@ impl Walker<'_, '_> {
             rejected,
             probe_fallback,
             d_viable,
-            d_last_img,
-            d_last_alph,
+            d_first_img,
+            d_first_alph,
             first_anmf,
             quirk,
             p_icc,
             p_bitstream,
             p_fail,
-            p_last_vp8x,
             firsts,
         }
     }
@@ -2026,9 +1904,6 @@ impl Walker<'_, '_> {
 /// `detect::probe`'s outcome when it succeeds (see `detect_model`).
 struct DetectModel {
     icc: Option<usize>,
-    /// The last VP8X with 10 payload bytes: `WebPProbe` width, height and
-    /// `has_alpha` come from it.
-    last_vp8x: Option<usize>,
     owner: usize,
     owner_in_anmf: bool,
 }
@@ -2049,21 +1924,19 @@ struct Model {
     /// input; see `probe_fallback` in `model`) and attaches `detect::probe`'s
     /// `WebPProbe`, although `read_data` fails.
     probe_fallback: bool,
-    /// `decode()` takes the pixels from `WebPDemuxer` (non-animated, last image chunk is VP8).
+    /// `decode()` takes the pixels from `WebPDemuxer` (non-animated, lossy still).
     d_viable: bool,
-    d_last_img: Option<usize>,
-    d_last_alph: Option<usize>,
+    d_first_img: Option<usize>,
+    d_first_alph: Option<usize>,
     first_anmf: Option<usize>,
     /// ICCP/EXIF/XMP ranges filed by the first-ANMF sub-chunk scan.
     quirk: Vec<([u8; 4], Range<u64>)>,
-    /// The ICCP `detect::probe` keeps.
+    /// The first ICCP `detect::probe` keeps.
     p_icc: Option<usize>,
     /// The chunk `detect::probe` takes its quality from (index, inside an ANMF).
     p_bitstream: Option<(usize, bool)>,
     /// The VP8 chunk whose header makes `detect::probe` fail.
     p_fail: Option<usize>,
-    /// The VP8X (after the first) whose 10 bytes `WebPProbe` reports.
-    p_last_vp8x: Option<usize>,
     firsts: Vec<([u8; 4], Option<usize>)>,
 }
 

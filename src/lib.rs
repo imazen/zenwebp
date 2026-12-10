@@ -149,6 +149,7 @@ extern crate test;
 pub mod common;
 #[cfg(not(feature = "_dev"))]
 pub(crate) mod common;
+mod container;
 pub mod decoder;
 /// Encoder detection and quality estimation from WebP file headers.
 pub mod detect;

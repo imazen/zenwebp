@@ -106,6 +106,8 @@ pub struct WebPDemuxer<'a> {
     icc_range: Option<(usize, usize)>,
     exif_range: Option<(usize, usize)>,
     xmp_range: Option<(usize, usize)>,
+    // Top-level unknown chunks (fourcc, (start, end)) in file order
+    unknown_chunks: Vec<([u8; 4], (usize, usize))>,
     // For non-animated files: the single image bitstream info
     single_bitstream_range: Option<(usize, usize)>,
     single_alpha_range: Option<(usize, usize)>,
@@ -125,61 +127,55 @@ impl<'a> WebPDemuxer<'a> {
     }
 
     fn new_inner(data: &'a [u8]) -> MuxResult<Self> {
-        if data.len() < 12 {
-            return Err(at!(MuxError::InvalidFormat("File too small".into())));
-        }
+        use crate::container::{RiffHeaderError, parse_riff_header};
 
-        let mut r = SliceReader::new(data);
+        let hdr = match parse_riff_header(data) {
+            Ok(h) => h,
+            Err(RiffHeaderError::TooShort) => {
+                return Err(at!(MuxError::InvalidFormat("File too small".into())));
+            }
+            Err(RiffHeaderError::InvalidRiff(_)) => {
+                return Err(at!(MuxError::InvalidFormat(
+                    "Missing RIFF signature".into()
+                )));
+            }
+            Err(RiffHeaderError::InvalidWebp(_)) => {
+                return Err(at!(MuxError::InvalidFormat(
+                    "Missing WEBP signature".into()
+                )));
+            }
+            Err(RiffHeaderError::TruncatedFirstChunkHeader) => {
+                return Err(at!(MuxError::InvalidFormat(
+                    "Truncated chunk header".into()
+                )));
+            }
+        };
 
-        // Read RIFF header
-        let mut sig = [0u8; 4];
-        r.read_exact(&mut sig).map_err(|e| at!(MuxError::from(e)))?;
-        if &sig != b"RIFF" {
-            return Err(at!(MuxError::InvalidFormat(
-                "Missing RIFF signature".into()
-            )));
-        }
-
-        let riff_size = r.read_u32_le().map_err(|e| at!(MuxError::from(e)))? as usize;
-
-        r.read_exact(&mut sig).map_err(|e| at!(MuxError::from(e)))?;
-        if &sig != b"WEBP" {
-            return Err(at!(MuxError::InvalidFormat(
-                "Missing WEBP signature".into()
-            )));
-        }
-
-        // Read first chunk fourcc
-        let mut fourcc = [0u8; 4];
-        r.read_exact(&mut fourcc)
-            .map_err(|e| at!(MuxError::from(e)))?;
-        let chunk_size = r.read_u32_le().map_err(|e| at!(MuxError::from(e)))? as usize;
-
-        let parsed = match &fourcc {
-            b"VP8 " => Self::parse_simple_lossy(data, r, chunk_size),
-            b"VP8L" => Self::parse_simple_lossless(data, r, chunk_size),
-            b"VP8X" => Self::parse_extended(data, r, chunk_size, riff_size),
+        let parsed = match &hdr.first_fourcc {
+            b"VP8 " => Self::parse_simple_lossy(data, &hdr),
+            b"VP8L" => Self::parse_simple_lossless(data, &hdr),
+            b"VP8X" => Self::parse_extended(data, &hdr),
             _ => Err(at!(MuxError::InvalidFormat(alloc::format!(
                 "Unknown first chunk: {:?}",
-                fourcc
+                hdr.first_fourcc
             )))),
         };
         parsed
             .at_named("demux first WebP chunk")
-            .at_data(|| u32::from_be_bytes(fourcc))
+            .at_data(|| u32::from_be_bytes(hdr.first_fourcc))
     }
 
-    fn parse_simple_lossy(
-        data: &'a [u8],
-        mut r: SliceReader<'a>,
-        chunk_size: usize,
-    ) -> MuxResult<Self> {
-        let bitstream_start = r.position() as usize;
+    fn parse_simple_lossy(data: &'a [u8], hdr: &crate::container::RiffHeader) -> MuxResult<Self> {
+        let bitstream_start = hdr.first_payload_start as usize;
 
         // Parse VP8 frame header to get dimensions
-        if chunk_size < 10 {
+        if hdr.first_size < 10 {
             return Err(at!(MuxError::InvalidFormat("VP8 chunk too small".into())));
         }
+
+        let mut r = SliceReader::new(data);
+        r.seek_from_start(hdr.first_payload_start)
+            .map_err(|e| at!(MuxError::from(e)))?;
 
         let frame_tag = r.read_u24_le().map_err(|e| at!(MuxError::from(e)))?;
         let is_keyframe = frame_tag & 1 == 0;
@@ -203,10 +199,7 @@ impl<'a> WebPDemuxer<'a> {
         // Clamp the recorded bitstream range to the actual buffer length so
         // a truncated file (chunk_size declared larger than remaining bytes)
         // does not panic later when single_frame() slices into self.data.
-        let bitstream_end = bitstream_start
-            .checked_add(chunk_size)
-            .map(|end| end.min(data.len()))
-            .unwrap_or(data.len());
+        let bitstream_end = hdr.first_declared_end().min(data.len() as u64) as usize;
 
         Ok(Self {
             data,
@@ -220,6 +213,7 @@ impl<'a> WebPDemuxer<'a> {
             icc_range: None,
             exif_range: None,
             xmp_range: None,
+            unknown_chunks: Vec::new(),
             single_bitstream_range: Some((bitstream_start, bitstream_end)),
             single_alpha_range: None,
             single_is_lossy: true,
@@ -230,15 +224,18 @@ impl<'a> WebPDemuxer<'a> {
 
     fn parse_simple_lossless(
         data: &'a [u8],
-        mut r: SliceReader<'a>,
-        chunk_size: usize,
+        hdr: &crate::container::RiffHeader,
     ) -> MuxResult<Self> {
-        let bitstream_start = r.position() as usize;
+        let bitstream_start = hdr.first_payload_start as usize;
 
         // Parse VP8L header to get dimensions
-        if chunk_size < 5 {
+        if hdr.first_size < 5 {
             return Err(at!(MuxError::InvalidFormat("VP8L chunk too small".into())));
         }
+
+        let mut r = SliceReader::new(data);
+        r.seek_from_start(hdr.first_payload_start)
+            .map_err(|e| at!(MuxError::from(e)))?;
 
         let signature = r.read_u8().map_err(|e| at!(MuxError::from(e)))?;
         if signature != 0x2f {
@@ -260,10 +257,7 @@ impl<'a> WebPDemuxer<'a> {
         // Clamp the recorded bitstream range to the actual buffer length so
         // a truncated file (chunk_size declared larger than remaining bytes)
         // does not panic later when single_frame() slices into self.data.
-        let bitstream_end = bitstream_start
-            .checked_add(chunk_size)
-            .map(|end| end.min(data.len()))
-            .unwrap_or(data.len());
+        let bitstream_end = hdr.first_declared_end().min(data.len() as u64) as usize;
 
         Ok(Self {
             data,
@@ -277,6 +271,7 @@ impl<'a> WebPDemuxer<'a> {
             icc_range: None,
             exif_range: None,
             xmp_range: None,
+            unknown_chunks: Vec::new(),
             single_bitstream_range: Some((bitstream_start, bitstream_end)),
             single_alpha_range: None,
             single_is_lossy: false,
@@ -285,77 +280,62 @@ impl<'a> WebPDemuxer<'a> {
         })
     }
 
-    fn parse_extended(
-        data: &'a [u8],
-        mut r: SliceReader<'a>,
-        vp8x_size: usize,
-        riff_size: usize,
-    ) -> MuxResult<Self> {
-        if vp8x_size < 10 {
+    fn parse_extended(data: &'a [u8], hdr: &crate::container::RiffHeader) -> MuxResult<Self> {
+        use crate::container::{RiffChunkCursor, is_known_fourcc, parse_vp8x_header};
+
+        if hdr.first_size < 10 {
             return Err(at!(MuxError::InvalidFormat("VP8X chunk too small".into())));
         }
 
-        let flags = r.read_u8().map_err(|e| at!(MuxError::from(e)))?;
-        let has_icc = flags & 0b00100000 != 0;
-        let has_alpha = flags & 0b00010000 != 0;
-        let has_exif = flags & 0b00001000 != 0;
-        let has_xmp = flags & 0b00000100 != 0;
-        let is_animated = flags & 0b00000010 != 0;
+        let Some(vp8x) = parse_vp8x_header(hdr.first_payload_clamped(data)) else {
+            return Err(at!(MuxError::from(
+                crate::decoder::DecodeError::BitStreamError
+            )));
+        };
 
-        // Skip 3 reserved bytes
-        r.seek_relative(3).map_err(|e| at!(MuxError::from(e)))?;
-
-        // Canvas dimensions (24-bit LE, stored as value-1)
-        let canvas_width = r.read_u24_le().map_err(|e| at!(MuxError::from(e)))? + 1;
-        let canvas_height = r.read_u24_le().map_err(|e| at!(MuxError::from(e)))? + 1;
-
+        let is_animated = vp8x.is_animated;
         let mut demuxer = Self {
             data,
-            canvas_width,
-            canvas_height,
+            canvas_width: vp8x.canvas_width,
+            canvas_height: vp8x.canvas_height,
             loop_count: LoopCount::Times(core::num::NonZeroU16::new(1).unwrap()),
             background_color: [0; 4],
-            has_alpha,
+            has_alpha: vp8x.has_alpha,
             is_animated,
             frames: Vec::new(),
             icc_range: None,
             exif_range: None,
             xmp_range: None,
+            unknown_chunks: Vec::new(),
             single_bitstream_range: None,
             single_alpha_range: None,
             single_is_lossy: false,
-            single_width: canvas_width,
-            single_height: canvas_height,
+            single_width: vp8x.canvas_width,
+            single_height: vp8x.canvas_height,
         };
 
-        // Skip any remaining VP8X payload padding
-        let vp8x_rounded = vp8x_size as u64 + (vp8x_size & 1) as u64;
-        r.seek_from_start(12 + 8 + vp8x_rounded)
-            .map_err(|e| at!(MuxError::from(e)))?;
-
-        let max_pos = 8 + riff_size as u64; // RIFF header (8 bytes) + declared size
+        // Ensure the VP8X chunk (including odd padding) fits in the buffer.
+        if hdr.second_chunk_pos > data.len() as u64 {
+            return Err(at!(MuxError::from(
+                crate::decoder::DecodeError::BitStreamError
+            )));
+        }
 
         // libwebp's `ParseVP8XChunks` layout rules: image chunks outside an
         // ANMF are refused in an animation or after an ANIM, and an ANMF
         // must follow an ANIM.
         let mut seen_anim = false;
+        let mut seen_vp8 = false;
+        let mut seen_vp8l = false;
         let layout_error = |what: &str| at!(MuxError::InvalidFormat(what.into()));
 
-        // Scan all chunks
-        while r.position() + 8 <= max_pos && (r.position() as usize) + 8 <= data.len() {
-            let chunk_start = r.position() as usize;
-            let mut fourcc = [0u8; 4];
-            if r.read_exact(&mut fourcc).is_err() {
-                break;
-            }
-            let size = match r.read_u32_le() {
-                Ok(s) => s as usize,
-                Err(_) => break,
-            };
-            let payload_start = r.position() as usize;
-            let next_pos = next_chunk_pos(chunk_start, size);
+        // Walk top-level chunks bounded to `8 + riff_size` and `data.len()`
+        // with FIRST-wins semantics matching `WebPDecoder` and `detect::probe`.
+        let mut cursor = RiffChunkCursor::new(data, hdr.second_chunk_pos, hdr.riff_end);
+        while let Some(raw) = cursor.next_chunk() {
+            let payload_start = raw.payload_start_usize();
 
-            match &fourcc {
+            match &raw.fourcc {
                 b"VP8 " | b"VP8L" | b"ALPH" if is_animated || seen_anim => {
                     return Err(layout_error(
                         "image chunk outside an ANMF frame in an animation",
@@ -366,104 +346,92 @@ impl<'a> WebPDemuxer<'a> {
                 }
                 _ => {}
             }
-            if &fourcc == b"ANIM" {
-                seen_anim = true;
-            }
-            match &fourcc {
-                b"ICCP" if has_icc => {
-                    let end = payload_start
-                        .checked_add(size)
-                        .map(|e| e.min(data.len()))
-                        .unwrap_or(data.len());
-                    demuxer.icc_range = Some((payload_start, end));
+
+            match &raw.fourcc {
+                // Metadata chunks follow FIRST-wins and are not gated by VP8X
+                // flags, matching `WebPDecoder` and `ImageInfo`.
+                b"ICCP" => {
+                    if demuxer.icc_range.is_none() {
+                        demuxer.icc_range = Some((payload_start, raw.clamped_end));
+                    }
                 }
-                b"ANIM"
-                    if is_animated
-                    // ANIM: 4 bytes background color + 2 bytes loop count.
-                    // `size >= 6` is the DECLARED size; the loop only
-                    // guarantees `payload_start <= data.len()`, so the 6
-                    // payload bytes must be separately confirmed present or
-                    // `data[payload_start]` panics on a truncated/crafted
-                    // file (a 38-byte input was enough — OOB at demux.rs).
-                    && size >= 6
-                    && payload_start + 6 <= data.len() =>
-                {
-                    let bg_start = payload_start;
-                    demuxer.background_color = [
-                        data[bg_start],
-                        data[bg_start + 1],
-                        data[bg_start + 2],
-                        data[bg_start + 3],
-                    ];
-                    let lc = u16::from_le_bytes([data[bg_start + 4], data[bg_start + 5]]);
-                    demuxer.loop_count = match lc {
-                        0 => LoopCount::Forever,
-                        n => LoopCount::Times(core::num::NonZeroU16::new(n).unwrap()),
-                    };
+                b"ANIM" => {
+                    if !seen_anim {
+                        seen_anim = true;
+                        // ANIM: 4 bytes background color + 2 bytes loop count.
+                        // Confirm the 6 payload bytes are present before slicing.
+                        if is_animated
+                            && raw.size >= 6
+                            && let Some(anim) = data.get(payload_start..payload_start + 6)
+                        {
+                            demuxer.background_color.copy_from_slice(&anim[0..4]);
+                            let lc = u16::from_le_bytes([anim[4], anim[5]]);
+                            demuxer.loop_count = LoopCount::from(lc);
+                        }
+                    }
                 }
                 b"ANMF" if is_animated => {
-                    // Only record the frame if its declared payload fits
-                    // within the available buffer. Otherwise the ANMF chunk
-                    // header is lying about its size (truncated file or
-                    // adversarial input) and parse_anmf_frame would panic.
-                    if let Some(end) = payload_start.checked_add(size)
-                        && end <= data.len()
-                    {
+                    // Only record frames whose full declared payload fits in `data`.
+                    // A truncated or maliciously large ANMF size must not register
+                    // an out-of-bounds FrameRecord.
+                    if raw.declared_end <= data.len() as u64 {
                         demuxer.frames.push(FrameRecord {
                             anmf_payload_start: payload_start,
-                            anmf_payload_size: size,
+                            anmf_payload_size: raw.size as usize,
                         });
                     }
                 }
                 b"VP8 " if !is_animated => {
-                    let end = payload_start
-                        .checked_add(size)
-                        .map(|e| e.min(data.len()))
-                        .unwrap_or(data.len());
-                    demuxer.single_bitstream_range = Some((payload_start, end));
-                    demuxer.single_is_lossy = true;
+                    seen_vp8 = true;
+                    if demuxer.single_bitstream_range.is_none() {
+                        demuxer.single_bitstream_range = Some((payload_start, raw.clamped_end));
+                        demuxer.single_is_lossy = true;
+                    }
                 }
                 b"VP8L" if !is_animated => {
-                    let end = payload_start
-                        .checked_add(size)
-                        .map(|e| e.min(data.len()))
-                        .unwrap_or(data.len());
-                    demuxer.single_bitstream_range = Some((payload_start, end));
-                    demuxer.single_is_lossy = false;
+                    seen_vp8l = true;
+                    if demuxer.single_bitstream_range.is_none() {
+                        demuxer.single_bitstream_range = Some((payload_start, raw.clamped_end));
+                        demuxer.single_is_lossy = false;
+                    }
                 }
                 b"ALPH" if !is_animated => {
-                    let end = payload_start
-                        .checked_add(size)
-                        .map(|e| e.min(data.len()))
-                        .unwrap_or(data.len());
-                    demuxer.single_alpha_range = Some((payload_start, end));
+                    if demuxer.single_alpha_range.is_none() {
+                        demuxer.single_alpha_range = Some((payload_start, raw.clamped_end));
+                    }
                 }
-                b"EXIF" if has_exif => {
-                    let end = payload_start
-                        .checked_add(size)
-                        .map(|e| e.min(data.len()))
-                        .unwrap_or(data.len());
-                    demuxer.exif_range = Some((payload_start, end));
+                b"EXIF" => {
+                    if demuxer.exif_range.is_none() {
+                        demuxer.exif_range = Some((payload_start, raw.clamped_end));
+                    }
                 }
-                b"XMP " if has_xmp => {
-                    let end = payload_start
-                        .checked_add(size)
-                        .map(|e| e.min(data.len()))
-                        .unwrap_or(data.len());
-                    demuxer.xmp_range = Some((payload_start, end));
+                b"XMP " => {
+                    if demuxer.xmp_range.is_none() {
+                        demuxer.xmp_range = Some((payload_start, raw.clamped_end));
+                    }
                 }
-                _ => {}
-            }
-
-            // Advance past this chunk's payload
-            if r.seek_from_start(next_pos).is_err() {
-                break;
+                fourcc if is_known_fourcc(*fourcc) => {
+                    // Standard WebP chunks not applicable here (e.g. duplicate
+                    // VP8X, or ANMF in a still) are ignored, never stored as
+                    // unknown chunks.
+                }
+                _ => {
+                    demuxer
+                        .unknown_chunks
+                        .push((raw.fourcc, (payload_start, raw.clamped_end)));
+                }
             }
         }
 
-        // A complete file must hold a frame (`IsValidExtendedFormat`).
+        // A complete file must hold a frame (`IsValidExtendedFormat`), and a
+        // still cannot carry both VP8 and VP8L image chunks (matching `WebPDecoder`).
         if is_animated && demuxer.frames.is_empty() {
             return Err(layout_error("animation without frames"));
+        }
+        if !is_animated && seen_vp8 && seen_vp8l {
+            return Err(layout_error(
+                "extended file contains both VP8 and VP8L chunks",
+            ));
         }
         if !is_animated && demuxer.single_bitstream_range.is_none() {
             return Err(layout_error("extended file without an image"));
@@ -575,6 +543,17 @@ impl<'a> WebPDemuxer<'a> {
     /// XMP metadata, if present.
     pub fn xmp(&self) -> Option<&'a [u8]> {
         self.xmp_range.map(|(s, e)| &self.data[s..e])
+    }
+
+    /// Iterate over top-level unknown chunks in file order.
+    ///
+    /// Yields `(fourcc, payload)` pairs for every chunk inside the RIFF payload
+    /// whose FourCC is not a standard WebP chunk identifier. Simple-format
+    /// files (without `VP8X`) never yield unknown chunks.
+    pub fn unknown_chunks(&self) -> impl ExactSizeIterator<Item = ([u8; 4], &'a [u8])> + '_ {
+        self.unknown_chunks
+            .iter()
+            .map(|&(fourcc, (s, e))| (fourcc, &self.data[s..e]))
     }
 
     fn single_frame(&self) -> Option<DemuxFrame<'a>> {
@@ -794,20 +773,9 @@ fn read_u24_le(bytes: &[u8]) -> u32 {
     u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16)
 }
 
-/// Byte offset of the chunk following the one starting at `chunk_start`.
-///
-/// `size` is read verbatim from the file, so it spans the whole `u32` range.
-/// The sum MUST be computed in `u64`: on 32-bit targets (wasm32) a `usize`
-/// sum wraps, and a chunk declaring `size == 0xFFFF_FFF8` lands back on
-/// `chunk_start` — the chunk walk then never advances and spins at 100% CPU.
-#[inline]
-fn next_chunk_pos(chunk_start: usize, size: usize) -> u64 {
-    chunk_start as u64 + 8 + size as u64 + (size & 1) as u64
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{WebPDemuxer, next_chunk_pos};
+    use super::WebPDemuxer;
 
     /// Regression: a VP8X animation file whose ANIM chunk declares its 6-byte
     /// payload but truncates before it must not panic. The loop only
@@ -831,25 +799,5 @@ mod tests {
 
         // Must return (Ok or Err) without panicking.
         let _ = WebPDemuxer::new(&out);
-    }
-
-    /// Regression: the chunk walk must move forward for every declared size,
-    /// including the ones that wrap a 32-bit `usize`. Fails cleanly on wasm32
-    /// (and any 32-bit target) if the arithmetic ever narrows again.
-    #[test]
-    fn chunk_walk_advance_does_not_wrap_on_32bit() {
-        // 0xFFFF_FFF8 is the exact value that maps back onto `chunk_start`.
-        assert_eq!(next_chunk_pos(30, 0xFFFF_FFF8), 30 + 8 + 0xFFFF_FFF8);
-        // Neighbours that would seek *backwards* under a 32-bit sum.
-        assert_eq!(next_chunk_pos(4096, 0xFFFF_FFF0), 4096 + 8 + 0xFFFF_FFF0);
-        // u32::MAX: odd, so the +1 padding is what overflows.
-        assert_eq!(next_chunk_pos(0, 0xFFFF_FFFF), 8 + 0xFFFF_FFFF + 1);
-        // Every case must strictly advance past the 8-byte header.
-        for size in [0usize, 1, 2, 0x7FFF_FFFF, 0xFFFF_FFF8, 0xFFFF_FFFF] {
-            assert!(
-                next_chunk_pos(30, size) >= 38,
-                "size {size:#x} did not advance"
-            );
-        }
     }
 }

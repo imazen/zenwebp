@@ -37,7 +37,7 @@ use whereat::{ResultAtExt, at};
 use super::demux::{BlendMethod, DisposeMethod, WebPDemuxer};
 use super::error::{MuxError, MuxResult};
 use crate::decoder::LoopCount;
-use crate::encoder::{VecWriter, chunk_size, write_chunk};
+use crate::encoder::{VecWriter, write_chunk};
 
 /// A single frame to be muxed into a WebP container.
 #[derive(Debug, Clone)]
@@ -64,6 +64,48 @@ pub struct MuxFrame {
     pub is_lossless: bool,
 }
 
+/// Options controlling how [`WebPMux::from_data_with_options`] imports an
+/// existing WebP container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MuxOptions {
+    preserve_unknown_chunks: bool,
+}
+
+impl Default for MuxOptions {
+    fn default() -> Self {
+        Self {
+            preserve_unknown_chunks: true,
+        }
+    }
+}
+
+impl MuxOptions {
+    /// Create default mux options (`preserve_unknown_chunks = true`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Control whether top-level unknown chunks are preserved when loading an
+    /// existing WebP file via [`WebPMux::from_data_with_options`].
+    ///
+    /// Defaults to `true`. Set to `false` to strip unknown chunks without
+    /// copying their payloads.
+    #[must_use]
+    pub fn with_preserve_unknown_chunks(mut self, preserve: bool) -> Self {
+        self.preserve_unknown_chunks = preserve;
+        self
+    }
+
+    /// Whether top-level unknown chunks are preserved when loading an existing
+    /// WebP file.
+    #[must_use]
+    pub fn preserve_unknown_chunks(&self) -> bool {
+        self.preserve_unknown_chunks
+    }
+}
+
 /// WebP container assembler.
 ///
 /// Builds a complete WebP file from pre-encoded frame data and optional metadata.
@@ -81,6 +123,8 @@ pub struct WebPMux {
     icc_profile: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
     xmp: Option<Vec<u8>>,
+    // Preserved or caller-supplied top-level unknown chunks in order
+    unknown_chunks: Vec<([u8; 4], Vec<u8>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +143,11 @@ impl WebPMux {
             + self.icc_profile.as_ref().map_or(0, |v| v.len() as u64)
             + self.exif.as_ref().map_or(0, |v| v.len() as u64)
             + self.xmp.as_ref().map_or(0, |v| v.len() as u64)
+            + self
+                .unknown_chunks
+                .iter()
+                .map(|(_, v)| v.len() as u64)
+                .sum::<u64>()
     }
 
     /// Create a new mux assembler with the given canvas dimensions.
@@ -112,14 +161,33 @@ impl WebPMux {
             icc_profile: None,
             exif: None,
             xmp: None,
+            unknown_chunks: Vec::new(),
         }
     }
 
     /// Parse an existing WebP file into a mux assembler.
     ///
     /// This allows modifying an existing file (e.g., adding metadata, replacing frames).
+    ///
+    /// Top-level unknown chunks are preserved in file order by default; use
+    /// [`from_data_with_options`](Self::from_data_with_options),
+    /// [`retain_unknown_chunks`](Self::retain_unknown_chunks), or
+    /// [`clear_unknown_chunks`](Self::clear_unknown_chunks) to strip or filter
+    /// them. Duplicate `ICCP`, `EXIF`, and `XMP ` chunks are deduplicated to
+    /// the first occurrence.
     #[track_caller]
     pub fn from_data(data: &[u8]) -> MuxResult<Self> {
+        Self::from_data_with_options(data, &MuxOptions::default()).at()
+    }
+
+    /// Parse an existing WebP file into a mux assembler using the given [`MuxOptions`].
+    ///
+    /// Duplicate `ICCP`, `EXIF`, and `XMP ` chunks are deduplicated to the
+    /// first occurrence. When `options.preserve_unknown_chunks()` is `true`
+    /// (the default), top-level unknown chunks are retained in file order; when
+    /// `false`, they are skipped without copying their payloads.
+    #[track_caller]
+    pub fn from_data_with_options(data: &[u8], options: &MuxOptions) -> MuxResult<Self> {
         let demuxer = WebPDemuxer::new(data).at()?;
         let mut mux = Self::new(demuxer.canvas_width(), demuxer.canvas_height());
 
@@ -131,6 +199,12 @@ impl WebPMux {
         }
         if let Some(xmp) = demuxer.xmp() {
             mux.xmp = Some(xmp.to_vec());
+        }
+        if options.preserve_unknown_chunks {
+            mux.unknown_chunks = demuxer
+                .unknown_chunks()
+                .map(|(fourcc, payload)| (fourcc, payload.to_vec()))
+                .collect();
         }
 
         if demuxer.is_animated() {
@@ -214,6 +288,43 @@ impl WebPMux {
     /// Remove XMP metadata.
     pub fn clear_xmp(&mut self) {
         self.xmp = None;
+    }
+
+    /// Iterate over top-level unknown chunks that will be written by
+    /// [`assemble`](Self::assemble), in order.
+    pub fn unknown_chunks(&self) -> impl ExactSizeIterator<Item = ([u8; 4], &[u8])> + '_ {
+        self.unknown_chunks
+            .iter()
+            .map(|(fourcc, data)| (*fourcc, data.as_slice()))
+    }
+
+    /// Append a custom top-level chunk to be written by [`assemble`](Self::assemble).
+    ///
+    /// Rejects standard/reserved WebP FourCCs (`RIFF`, `WEBP`, `VP8X`, `VP8 `,
+    /// `VP8L`, `ALPH`, `ANIM`, `ANMF`, `ICCP`, `EXIF`, `XMP `). Presence of any
+    /// unknown chunk causes a still image to be assembled in extended (`VP8X`)
+    /// format.
+    #[track_caller]
+    pub fn add_unknown_chunk(&mut self, fourcc: [u8; 4], data: Vec<u8>) -> MuxResult<()> {
+        if crate::container::is_known_fourcc(fourcc) {
+            return Err(at!(MuxError::InvalidFormat(alloc::format!(
+                "cannot add standard WebP chunk {:?} as an unknown chunk",
+                fourcc
+            ))));
+        }
+        self.unknown_chunks.push((fourcc, data));
+        Ok(())
+    }
+
+    /// Keep only the unknown chunks for which `f(fourcc, payload)` returns `true`.
+    pub fn retain_unknown_chunks(&mut self, mut f: impl FnMut([u8; 4], &[u8]) -> bool) {
+        self.unknown_chunks
+            .retain(|(fourcc, data)| f(*fourcc, data.as_slice()));
+    }
+
+    /// Remove all stored top-level unknown chunks.
+    pub fn clear_unknown_chunks(&mut self) {
+        self.unknown_chunks.clear();
     }
 
     /// Configure this mux for animation output.
@@ -317,34 +428,40 @@ impl WebPMux {
         let needs_extended = self.icc_profile.is_some()
             || self.exif.is_some()
             || self.xmp.is_some()
-            || frame.alpha_data.is_some();
+            || frame.alpha_data.is_some()
+            || !self.unknown_chunks.is_empty();
 
         if !needs_extended {
             // Simple container
-            let mut out = Vec::new();
+            let riff_total = checked_riff_total(4u64 + padded_chunk_len(frame.bitstream.len()))?;
+            let mut out = Vec::with_capacity(riff_total as usize + 8);
             out.write_all(b"RIFF");
-            out.write_u32_le(chunk_size(frame.bitstream.len()) + 4);
+            out.write_u32_le(riff_total);
             out.write_all(b"WEBP");
             write_chunk(&mut out, frame_chunk, &frame.bitstream);
             return Ok(out);
         }
 
         // Extended container
-        let mut total = 4u32 + chunk_size(10); // "WEBP" + VP8X
+        let mut total = 4u64 + padded_chunk_len(10); // "WEBP" + VP8X
 
         if let Some(icc) = &self.icc_profile {
-            total += chunk_size(icc.len());
+            total += padded_chunk_len(icc.len());
         }
         if let Some(alpha) = &frame.alpha_data {
-            total += chunk_size(alpha.len());
+            total += padded_chunk_len(alpha.len());
         }
-        total += chunk_size(frame.bitstream.len());
+        total += padded_chunk_len(frame.bitstream.len());
         if let Some(exif) = &self.exif {
-            total += chunk_size(exif.len());
+            total += padded_chunk_len(exif.len());
         }
         if let Some(xmp) = &self.xmp {
-            total += chunk_size(xmp.len());
+            total += padded_chunk_len(xmp.len());
         }
+        for (_, payload) in &self.unknown_chunks {
+            total += padded_chunk_len(payload.len());
+        }
+        let total = checked_riff_total(total)?;
 
         let mut out = Vec::with_capacity(total as usize + 8);
         out.write_all(b"RIFF");
@@ -386,6 +503,9 @@ impl WebPMux {
         if let Some(xmp) = &self.xmp {
             write_chunk(&mut out, b"XMP ", xmp);
         }
+        for (fourcc, payload) in &self.unknown_chunks {
+            write_chunk(&mut out, fourcc, payload);
+        }
 
         Ok(out)
     }
@@ -398,23 +518,27 @@ impl WebPMux {
         let anim = self.animation.as_ref().unwrap();
 
         // Calculate total size
-        let mut total = 4u32 + chunk_size(10); // "WEBP" + VP8X
+        let mut total = 4u64 + padded_chunk_len(10); // "WEBP" + VP8X
         if let Some(icc) = &self.icc_profile {
-            total += chunk_size(icc.len());
+            total += padded_chunk_len(icc.len());
         }
-        total += chunk_size(6); // ANIM chunk
+        total += padded_chunk_len(6); // ANIM chunk
 
         for frame in &self.frames {
             let anmf_payload_size = self.anmf_payload_size(frame);
-            total += chunk_size(anmf_payload_size);
+            total += padded_chunk_len(anmf_payload_size);
         }
 
         if let Some(exif) = &self.exif {
-            total += chunk_size(exif.len());
+            total += padded_chunk_len(exif.len());
         }
         if let Some(xmp) = &self.xmp {
-            total += chunk_size(xmp.len());
+            total += padded_chunk_len(xmp.len());
         }
+        for (_, payload) in &self.unknown_chunks {
+            total += padded_chunk_len(payload.len());
+        }
+        let total = checked_riff_total(total)?;
 
         let mut out = Vec::with_capacity(total as usize + 8);
         out.write_all(b"RIFF");
@@ -473,6 +597,9 @@ impl WebPMux {
         if let Some(xmp) = &self.xmp {
             write_chunk(&mut out, b"XMP ", xmp);
         }
+        for (fourcc, payload) in &self.unknown_chunks {
+            write_chunk(&mut out, fourcc, payload);
+        }
 
         Ok(out)
     }
@@ -517,6 +644,20 @@ impl WebPMux {
         let frame_chunk = if frame.is_lossless { b"VP8L" } else { b"VP8 " };
         write_chunk(out, frame_chunk, &frame.bitstream);
     }
+}
+
+/// Total bytes occupied by a RIFF chunk (8-byte header + payload + odd pad byte).
+#[inline]
+const fn padded_chunk_len(payload_len: usize) -> u64 {
+    let n = payload_len as u64;
+    8 + n + (n & 1)
+}
+
+/// Convert a `u64` RIFF payload size into `u32`, rejecting files exceeding the
+/// 4 GiB RIFF container limit.
+fn checked_riff_total(total: u64) -> MuxResult<u32> {
+    u32::try_from(total)
+        .map_err(|_| at!(MuxError::InvalidFormat("RIFF size exceeds u32::MAX".into())))
 }
 
 /// Shared admission check for a mux frame and the native animation encoder.
