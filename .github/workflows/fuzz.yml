@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   fuzz:
+    if: github.repository_owner == 'imazen'
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
     strategy:
@@ -84,6 +85,7 @@ jobs:
           retention-days: 30
 
   regression:
+    if: github.repository_owner == 'imazen'
     name: Fuzz regression
     runs-on: ubuntu-latest
     steps:

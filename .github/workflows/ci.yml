@@ -4,6 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main, review/zenmeta-integration]
+    tags: ['v*']
   pull_request:
     # Trigger on PRs targeting `main` (the usual flow) AND on PRs targeting
     # the long-lived `fixall/*` consolidation branch or any `stack/*` branch
@@ -27,6 +28,7 @@ env:
 
 jobs:
   test:
+    if: github.repository_owner == 'imazen'
     name: Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -45,7 +47,6 @@ jobs:
             os: windows-11-arm
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run tests (default features)
@@ -99,6 +100,7 @@ jobs:
           cargo build --features analyzer --example zenanalyze_classify_diff
 
   test-x86-features:
+    if: github.repository_owner == 'imazen'
     name: Test x86 features (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -111,18 +113,17 @@ jobs:
             os: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check (--features avx512)
         run: cargo check --features avx512
 
   i686:
+    if: github.repository_owner == 'imazen'
     name: Test (Linux i686)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: i686-unknown-linux-gnu
@@ -141,12 +142,8 @@ jobs:
           cargo test --test v2_pixel_perfect cat1_roundtrip_corpus_cid22 -- --exact
           cargo test --test lossless_yuv lossless_yuv_matches_libwebp_main_on_corpus -- --exact
       - name: Run tests (i686)
-        # Mount the zenanalyze sibling at /zenanalyze inside the cross
-        # container, since cross sets WORKDIR=/project and `../zenanalyze`
-        # in the manifest resolves to /zenanalyze. Cross 0.2.5 doesn't
-        # auto-mount path deps that live outside the repo dir.
         env:
-          CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined -v ${{ github.workspace }}/../zenanalyze:/zenanalyze -v ${{ github.workspace }}/.corpus-cache:/codec-corpus"
+          CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined -v ${{ github.workspace }}/.corpus-cache:/codec-corpus"
           CODEC_CORPUS_CACHE: /codec-corpus
         # The subprocess allocation probe runs below from this same cross-built
         # i686 binary, outside the container that rejects spawn with ENOSYS.
@@ -155,17 +152,17 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libc6-i386 lib32gcc-s1
       - name: Run the cross-built i686 allocation control on the host
         env:
-          CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined -v ${{ github.workspace }}/../zenanalyze:/zenanalyze"
+          CROSS_CONTAINER_OPTS: "--security-opt seccomp=unconfined"
         run: |
           cross test --locked --target i686-unknown-linux-gnu --features inventory --lib --no-run --message-format=json > target/i686-allocation-artifacts.json
           python3 scripts/run-built-i686-allocation-test.py target/i686-allocation-artifacts.json target
 
   wasm:
+    if: github.repository_owner == 'imazen'
     name: WASM check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
@@ -192,11 +189,11 @@ jobs:
         run: cargo test --lib --release --target wasm32-wasip1 --no-default-features
 
   feature-permutations:
+    if: github.repository_owner == 'imazen'
     name: Feature permutations
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: no_std + alloc (no default features)
@@ -214,6 +211,7 @@ jobs:
         run: cargo test --features "std,pixel-types,imgref,avx512,cms"
 
   simd-tier-parity:
+    if: github.repository_owner == 'imazen'
     name: SIMD tier parity (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -236,18 +234,17 @@ jobs:
     # makes any compile-time-guaranteed token panic the test loudly.
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run SIMD tier parity tests
         run: cargo test --release --test simd_tier_parity --features testable_dispatch -- --nocapture --test-threads=1
 
   simd-tier-parity-avx512:
+    if: github.repository_owner == 'imazen'
     name: SIMD tier parity (Linux x64, AVX-512)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run SIMD tier parity tests with AVX-512 dispatch enabled
@@ -256,11 +253,11 @@ jobs:
         run: cargo test --release --test simd_tier_parity --features "avx512,testable_dispatch" -- --nocapture --test-threads=1
 
   clippy:
+    if: github.repository_owner == 'imazen'
     name: Clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -272,8 +269,13 @@ jobs:
       # dead-code baseline; this runner is x86, where the baseline is clean.
       - name: Clippy (--features analyzer)
         run: cargo clippy --features analyzer --all-targets -- -D warnings
+      - name: Rustdoc (-D warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --features "std,pixel-types,imgref,cms,inventory,analyzer"
 
   fmt:
+    if: github.repository_owner == 'imazen'
     name: Format
     runs-on: ubuntu-latest
     steps:
@@ -285,11 +287,11 @@ jobs:
         run: cargo fmt -- --check
 
   msrv:
+    if: github.repository_owner == 'imazen'
     name: MSRV
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-hack
       - uses: Swatinem/rust-cache@v2
@@ -297,11 +299,11 @@ jobs:
         run: cargo hack check --rust-version
 
   coverage:
+    if: github.repository_owner == 'imazen'
     name: Coverage
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/checkout-siblings
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-llvm-cov
       - uses: Swatinem/rust-cache@v2

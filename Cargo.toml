@@ -50,49 +50,21 @@ zenpixels-convert = { version = ">=0.6.0, <0.7.0", default-features = false }
 # (codec.rs). no_std-clean, so it rides the always-on integration.
 self_cell = { version = "1.2" }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
-garb = { version = "0.2.9", default-features = false }
-linear-srgb = { version = "0.6.14" }
+garb = { version = "0.3.0", default-features = false }
+linear-srgb = { version = "0.7.1", default-features = false }
 zenyuv = { version = "0.1.3", default-features = false }
-png = { version = "0.18", optional = true }
-webp = { version = "0.3.0", optional = true }
 archmage = { version = "0.9.33", features = ["macros"] }
 magetypes = { version = "0.9.33" }
 rgb = { version = "0.8.53", optional = true, default-features = false, features = ["as-bytes"] }
 imgref = { version = "1.12.3", optional = true, default-features = false }
-# Adopted revision-7 A for production targeting. Legacy 0.2 test floors below
-# keep their original metric identity; they are not recalibrated by this pin.
-zensim-a = { package = "zensim", version = "0.3.0", git = "https://github.com/imazen/zensim", rev = "f6ce89fd6d2675fc124eea7a124417235701c58e", optional = true, default-features = false }
-# Private experimental runtime: leave the calibrated legacy scorer untouched.
-zensim-candidate = { package = "zensim", version = "0.3.0", git = "https://github.com/imazen/zensimx", rev = "6c7c14a300ace3b0e1631b754faf8bd99aebbcdf", optional = true, default-features = false, features = ["custom-profiles", "feature-regime-v2"] }
-zenpredict-serving = { package = "zenpredict", version = "0.2.0", git = "https://github.com/imazen/zenanalyze", rev = "05de3cbc44b19d8769077d99710b0146c761d6df", optional = true }
+# `target-zensim` / `ablation` (`zensim 0.3.0`) are deferred out of 0.5.0
+# until `zensim 0.3.0` publishes on crates.io.
+#
 # `zenanalyze-api` — the version-unifying feature contract (`Offer`, `Request`,
 # `Select`) and this crate's INTERCHANGE BOUNDARY, so a host on any `zenanalyze`
 # version can drive the classifier by handing it an `Offer`. See
 # `docs/sole-contract.md` in imazen/zenanalyze.
-#
-# Declared as a crates.io VERSION, never a git rev: a registry dep and a git dep
-# are different Cargo sources, and two git deps at different revs are too —
-# either way a consumer ends up with two `Offer` types that don't interconvert.
-# Unreleased contract changes come in through the single `[patch.crates-io]`
-# below, which rewrites this entry and KEEPS unification.
-zenanalyze-api = { version = "0.1.0", optional = true, default-features = false }
-# zenanalyze rides `analyzer` unconditionally: it is what `classify_image_type_rgb8`
-# scans with when no offer was handed in, and what powers the dev/ extractors. A
-# direct dep like this is explicitly PERMITTED — a codec that needs features the
-# host didn't provide should re-analyse. The public boundary is still
-# zenanalyze-api-only, which is the rule that actually matters and is checkable by
-# reading the signatures.
-#
-# It used to be optional behind a second `analyzer-bundled` feature. That flag was
-# removed 2026-08-30: it bought "analyzer without zenanalyze", a configuration
-# nobody built, and its `#[cfg(not(analyzer-bundled))]` arms were dead code that CI
-# only compiled by accident. Feature permutations are where bugs hide.
-#
-# Historical note: this used to be a plain registry `0.1.0` pin that the library
-# named types from directly, and `--features analyzer` HAD NOT COMPILED since
-# `IndexedPaletteWidth` was replaced by `PaletteLog2Size` upstream — CI could
-# never enable the feature. Routing the classifier through the contract is what
-# fixed that; `analyzer` alone no longer depends on zenanalyze at all.
+zenanalyze-api = { version = "0.1.1", optional = true, default-features = false }
 zenanalyze = { version = "0.2.0", optional = true, features = ["api", "experimental"] }
 
 [dev-dependencies]
@@ -152,13 +124,13 @@ default = ["std", "fast-yuv", "pixel-types"]
 _dev = []
 # Enable std library. Required only for Encoder.encode_to_writer().
 # Without std, use slice-based decoder and Vec-based encoder APIs.
-std = ["thiserror/std", "whereat/std", "byteorder-lite/std"]
+std = ["thiserror/std", "whereat/std", "byteorder-lite/std", "linear-srgb/std"]
 # Type-safe pixel format support via the `rgb` crate.
 pixel-types = ["dep:rgb"]
 # imgref integration for Img<Vec<P>> / Img<&[P]> decode/encode.
 imgref = ["dep:imgref", "pixel-types"]
 # Enable AVX-512 autoversion variants (passthrough to archmage).
-avx512 = ["archmage/avx512"]
+avx512 = ["archmage/avx512", "linear-srgb/avx512"]
 # Test-only: cause the SIMD tier parity tests to PANIC if any token is
 # compile-time guaranteed (and therefore cannot be disabled at runtime).
 # Used in CI to ensure full tier coverage. Do NOT combine with
@@ -172,8 +144,8 @@ _benchmarks = []
 _corpus_tests = []
 # Debug mode selection for encoder (set MB_DEBUG=x,y env var to debug specific macroblock).
 mode_debug = ["std"]
-# Enable PNG/WebP deps for profiling binaries.
-_profiling = ["dep:png", "dep:webp"]
+# Profiling examples (`png`/`webp` come from dev-dependencies).
+_profiling = ["std"]
 # WASM profiling - minimal deps for wasm32 benchmarking.
 _wasm_profiling = ["std"]
 # Deprecated no-op: YUV conversion now always uses zenyuv.
@@ -188,40 +160,22 @@ fast-yuv = []
 # Expand ICC synthesis with the converter's bundled profile database. This
 # adds LZ4 decoding, not a CMS. HLG without a rendering target is refused.
 cms = ["zenpixels-convert/icc-db"]
-# Enable target_zensim closed-loop adaptive encoder.
-# Pulls in zensim for perceptual measurement; iteration loop encodes →
-# decodes → measures → adjusts global VP8 quality until it lands in
-# the target band. See `LossyConfig::with_target_zensim`.
-target-zensim = ["dep:zensim-a", "std"]
 # Content classification. The classifier reads feature values out of a
 # `zenanalyze_api::Offer` the caller hands in; when there is no offer, the
 # zero-argument entry points (`classify_image_type_rgb8`) run their own scan with
-# the bundled `zenanalyze`. Both deps ride this one flag — see the note on the
-# `zenanalyze` dependency above for why there is no second, provider-less variant.
-#
+# the bundled `zenanalyze`. Both deps ride this one flag.
 # The contract still governs the BOUNDARY: no `zenanalyze` type appears in any
-# public signature here, so a host on a different `zenanalyze` version can drive
-# `classify_image_type_from_offer` with its own pass.
+# public signature here.
 analyzer = ["dep:zenanalyze-api", "dep:zenanalyze"]
-# dev-only — enables runtime ablation toggles read from environment
-# variables for `dev/zensim_*.rs` measurement binaries. Production
-# builds should leave this off so the iteration hot path makes no
-# `std::env::var` calls. See `src/encoder/zensim_target.rs` for the
-# list of toggles.
-ablation = ["target-zensim"]
-# Private candidate binding for the existing phase-3 trace instrument.
-__zensim-research = ["ablation", "dep:zensim-candidate", "dep:zenpredict-serving"]
 # Expose advanced encoder tuning knobs (partition_limit, multi_pass_stats,
 # smooth_segment_map, sharp_yuv, cost_model). Gated because the default
 # public API surface keeps the codec's user contract minimal — Quality
 # + Method + a few SNS/filter knobs — and these axes are mostly for
-# corpus calibration sweeps and the picker training pipeline. Build
-# with `--features expert` for picker training, codec calibration, or
-# any harness varying these axes. Production codec consumers don't
-# need this.
+# corpus calibration sweeps and the picker training pipeline.
 __expert = []
-# Enable zennode pipeline node definitions
-# zennode = ["dep:zennode"]
+
+[package.metadata.docs.rs]
+features = ["std", "pixel-types", "imgref", "cms", "inventory", "analyzer"]
 
 [[example]]
 name = "sweep_validate"
@@ -290,35 +244,9 @@ name = "bitexact_diff"
 path = "dev/bitexact_diff.rs"
 required-features = ["__expert"]
 
-[[example]]
-name = "zensim_calibrate"
-path = "dev/zensim_calibrate.rs"
-required-features = ["target-zensim"]
-
-[[example]]
-name = "zensim_convergence_eval"
-path = "dev/zensim_convergence_eval.rs"
-required-features = ["target-zensim"]
-
-[[example]]
-name = "zensim_extended_eval"
-path = "dev/zensim_extended_eval.rs"
-required-features = ["target-zensim"]
-
-[[example]]
-name = "zensim_ab_quadrant_vs_segmap"
-path = "dev/zensim_ab_quadrant_vs_segmap.rs"
-required-features = ["target-zensim", "ablation"]
-
-[[example]]
-name = "zensim_ablation"
-path = "dev/zensim_ablation.rs"
-required-features = ["target-zensim", "ablation"]
-
-[[example]]
-name = "zensim_phase3_trace"
-path = "dev/zensim_phase3_trace.rs"
-required-features = ["target-zensim", "ablation"]
+# Deferred until `zensim 0.3.0` publishes to crates.io and `target-zensim` / `ablation` return:
+# zensim_calibrate, zensim_convergence_eval, zensim_extended_eval,
+# zensim_ab_quadrant_vs_segmap, zensim_ablation, zensim_phase3_trace (all under dev/).
 
 [[example]]
 name = "empirical_sweep"
@@ -418,27 +346,27 @@ name = "arm_profile"
 path = "dev/arm_profile.rs"
 required-features = ["_profiling"]
 
-[[bin]]
+[[example]]
 name = "zenwebp-encode"
-path = "src/bin/zenwebp_encode.rs"
+path = "dev/zenwebp_encode.rs"
 required-features = ["_profiling"]
 
-[[bin]]
+[[example]]
 name = "profile_encode"
 path = "benches/profile_encode.rs"
 required-features = ["_profiling"]
 
-[[bin]]
+[[example]]
 name = "profile_libwebp"
 path = "benches/profile_libwebp.rs"
 required-features = ["_profiling"]
 
-[[bin]]
+[[example]]
 name = "profile_decode"
 path = "benches/profile_decode.rs"
 required-features = ["_profiling"]
 
-[[bin]]
+[[example]]
 name = "profile_wasm"
 path = "benches/profile_wasm.rs"
 required-features = ["_wasm_profiling"]
@@ -506,15 +434,6 @@ name = "kernel_tiers"
 harness = false
 required-features = ["_dev"]
 
-# The zenanalyze-family contract additions this crate needs (`FeatureProvider`,
-# `Select::Names`) are on `main` but not yet on crates.io. One patch, at the
-# manifest root, rewrites BOTH registry entries above so everything in the graph
-# still resolves to a single source and the `Offer` types unify. Delete this
-# block once zenanalyze-api 0.1.1 / zenanalyze 0.2.x are published.
-[patch.crates-io]
-zenanalyze-api = { git = "https://github.com/imazen/zenanalyze", rev = "659e1b23156f5a19d3cc6aa244a680271a82c59b" }
-zenanalyze = { git = "https://github.com/imazen/zenanalyze", rev = "659e1b23156f5a19d3cc6aa244a680271a82c59b" }
-
 # Wide-corpus decoder parity sweep vs libwebp (rgba/rgb/nofancy/yuv/anim,
 # tolerance 0) over existing .webp files plus libwebp- and zenwebp-encoded
 # variants of PNG sources. See benchmarks/decode_parity_*.md.
@@ -542,7 +461,6 @@ harness = false
 [[example]]
 name = "rd_multimetric"
 path = "dev/rd_multimetric.rs"
-required-features = ["target-zensim"]
 
 [[bench]]
 name = "streaming_zenbench"

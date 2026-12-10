@@ -1,5 +1,5 @@
 # zenwebp public API — doc(hidden) items and excluded-feature surface
-# excluded features: __expert,__zensim-research,_benchmarks,_corpus_tests,_dev,_profiling,_wasm_profiling
+# excluded features: __expert,_benchmarks,_corpus_tests,_dev,_profiling,_wasm_profiling
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -10,30 +10,30 @@
 ## summary
 #
 #   pub modules                                33
-#   pub types (struct/enum/trait/alias)        80
+#   pub types (struct/enum/trait/alias)        77
 #   pub consts/statics                         75
-#   free functions                            174
-#   inherent methods                          247
-#   struct fields                             313
+#   free functions                            171
+#   inherent methods                          243
+#   struct fields                             289
 #   enum variants                             100
 #   re-exports                                  5
-#   trait roster entries (type × trait)       143
-#   auto-trait-complete types                  33
+#   trait roster entries (type × trait)       137
+#   auto-trait-complete types                  32
 #
 # per-module pub lines:
-#   (root)                           80
+#   (root)                           70
 #   __expert                          5
 #   __test_helpers                   32
 #   common                           65
 #   decoder                          33
 #   detect                            1
-#   encoder                         697
+#   encoder                         673
 #   heuristics                        2
 #   mux                               7
 #   sweep                           100
 #   zencodec                          5
 
-## items (914 lines)
+## items (883 lines)
 
 #[non_exhaustive] pub enum SharpYuvSetting [also: encoder, encoder::config]
 #[non_exhaustive] pub enum encoder::cost::ImageContentType [also: encoder::cost::classifier]
@@ -393,10 +393,6 @@ pub fn encoder::vp8l::transforms::apply_simple_predictor(&mut [u32], usize, usiz
 pub fn encoder::vp8l::transforms::apply_subtract_green(&mut [u32])
 pub fn encoder::vp8l::transforms::bundle_color_map(&[u32], usize, u8) -> alloc::vec::Vec<u32>
 pub fn encoder::vp8l::transforms::palette_xbits(usize) -> u8
-pub fn encoder::zensim_target::AblationToggles::clone(&self) -> encoder::zensim_target::AblationToggles
-pub fn encoder::zensim_target::AblationToggles::default() -> encoder::zensim_target::AblationToggles
-pub fn encoder::zensim_target::AblationToggles::eq(&self, &encoder::zensim_target::AblationToggles) -> bool
-pub fn encoder::zensim_target::AblationToggles::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn encoder::zensim_target::ZensimEncodeMetrics::clone(&self) -> encoder::zensim_target::ZensimEncodeMetrics
 pub fn encoder::zensim_target::ZensimEncodeMetrics::eq(&self, &encoder::zensim_target::ZensimEncodeMetrics) -> bool
 pub fn encoder::zensim_target::ZensimEncodeMetrics::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
@@ -410,7 +406,6 @@ pub fn encoder::zensim_target::ZensimTarget::with_max_overshoot(self, core::opti
 pub fn encoder::zensim_target::ZensimTarget::with_max_passes(self, u8) -> Self
 pub fn encoder::zensim_target::ZensimTarget::with_max_undershoot(self, core::option::Option<f32>) -> Self
 pub fn encoder::zensim_target::ZensimTarget::with_max_undershoot_ship(self, core::option::Option<f32>) -> Self
-pub fn encoder::zensim_target::set_toggles(encoder::zensim_target::AblationToggles)
 pub fn heuristics::estimate_animation_encode(u32, u32, u32, &encoder::config::EncoderConfig) -> heuristics::EncodeEstimate
 pub fn heuristics::estimate_encode(u32, u32, u8, &encoder::config::EncoderConfig) -> heuristics::EncodeEstimate
 pub fn mux::AnimationEncoder::add_frame(&mut self, &[u8], PixelLayout, u32, &encoder::config::EncoderConfig) -> mux::MuxResult<()>
@@ -420,7 +415,6 @@ pub fn mux::AnimationEncoder::add_frame_with_pulse(&mut self, &[u8], PixelLayout
 pub fn mux::BlendMethod::assert_fields_are_eq(&self)
 pub fn mux::DisposeMethod::assert_fields_are_eq(&self)
 pub fn mux::MuxOptions::assert_fields_are_eq(&self)
-pub fn set_ablation_toggles(encoder::zensim_target::AblationToggles) [also: encoder]
 pub fn sweep::DroppedAxis::clone(&self) -> sweep::DroppedAxis
 pub fn sweep::DroppedAxis::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn sweep::LosslessAxes::clone(&self) -> sweep::LosslessAxes
@@ -502,7 +496,6 @@ pub mod encoder::vp8l
 pub mod encoder::vp8l::transforms
 pub mod encoder::zensim_target
 pub mod sweep
-pub struct AblationToggles [also: encoder, encoder::zensim_target]
 pub struct common::types::Frame
 pub struct encoder::Vp8lConfig [also: encoder::vp8l]
 pub struct encoder::Vp8lQuality [also: encoder::vp8l]
@@ -536,14 +529,6 @@ pub use SharpYuvSetting
 pub use encoder::InternalParams
 pub use encoder::SharpYuvSetting
 pub use encoder::alpha_expert::alpha_levels_for_quality
-pub AblationToggles::disable_phase3: bool
-pub AblationToggles::naive_starting_q: bool
-pub AblationToggles::no_multi_pass_stats: bool
-pub AblationToggles::no_secant: bool
-pub AblationToggles::phase3_fine_gap: core::option::Option<f32>
-pub AblationToggles::pre_phase2_anchors: bool
-pub AblationToggles::trace_phase3: bool
-pub AblationToggles::use_quadrant_proxy: bool
 pub EncoderConfig::Lossless(encoder::config::LosslessConfig)
 pub EncoderConfig::Lossy(encoder::config::LossyConfig)
 pub InternalParams::cost_model: core::option::Option<CostModel>
@@ -633,14 +618,6 @@ pub decoder::LumaMode::DC = 0
 pub decoder::LumaMode::H = 2
 pub decoder::LumaMode::TM = 3
 pub decoder::LumaMode::V = 1
-pub encoder::AblationToggles::disable_phase3: bool
-pub encoder::AblationToggles::naive_starting_q: bool
-pub encoder::AblationToggles::no_multi_pass_stats: bool
-pub encoder::AblationToggles::no_secant: bool
-pub encoder::AblationToggles::phase3_fine_gap: core::option::Option<f32>
-pub encoder::AblationToggles::pre_phase2_anchors: bool
-pub encoder::AblationToggles::trace_phase3: bool
-pub encoder::AblationToggles::use_quadrant_proxy: bool
 pub encoder::EncoderConfig::Lossless(encoder::config::LosslessConfig)
 pub encoder::EncoderConfig::Lossy(encoder::config::LossyConfig)
 pub encoder::InternalParams::cost_model: core::option::Option<CostModel>
@@ -887,14 +864,6 @@ pub encoder::vp8l::transforms::TransformType::ColorIndexing = 3
 pub encoder::vp8l::transforms::TransformType::CrossColor = 1
 pub encoder::vp8l::transforms::TransformType::Predictor = 0
 pub encoder::vp8l::transforms::TransformType::SubtractGreen = 2
-pub encoder::zensim_target::AblationToggles::disable_phase3: bool
-pub encoder::zensim_target::AblationToggles::naive_starting_q: bool
-pub encoder::zensim_target::AblationToggles::no_multi_pass_stats: bool
-pub encoder::zensim_target::AblationToggles::no_secant: bool
-pub encoder::zensim_target::AblationToggles::phase3_fine_gap: core::option::Option<f32>
-pub encoder::zensim_target::AblationToggles::pre_phase2_anchors: bool
-pub encoder::zensim_target::AblationToggles::trace_phase3: bool
-pub encoder::zensim_target::AblationToggles::use_quadrant_proxy: bool
 pub encoder::zensim_target::ZensimEncodeMetrics::achieved_score: f32
 pub encoder::zensim_target::ZensimEncodeMetrics::bytes: usize
 pub encoder::zensim_target::ZensimEncodeMetrics::passes_used: u8
@@ -950,7 +919,7 @@ pub sweep::SweepPlan::q_coarsenings: u32
 pub sweep::SweepVariant::Lossless(sweep::LosslessVariant)
 pub sweep::SweepVariant::Lossy(sweep::LossyVariant)
 
-## trait impls (53 types)
+## trait impls (52 types)
 
 CostModel: TrivialClone
 ImageMetadata<'a>: TrivialClone
@@ -985,7 +954,6 @@ encoder::quantize::VP8Matrix: Clone, Debug, Default
 encoder::vp8l::transforms::CrossColorMultipliers: Clone, Copy, Debug, Default, TrivialClone
 encoder::vp8l::transforms::PredictorMode: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
 encoder::vp8l::transforms::TransformType: Clone, Copy, Debug, Eq, PartialEq, TrivialClone
-encoder::zensim_target::AblationToggles: Clone, Copy, Debug, Default, PartialEq, TrivialClone
 encoder::zensim_target::ZensimEncodeMetrics: Clone, Copy, Debug, PartialEq, TrivialClone
 encoder::zensim_target::ZensimTarget: Clone, Copy, Debug, Default, From<f32>, PartialEq, TrivialClone
 heuristics::DecodeEstimate: TrivialClone
@@ -1008,4 +976,4 @@ sweep::SweepVariant: Clone, Debug
 
 ## auto traits
 
-33 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+32 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

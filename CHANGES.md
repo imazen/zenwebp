@@ -1,45 +1,6 @@
-# Release Notes
+# Release Notes (Historical: 0.1.0–0.4.5)
 
-### [Unreleased]
-
-#### Animation timing and admission
-- Exact rational zencodec durations either fit WebP's 24-bit millisecond field
-  or reject before acceptance through `push_frame_exact`; ordinary timed pushes
-  keep cumulative quantization and report the encoded duration. Zero stays zero.
-  Public native timestamp arguments and frame fields retain u32. Checked wider
-  arithmetic rejects a timeline beyond u32::MAX milliseconds instead of
-  wrapping or saturating. The shared encoder keeps its existing u32 cap.
-- Explicit animation finalization preserves a single frame's ANIM/ANMF timing
-  and total play count. Oversized loop counts and nonmonotonic timestamps reject.
-- Animation jobs preserve ICC/EXIF/XMP, share still-image CICP-to-ICC emission,
-  enforce frame/dimension limits, and pass job/per-call cancellation into native
-  encoding. Native animation admission checks buffer lengths and frame regions
-  before changing pending-frame state.
-- Borrowed and owned animation decode frames retain ICC color context and
-  descriptors. Wide-gamut U8 animations can be reencoded without relabeling
-  samples; unsupported float, narrow-range, and premultiplied input rejects.
-- Decode cancellation reaches VP8, VP8L, and ALPH kernels. A failed frame
-  poisons the native animation decoder until reset. Skipped frames count
-  toward limits. Encode admission includes retained-frame memory.
-- Animation encoding still buffers compressed frames until RIFF assembly;
-  it does not offer streaming writes to a nonseekable sink.
-
-#### Targeting (2026-09-08)
-- `target-zensim`: measure one-pass encodes, enforce their strict undershoot
-  limit, count only completed full encodes, and report `targets_met` from the
-  actual ship band. Candidate selection respects strict floors before the ship
-  band. Best-effort overshoots and misses may return `Ok` with this flag false.
-- Accept finite negative target scores without clamping the score scale.
-- Hidden `__zensim-research` binds an exact complete Rust bake to the existing
-  scalar/segment targeting loop and phase-3 trace driver. Cached binned maps,
-  neutral controls, actual segment quantizers and independently checked output
-  artifacts are experimental; this does not replace the calibrated legacy
-  scorer or the separate recompress Profile A workspace. See
-  `docs/zensim-candidate-binding-2026-09-08.md`.
-
-#### Packaging
-- Fixed `include` list: `LICENSE-AGPL3` and `LICENSE-COMMERCIAL` were missing from the published tarball (typo `LICENSE-AGPL` did not match the actual filename). Both license files now ship correctly.
-- `zenwebp-recompress`: added `exclude` list to drop `benchmarks/`, `docs/`, `scripts/`, `tests/`, and `DESIGN.md` from the published tarball.
+> For `0.4.6` and `0.5.0+` release notes, see [CHANGELOG.md](CHANGELOG.md).
 
 ### Version 0.4.5 (2026-05-02)
 

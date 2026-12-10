@@ -47,6 +47,7 @@ env:
 
 jobs:
   test:
+    if: github.repository_owner == 'imazen'
     name: recompress (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
