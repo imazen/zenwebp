@@ -57,15 +57,22 @@ any results file you commit — `git rev-parse HEAD`).
 git clone https://github.com/imazen/zenwebp && cd zenwebp
 git checkout <full-commit-sha>          # the commit the numbers came from
 
-# Decode throughput, zenwebp vs libwebp (14-image corpus, lossy Q75 m4):
+# Full apples-to-apples speed suite vs C libwebp 1.6.0 (webpx):
+# lossy/lossless decode (_into + alloc) & lossy/lossless encode (m0/2/4/5/6)
+cargo bench --bench vs_libwebp_zenbench -- --format=llm --rounds=12
+
+# Multi-metric lossy RD sweep (fast-ssim2, butteraugli, zensim-a) & lossless sweep:
+cargo run --release --features target-zensim --example rd_multimetric -- \
+  --mode lossy --corpus <png_dir> --methods 0,2,4,5,6 \
+  --qs 10,25,35,50,65,75,85,90,95 --out lossy.tsv
+cargo run --release --features target-zensim --example rd_multimetric -- \
+  --mode lossless --corpus <png_dir> --methods 0,1,2,4,5,6 --q 75 --out lossless.tsv
+
+# Focused legacy harnesses:
 cargo bench --bench decode_compare
-
-# Lossless decode throughput:
 cargo bench --bench decode_lossless_compare
-
-# Encode speed vs libwebp:
 cargo bench --bench encode_vs_libwebp
-cargo bench --bench encode_benchmark
+cargo bench --bench streaming_zenbench
 ```
 
 Do **not** prefix with `RUSTFLAGS="-C target-cpu=native"`. The corpus is fetched

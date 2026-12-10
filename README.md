@@ -432,61 +432,75 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 
 ## Performance
 
-Benchmarks compare against libwebp (C reference) with runtime SIMD dispatch (no
-`-C target-cpu=native` — that is what ships to users). Full methodology, harnesses,
-competitor pinning, and result files are under
-[`benchmarks/`](https://github.com/imazen/zenwebp/tree/main/benchmarks) and
-[`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md).
+Benchmarks compare `zenwebp 0.5.0` against C `libwebp 1.6.0` (via `webpx 0.4.1`)
+using **shipped runtime SIMD dispatch** (no `-C target-cpu=native`), single-threaded
+on both sides, with 0-bit pixel-exact verification. Full tables, methodology, and
+reproduction commands are in
+[`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md)
+and [`benchmarks/vs_libwebp_2026-12-10.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-10.md).
 
 ### Lossy decoder
 
 **Bit-exact with libwebp** — 0 pixel diffs on 12,825 scraped WebP files and 218
-conformance files. The v2 streaming decoder (`src/decoder/vp8v2/`) is the default
-path, byte-identical to v1 on all conformance + roundtrip tests.
+conformance files, and **faster than C `libwebp 1.6.0` on 14/14 images**
+(`decode_rgba_into` vs `WebPDecodeRGBAInto`, identical Q75 m4 WebP bytes):
 
-Tested across 14 images (CLIC2025 photos, screenshots, CID22):
+| Content | `zenwebp` vs `libwebp 1.6.0` |
+|---------|------------------------------|
+| Screenshots (1K–4K, 5 images) | **0.85–0.91x** (**9–15% faster**) |
+| Photos (CLIC2025 2K, 5 images) | **0.85–0.89x** (**11–15% faster**) |
+| Small photos (512–576px, 4 images) | **0.87–0.94x** (**6–13% faster**) |
 
-| Content | zenwebp vs libwebp (C) |
-|---------|------------------------|
-| Photos (CLIC2025, 2K) | 1.09–1.12x |
-| Screenshots (1K–4K) | 1.06–1.14x |
-| Small photos (512–576px) | 1.10–1.15x |
-
-Streaming via zencodec's `StreamingDecode` trait yields 16-row
-RGB strips — the full decoded image never needs to exist in memory:
+Direct-to-sink `push_decoder` (both VP8 and VP8L) and `StreamingDecode` emit
+16-row strips straight into caller/sink slabs — the full decoded frame never
+needs to exist in memory (plus zero-copy planar `YUV420` decode/encode and
+bandwise `RowEncoder` via `zencodec`):
 
 | Decode mode | Peak memory (2940×1912) |
 |-------------|-------------------------|
-| `StreamingDecode::next_batch()` | 1.5 MB |
+| Streaming / `push_decoder` | 1.5 MB |
 | `decode_rgb()` (full frame) | 35 MB |
 | libwebp `WebPDecodeRGB` | 34 MB |
 
 ### Lossless decoder
 
-| Content | zenwebp vs libwebp (C) |
-|---------|------------------------|
-| Photos (512px) | at parity or faster |
-| Screenshots (2K) | 1.23–1.31x |
+**Bit-exact with libwebp** and **faster than C `libwebp 1.6.0` on 6/6 images**
+(`decode_rgba_into` vs `WebPDecodeRGBAInto`, identical lossless m4 bytes):
+
+| Content | `zenwebp` vs `libwebp 1.6.0` |
+|---------|------------------------------|
+| Photos (512² – 2K) | **0.65–0.96x** (**4–35% faster**) |
+| Screenshots (1K–4K) | **0.81–0.90x** (**10–19% faster**) |
 
 ### Lossy encoder
 
-| Method | Speed vs libwebp | Size vs libwebp |
-|--------|------------------|-----------------|
-| m4 (default) | 1.35x | 1.01x |
-| m5 | 1.34x | 1.0002x |
-| m6 (best) | 1.32x | 1.002x |
+`zenwebp` beats `libwebp 1.6.0` in rate-distortion across **three independent
+perceptual metrics** (`fast-ssim2`, `butteraugli` 3-norm, `zensim-a`; BD-rate
+ratio across `q ∈ {10..95}`, `< 1.000` = smaller at equal quality; 41 CID22-512
+photos / 5 CLIC2025 2K photos / 10 `gb82-sc` screenshots):
 
-File sizes within 0.02% of libwebp at method 5.
+| Method | Speed vs `libwebp` | `fast-ssim2` BD-rate | `butteraugli` 3-norm | `zensim-a` BD-rate |
+|--------|--------------------|----------------------|----------------------|--------------------|
+| `m0` | 1.78–1.91x | **0.903–0.976** (-2–10%) | **0.865–0.924** (-8–14%) | **0.900–0.972** (-3–10%) |
+| `m2` | **1.03–1.04x** | 1.016–1.042 (+2–4%) | **0.996**–1.005 | **1.000**–1.034 |
+| `m4` (default) | **1.12–1.15x** | **0.984–0.997** (-0.3–1.6%) | **0.995–1.000** | **0.992–0.998** |
+| `m5` | **1.11–1.15x** | **0.977–0.989** (-1.1–2.4%) | **0.974–0.989** (-1.1–2.6%) | **0.977–0.989** (-1.1–2.3%) |
+| `m6` (best) | 1.32–1.43x | **0.981–0.990** (-1.0–1.9%) | **0.976–0.996** (-0.4–2.4%) | **0.987–0.993** (-0.7–1.3%) |
+
+`m5` is a strong quality/speed sweet spot: within `11–15%` of `libwebp m5` wall
+time while saving `1.1–2.6%` across all three metrics (and matching `libwebp m6`
+on screenshots at lower encode cost).
 
 ### Lossless encoder
 
-| Method | Speed vs libwebp | Size vs libwebp |
-|--------|------------------|-----------------|
-| m2–m4 | 1.03x (near parity) | 1.00–1.01x |
-| m6 | 2.6x faster | 1.01x |
+62/62 images verified 0-bit pixel-exact through both `zenwebp` and `libwebp`
+decoders (`q75`, `exact=true`):
 
-24/24 pixel-exact lossless roundtrips verified. At the same quality setting,
-zenwebp produces files within 1–5% of libwebp's size with comparable visual quality.
+| Method | Speed vs `libwebp` | Size: photos (CID22 / CLIC) | Size: screens (`gb82-sc` / Web RGBA) |
+|--------|--------------------|-----------------------------|--------------------------------------|
+| `m0` (fast) | **0.83x** (photo) / 1.24x (screen) | **0.978–0.984** (-1.6–2.2%) | **0.482–0.622** (**-38% to -52%**) |
+| `m2–m4` | 1.22–2.14x | **1.000** (parity) | 1.000–1.019 |
+| `m5–m6` | 1.20–1.72x | **0.973–1.000** (parity to -2.7%) | **0.998–1.001** (parity) |
 <!-- crates.io:skip-end -->
 
 ## no_std support

@@ -539,6 +539,15 @@ path = "dev/decode_parity_dump.rs"
 name = "animation_contract_perf"
 harness = false
 
+[[example]]
+name = "rd_multimetric"
+path = "dev/rd_multimetric.rs"
+required-features = ["target-zensim"]
+
 [[bench]]
 name = "streaming_zenbench"
+harness = false
+
+[[bench]]
+name = "vs_libwebp_zenbench"
 harness = false
