@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1028 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 966 lines (1170 hidden + 258 excluded-feature)
+# files: zenwebp.txt 1034 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 967 lines (1171 hidden + 258 excluded-feature)
 
 ## summary
 #
@@ -14,7 +14,7 @@
 #   pub types (struct/enum/trait/alias)        85
 #   pub consts/statics                         28
 #   free functions                             78
-#   inherent methods                          298
+#   inherent methods                          304
 #   struct fields                             280
 #   enum variants                             197
 #   re-exports                                 18
@@ -23,8 +23,8 @@
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          343
-#   decoder                          95
+#   (root)                          347
+#   decoder                          97
 #   detect                           25
 #   encoder                         290
 #   heuristics                       14
@@ -34,7 +34,7 @@
 #   pixel                            11
 #   zencodec                         53
 
-## items (954 lines)
+## items (960 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -189,6 +189,8 @@ pub decoder::YuvPlanes::v: alloc::vec::Vec<u8>
 pub decoder::YuvPlanes::y: alloc::vec::Vec<u8>
 pub decoder::YuvPlanes::y_height: u32
 pub decoder::YuvPlanes::y_width: u32
+pub fn decoder::YuvPlanes::as_planar_view(&self) -> core::result::Result<zenpixels::planar::PlanarView<'_>, whereat::at::At<zenpixels::pixel_ops::BufferError>>
+pub fn decoder::YuvPlanes::into_planar_buf(self) -> core::result::Result<zenpixels::planar::PlanarBuf, whereat::at::At<zenpixels::pixel_ops::BufferError>>
 pub fn decoder::decode_argb(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)> [also: oneshot]
 pub fn decoder::decode_argb_into(&[u8], &mut [u8], u32) -> DecodeResult<(u32, u32)> [also: oneshot]
 pub fn decoder::decode_argb_premultiplied(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)> [also: oneshot]
@@ -480,7 +482,9 @@ pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec:
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossy(&'a config::LossyConfig, &'a [u8], PixelLayout, u32, u32) -> Self
+pub fn EncodeRequest<'a>::lossy_planar(&'a config::LossyConfig, zenpixels::planar::PlanarView<'a>) -> Self
 pub fn EncodeRequest<'a>::new(&'a config::EncoderConfig, &'a [u8], PixelLayout, u32, u32) -> Self
+pub fn EncodeRequest<'a>::with_byte_stride(self, usize) -> Self
 pub fn EncodeRequest<'a>::with_exif(self, &'a [u8]) -> Self
 pub fn EncodeRequest<'a>::with_icc_profile(self, &'a [u8]) -> Self
 pub fn EncodeRequest<'a>::with_metadata(self, ImageMetadata<'a>) -> Self
@@ -900,7 +904,9 @@ pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec:
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossy(&'a config::LossyConfig, &'a [u8], PixelLayout, u32, u32) -> Self
+pub fn EncodeRequest<'a>::lossy_planar(&'a config::LossyConfig, zenpixels::planar::PlanarView<'a>) -> Self
 pub fn EncodeRequest<'a>::new(&'a config::EncoderConfig, &'a [u8], PixelLayout, u32, u32) -> Self
+pub fn EncodeRequest<'a>::with_byte_stride(self, usize) -> Self
 pub fn EncodeRequest<'a>::with_exif(self, &'a [u8]) -> Self
 pub fn EncodeRequest<'a>::with_icc_profile(self, &'a [u8]) -> Self
 pub fn EncodeRequest<'a>::with_metadata(self, ImageMetadata<'a>) -> Self

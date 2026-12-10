@@ -697,13 +697,13 @@ fn encode_frame_data(
     progress: &dyn EncodeProgress,
 ) -> Result<EncodedFrame, whereat::At<MuxError>> {
     let mut bitstream = Vec::new();
-    let stride = width as usize;
+    let stride_bytes = width as usize * color.bytes_per_pixel();
     // Same content-based gate as the still-image path: an opaque RGBA/BGRA
     // frame carries no ALPH chunk (#78 — the animation path used to emit a
     // redundant all-255 ALPH for every opaque alpha-layout frame).
     let lossy_with_alpha = params.use_lossy
         && color.has_alpha()
-        && !alpha_is_opaque(pixels, width, height, stride, color);
+        && !alpha_is_opaque(pixels, width, height, stride_bytes, color);
     if params.use_lossy {
         // `EncodeError` → `MuxError`, preserving the whereat trace from the
         // encoder so a frame-encode failure keeps its source location.
@@ -712,7 +712,7 @@ fn encode_frame_data(
             pixels,
             width,
             height,
-            stride,
+            stride_bytes,
             color,
             params,
             stop,
@@ -728,7 +728,7 @@ fn encode_frame_data(
                 pixels,
                 width,
                 height,
-                stride,
+                stride_bytes,
                 color,
                 params.alpha_quality,
                 params.alpha_effort.unwrap_or(params.method),
@@ -755,7 +755,7 @@ fn encode_frame_data(
             pixels,
             width,
             height,
-            stride,
+            stride_bytes,
             color,
             params.clone(),
             stop,

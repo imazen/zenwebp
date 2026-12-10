@@ -279,15 +279,11 @@ pub(crate) fn get_alpha_predictor_from_alpha(
     }
 }
 
-/// Unfilter `alpha_chunk.data` in-place and scatter into the alpha byte of a
-/// strided 4-bpp output buffer (`alpha_offset` is 3 for RGBA/BGRA, 0 for ARGB).
-pub(crate) fn apply_alpha_to_strided_output(
+/// Unfilter `alpha_chunk.data` in-place (width × height bytes).
+pub(crate) fn unfilter_alpha_chunk_inplace(
     alpha_chunk: &mut AlphaChunk,
     width: usize,
     height: usize,
-    output: &mut [u8],
-    dst_stride: usize,
-    alpha_offset: usize,
 ) {
     if width == 0 || height == 0 {
         return;
@@ -335,6 +331,23 @@ pub(crate) fn apply_alpha_to_strided_output(
             }
         }
     }
+}
+
+/// Unfilter `alpha_chunk.data` in-place and scatter into the alpha byte of a
+/// strided 4-bpp output buffer (`alpha_offset` is 3 for RGBA/BGRA, 0 for ARGB).
+pub(crate) fn apply_alpha_to_strided_output(
+    alpha_chunk: &mut AlphaChunk,
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    unfilter_alpha_chunk_inplace(alpha_chunk, width, height);
+    let data = &alpha_chunk.data[..width * height];
 
     for y in 0..height {
         let src_row = &data[y * width..(y + 1) * width];

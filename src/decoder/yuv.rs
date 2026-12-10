@@ -448,6 +448,15 @@ pub(crate) fn convert_image_y<const BPP: usize>(
     height: u16,
     stride: usize,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    convert_image_y_strided_bytes::<BPP>(image_data, width, height, stride * BPP)
+}
+
+pub(crate) fn convert_image_y_strided_bytes<const BPP: usize>(
+    image_data: &[u8],
+    width: u16,
+    height: u16,
+    stride_bytes: usize,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     // L8/La8 sRGB-grayscale → libwebp-parity YUV via a const LUT.
     //
     // Per-pixel gray-to-Y for libwebp's kWebpMatrix is a function of
@@ -476,7 +485,7 @@ pub(crate) fn convert_image_y<const BPP: usize>(
     // pair (the gray byte); the alpha byte is handled separately by
     // the encoder's alpha-plane path.
     for y in 0..height {
-        let src_row = &image_data[y * stride * BPP..y * stride * BPP + width * BPP];
+        let src_row = &image_data[y * stride_bytes..y * stride_bytes + width * BPP];
         for x in 0..width {
             y_bytes[y * luma_width + x] = KWEBP_GRAY_TO_Y[src_row[x * BPP] as usize];
         }
@@ -497,6 +506,26 @@ pub(crate) fn convert_image_y<const BPP: usize>(
     }
 
     (y_bytes, u_bytes, v_bytes)
+}
+
+/// Convert a horizontal band of L8 (`BPP = 1`) or La8 (`BPP = 2`) rows directly
+/// into MB-aligned `y_bytes` starting at `y_row_offset`.
+pub(crate) fn convert_gray_rows_into_y_band<const BPP: usize>(
+    src: &[u8],
+    src_stride_bytes: usize,
+    width: usize,
+    band_h: usize,
+    y_row_offset: usize,
+    y_bytes: &mut [u8],
+    luma_width: usize,
+) {
+    for r in 0..band_h {
+        let src_row = &src[r * src_stride_bytes..r * src_stride_bytes + width * BPP];
+        let dst_row = &mut y_bytes[(y_row_offset + r) * luma_width..][..width];
+        for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<BPP>().0) {
+            *dst = KWEBP_GRAY_TO_Y[px[0] as usize];
+        }
+    }
 }
 
 // values come from libwebp
@@ -597,6 +626,7 @@ fn gamma_downsample_uv_2_weighted(p1: &[u8], p2: &[u8], a1: u32, a2: u32) -> (u8
 
 /// Convert image to YUV420 using sharp (iterative) chroma downsampling
 /// with an explicit [`SharpYuvConfig`](zenyuv::SharpYuvConfig).
+#[allow(dead_code)]
 pub(crate) fn convert_image_sharp_yuv_with_config(
     image_data: &[u8],
     color: crate::encoder::PixelLayout,
@@ -609,13 +639,42 @@ pub(crate) fn convert_image_sharp_yuv_with_config(
     alloc::vec::Vec<u8>,
     alloc::vec::Vec<u8>,
 ) {
+    convert_image_sharp_yuv_with_config_strided_bytes(
+        image_data,
+        color,
+        width,
+        height,
+        stride * color.bytes_per_pixel(),
+        false,
+        config,
+    )
+}
+
+/// Byte-stride variant of [`convert_image_sharp_yuv_with_config`].
+pub(crate) fn convert_image_sharp_yuv_with_config_strided_bytes(
+    image_data: &[u8],
+    color: crate::encoder::PixelLayout,
+    width: u16,
+    height: u16,
+    stride_bytes: usize,
+    force_opaque: bool,
+    config: zenyuv::SharpYuvConfig,
+) -> (
+    alloc::vec::Vec<u8>,
+    alloc::vec::Vec<u8>,
+    alloc::vec::Vec<u8>,
+) {
     use crate::encoder::PixelLayout;
 
     // Sharp YUV only applies to RGB/RGBA/BGR/BGRA inputs (chroma subsampling matters).
     // For grayscale, fall back to standard conversion.
     match color {
-        PixelLayout::L8 => return convert_image_y::<1>(image_data, width, height, stride),
-        PixelLayout::La8 => return convert_image_y::<2>(image_data, width, height, stride),
+        PixelLayout::L8 => {
+            return convert_image_y_strided_bytes::<1>(image_data, width, height, stride_bytes);
+        }
+        PixelLayout::La8 => {
+            return convert_image_y_strided_bytes::<2>(image_data, width, height, stride_bytes);
+        }
         PixelLayout::Yuv420 => {
             unreachable!("sharp YUV should not be called with Yuv420 input");
         }
@@ -630,7 +689,8 @@ pub(crate) fn convert_image_sharp_yuv_with_config(
         color,
         width,
         height,
-        stride,
+        stride_bytes,
+        force_opaque,
         YuvEncodeMode::SharpWith(config),
         // Sharp does its own iterative chroma refinement on top of a tuned base.
         ChromaPrec::TunedByteRound,
@@ -651,15 +711,102 @@ pub(crate) fn convert_image_yuv_fast(
     stride: usize,
     prec: ChromaPrec,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    convert_image_yuv_fast_strided_bytes(
+        image_data,
+        color,
+        width,
+        height,
+        stride * color.bytes_per_pixel(),
+        false,
+        prec,
+    )
+}
+
+/// Byte-stride variant of [`convert_image_yuv_fast`].
+pub(crate) fn convert_image_yuv_fast_strided_bytes(
+    image_data: &[u8],
+    color: crate::encoder::PixelLayout,
+    width: u16,
+    height: u16,
+    stride_bytes: usize,
+    force_opaque: bool,
+    prec: ChromaPrec,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     zenyuv_encode_planes(
         image_data,
         color,
         width,
         height,
-        stride,
+        stride_bytes,
+        force_opaque,
         YuvEncodeMode::Box,
         prec,
     )
+}
+
+/// Pack `h` strided rows of `Rgb8`/`Bgr8`/`Rgba8`/`Bgra8` into a tightly-packed
+/// `w * h * 3` RGB slice using SIMD kernels.
+pub(crate) fn pack_layout_rows_to_rgb(
+    src: &[u8],
+    color: crate::encoder::PixelLayout,
+    w: usize,
+    h: usize,
+    src_stride_bytes: usize,
+    dst_rgb: &mut [u8],
+) {
+    use crate::encoder::PixelLayout;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let tight_rgb_stride = w * 3;
+    debug_assert_eq!(dst_rgb.len(), tight_rgb_stride * h);
+    match color {
+        PixelLayout::Rgb8 => {
+            if src_stride_bytes == tight_rgb_stride {
+                dst_rgb.copy_from_slice(&src[..tight_rgb_stride * h]);
+            } else {
+                for y in 0..h {
+                    dst_rgb[y * tight_rgb_stride..(y + 1) * tight_rgb_stride].copy_from_slice(
+                        &src[y * src_stride_bytes..y * src_stride_bytes + tight_rgb_stride],
+                    );
+                }
+            }
+        }
+        PixelLayout::Bgr8 => {
+            crate::packed_pixels::bgr_to_rgb_strided(
+                src,
+                dst_rgb,
+                w,
+                h,
+                src_stride_bytes,
+                tight_rgb_stride,
+            )
+            .expect("validated sizes");
+        }
+        PixelLayout::Rgba8 => {
+            crate::packed_pixels::rgba_to_rgb_strided(
+                src,
+                dst_rgb,
+                w,
+                h,
+                src_stride_bytes,
+                tight_rgb_stride,
+            )
+            .expect("validated sizes");
+        }
+        PixelLayout::Bgra8 => {
+            crate::packed_pixels::bgra_to_rgb_strided(
+                src,
+                dst_rgb,
+                w,
+                h,
+                src_stride_bytes,
+                tight_rgb_stride,
+            )
+            .expect("validated sizes");
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Return a tightly-packed RGB buffer (`width * height * 3` bytes). Uses garb's
@@ -683,50 +830,7 @@ fn to_tight_rgb<'a>(
     }
 
     let mut rgb = alloc::vec![0u8; w * h * 3];
-    match color {
-        PixelLayout::Rgb8 => {
-            // Strided RGB → tight RGB: row copies.
-            for y in 0..h {
-                rgb[y * tight_rgb_stride..(y + 1) * tight_rgb_stride].copy_from_slice(
-                    &src[y * src_stride_bytes..y * src_stride_bytes + tight_rgb_stride],
-                );
-            }
-        }
-        PixelLayout::Bgr8 => {
-            crate::packed_pixels::bgr_to_rgb_strided(
-                src,
-                &mut rgb,
-                w,
-                h,
-                src_stride_bytes,
-                tight_rgb_stride,
-            )
-            .expect("validated sizes");
-        }
-        PixelLayout::Rgba8 => {
-            crate::packed_pixels::rgba_to_rgb_strided(
-                src,
-                &mut rgb,
-                w,
-                h,
-                src_stride_bytes,
-                tight_rgb_stride,
-            )
-            .expect("validated sizes");
-        }
-        PixelLayout::Bgra8 => {
-            crate::packed_pixels::bgra_to_rgb_strided(
-                src,
-                &mut rgb,
-                w,
-                h,
-                src_stride_bytes,
-                tight_rgb_stride,
-            )
-            .expect("validated sizes");
-        }
-        _ => unreachable!(),
-    }
+    pack_layout_rows_to_rgb(src, color, w, h, src_stride_bytes, &mut rgb);
     Cow::Owned(rgb)
 }
 
@@ -792,12 +896,14 @@ enum YuvEncodeMode {
 ///   vertical padding needs a copy.
 /// - For [`YuvEncodeMode::Box`], overwrites zenyuv's linear-averaged chroma with
 ///   our gamma-corrected scalar computation for libwebp-parity perceptual quality.
+#[allow(clippy::too_many_arguments)]
 fn zenyuv_encode_planes(
     image_data: &[u8],
     color: crate::encoder::PixelLayout,
     width: u16,
     height: u16,
-    stride: usize,
+    src_stride_bytes: usize,
+    force_opaque: bool,
     mode: YuvEncodeMode,
     prec: ChromaPrec,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
@@ -817,26 +923,93 @@ fn zenyuv_encode_planes(
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
 
-    let src_bpp: usize = match color {
-        PixelLayout::Rgb8 | PixelLayout::Bgr8 => 3,
-        PixelLayout::Rgba8 | PixelLayout::Bgra8 => 4,
-        _ => unreachable!("zenyuv_encode_planes: unsupported layout {:?}", color),
-    };
-    let src_stride_bytes = stride * src_bpp;
-    let rgb = to_tight_rgb(image_data, color, w, h, src_stride_bytes);
-    let rgb: &[u8] = &rgb;
+    debug_assert!(matches!(
+        color,
+        PixelLayout::Rgb8 | PixelLayout::Bgr8 | PixelLayout::Rgba8 | PixelLayout::Bgra8
+    ));
 
     // Allocate mb-aligned output buffers up-front.
     let mut y_bytes = alloc::vec![0u8; y_size];
     let mut u_bytes = alloc::vec![0u8; chroma_size];
     let mut v_bytes = alloc::vec![0u8; chroma_size];
 
+    let mut ctx = YuvContext::new(Range::Limited, Matrix::WebpEncoder);
+
+    // L2-hot bandwise fast path for non-sharp Box mode: avoids allocating
+    // full-frame tight RGB (w*h*3), tight Y (w*h), and alpha (w*h) buffers
+    // while keeping each 16-row strip cache-hot across RGB pack, Y, and UV.
+    if matches!(mode, YuvEncodeMode::Box) {
+        const BAND_H: usize = 16;
+        let is_tight_rgb = color == PixelLayout::Rgb8 && src_stride_bytes == w * 3;
+        let need_alpha = !force_opaque
+            && prec == ChromaPrec::LibwebpExact
+            && matches!(color, PixelLayout::Rgba8 | PixelLayout::Bgra8);
+        let max_band = h.min(BAND_H);
+        let mut rgb_scratch = if is_tight_rgb {
+            Vec::new()
+        } else {
+            alloc::vec![0u8; max_band * w * 3]
+        };
+        let mut alpha_scratch = if need_alpha {
+            alloc::vec![0u8; max_band * w]
+        } else {
+            Vec::new()
+        };
+        let mut y_scratch = Vec::new();
+
+        let mut y_off = 0usize;
+        while y_off < h {
+            let band_h = (h - y_off).min(BAND_H);
+            let src_start = y_off * src_stride_bytes;
+            let src_slice = &image_data[src_start..];
+            let rgb_band: &[u8] = if is_tight_rgb {
+                &src_slice[..band_h * w * 3]
+            } else {
+                let band_rgb = &mut rgb_scratch[..band_h * w * 3];
+                pack_layout_rows_to_rgb(src_slice, color, w, band_h, src_stride_bytes, band_rgb);
+                band_rgb
+            };
+            let alpha_band: Option<&[u8]> = if need_alpha {
+                let a_dst = &mut alpha_scratch[..band_h * w];
+                for r in 0..band_h {
+                    let row = &src_slice[r * src_stride_bytes..r * src_stride_bytes + w * 4];
+                    let dst_row = &mut a_dst[r * w..(r + 1) * w];
+                    for (dst, px) in dst_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                        *dst = px[3];
+                    }
+                }
+                Some(a_dst)
+            } else {
+                None
+            };
+            convert_rgb_rows_into_yuv_band(
+                &mut ctx,
+                &mut y_scratch,
+                rgb_band,
+                w,
+                band_h,
+                y_off,
+                &mut y_bytes,
+                &mut u_bytes,
+                &mut v_bytes,
+                luma_width,
+                chroma_width,
+                prec,
+                alpha_band,
+            );
+            y_off += band_h;
+        }
+        pad_yuv_mb_edges(&mut y_bytes, &mut u_bytes, &mut v_bytes, w, h);
+        return (y_bytes, u_bytes, v_bytes);
+    }
+
+    let rgb = to_tight_rgb(image_data, color, w, h, src_stride_bytes);
+    let rgb: &[u8] = &rgb;
+
     // Fast path: when w is already mb-aligned, luma rows match and chroma rows
     // match (cw = w/2 = chroma_width). We can write directly into the mb-aligned
     // buffers and only need vertical padding.
     let mb_aligned_width = w == luma_width;
-
-    let mut ctx = YuvContext::new(Range::Limited, Matrix::WebpEncoder);
 
     // Two-pass: Y-only + our SIMD gamma chroma overwrite. The tuned default
     // uses zenyuv's fast maddubs Y (±1 vs the exact formula); under
@@ -860,7 +1033,9 @@ fn zenyuv_encode_planes(
     }
     // Tight alpha plane for the weighted-chroma fixup (parity precision +
     // alpha-carrying layouts only; both RGBA and BGRA store alpha last).
-    let alpha_plane: Option<alloc::vec::Vec<u8>> = if prec == ChromaPrec::LibwebpExact
+    // Omitted when `force_opaque` is set (RGBX8/BGRX8 padding byte).
+    let alpha_plane: Option<alloc::vec::Vec<u8>> = if !force_opaque
+        && prec == ChromaPrec::LibwebpExact
         && matches!(color, PixelLayout::Rgba8 | PixelLayout::Bgra8)
     {
         Some(
@@ -1167,30 +1342,22 @@ fn gamma_chroma_rows_generic(
     }
 }
 
-/// Overwrite the U/V chroma planes with gamma-corrected values. Leaves Y
-/// untouched. Called after zenyuv has populated all three planes — we just
-/// replace the linear-averaged chroma with the gamma-corrected equivalent.
+/// Compute gamma-corrected U/V chroma for a contiguous band of tight RGB rows
+/// (`w * h * 3` bytes) into `u_bytes`/`v_bytes` (row stride `chroma_width`),
+/// without MB edge padding.
 ///
-/// SIMD fast path via `yuv420_rows_generic` processes 8 chroma outputs per
-/// iteration but skips Y writes via a stride of 0 (its Y output is discarded
-/// below — cache-only, no effect on correctness since zenyuv already wrote
-/// the correct Y). Scalar fallback handles tail cols and odd rows.
-fn gamma_chroma_overwrite(
+/// Caller must ensure `u_bytes`/`v_bytes` have at least `h.div_ceil(2) * chroma_width` bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gamma_chroma_band(
     rgb: &[u8],
     w: usize,
     h: usize,
     u_bytes: &mut [u8],
     v_bytes: &mut [u8],
     chroma_width: usize,
-    chroma_height_mb: usize,
     prec: ChromaPrec,
-    // Tight w×h alpha plane. When present (LibwebpExact + alpha input),
-    // 2×2 blocks with mixed alpha are re-derived alpha-weighted after the
-    // bulk pass (libwebp `WebPAccumulateRGBA`). None = opaque semantics.
     alpha: Option<&[u8]>,
 ) {
-    let src_chroma_width = w.div_ceil(2);
-    let src_chroma_height = h.div_ceil(2);
     let row_pairs = h / 2;
     let odd_height = h & 1 != 0;
     let col_pairs = w / 2;
@@ -1328,6 +1495,130 @@ fn gamma_chroma_overwrite(
             }
         }
     }
+}
+
+/// Convert a horizontal band of tight RGB rows (`w * band_h * 3` bytes) directly
+/// into MB-aligned `(y_bytes, u_bytes, v_bytes)` starting at even `y_row_offset`.
+///
+/// Produces bit-identical Y/U/V samples to [`zenyuv_encode_planes`] for every
+/// `ChromaPrec`. Caller must call [`pad_yuv_mb_edges`] once all rows are written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn convert_rgb_rows_into_yuv_band(
+    ctx: &mut zenyuv::YuvContext,
+    y_scratch: &mut Vec<u8>,
+    rgb: &[u8],
+    w: usize,
+    band_h: usize,
+    y_row_offset: usize,
+    y_bytes: &mut [u8],
+    u_bytes: &mut [u8],
+    v_bytes: &mut [u8],
+    luma_width: usize,
+    chroma_width: usize,
+    prec: ChromaPrec,
+    alpha_band: Option<&[u8]>,
+) {
+    debug_assert_eq!(y_row_offset % 2, 0);
+    if band_h == 0 || w == 0 {
+        return;
+    }
+    match prec {
+        ChromaPrec::TunedByteRound => {
+            if w == luma_width {
+                let y_off = y_row_offset * luma_width;
+                ctx.encode_420_y_only_u8(rgb, &mut y_bytes[y_off..y_off + w * band_h], w, band_h);
+            } else {
+                y_scratch.resize(w * band_h, 0);
+                ctx.encode_420_y_only_u8(rgb, y_scratch, w, band_h);
+                for r in 0..band_h {
+                    let dst = (y_row_offset + r) * luma_width;
+                    y_bytes[dst..dst + w].copy_from_slice(&y_scratch[r * w..(r + 1) * w]);
+                }
+            }
+        }
+        ChromaPrec::LibwebpExact => {
+            for r in 0..band_h {
+                let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
+                let dst_row = &mut y_bytes[(y_row_offset + r) * luma_width..][..w];
+                for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                    *dst = rgb_to_y(px);
+                }
+            }
+        }
+    }
+    let uv_off = (y_row_offset / 2) * chroma_width;
+    gamma_chroma_band(
+        rgb,
+        w,
+        band_h,
+        &mut u_bytes[uv_off..],
+        &mut v_bytes[uv_off..],
+        chroma_width,
+        prec,
+        alpha_band,
+    );
+}
+
+/// Replicate right and bottom macroblock padding edges for `(y_bytes, u_bytes, v_bytes)`.
+pub(crate) fn pad_yuv_mb_edges(
+    y_bytes: &mut [u8],
+    u_bytes: &mut [u8],
+    v_bytes: &mut [u8],
+    w: usize,
+    h: usize,
+) {
+    let mb_w = w.div_ceil(16);
+    let mb_h = h.div_ceil(16);
+    let luma_w = mb_w * 16;
+    let luma_h = mb_h * 16;
+    let chroma_w = mb_w * 8;
+    let chroma_h = mb_h * 8;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+
+    if luma_w > w {
+        for y in 0..h {
+            let row = &mut y_bytes[y * luma_w..(y + 1) * luma_w];
+            let last = row[w - 1];
+            row[w..].fill(last);
+        }
+    }
+    pad_plane_vertical(y_bytes, luma_w, h, luma_h);
+
+    if chroma_w > cw {
+        for y in 0..ch {
+            let u_row = &mut u_bytes[y * chroma_w..(y + 1) * chroma_w];
+            let last_u = u_row[cw - 1];
+            u_row[cw..].fill(last_u);
+            let v_row = &mut v_bytes[y * chroma_w..(y + 1) * chroma_w];
+            let last_v = v_row[cw - 1];
+            v_row[cw..].fill(last_v);
+        }
+    }
+    pad_plane_vertical(u_bytes, chroma_w, ch, chroma_h);
+    pad_plane_vertical(v_bytes, chroma_w, ch, chroma_h);
+}
+
+/// Overwrite the U/V chroma planes with gamma-corrected values. Leaves Y
+/// untouched. Called after zenyuv has populated all three planes — we just
+/// replace the linear-averaged chroma with the gamma-corrected equivalent.
+fn gamma_chroma_overwrite(
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    u_bytes: &mut [u8],
+    v_bytes: &mut [u8],
+    chroma_width: usize,
+    chroma_height_mb: usize,
+    prec: ChromaPrec,
+    // Tight w×h alpha plane. When present (LibwebpExact + alpha input),
+    // 2×2 blocks with mixed alpha are re-derived alpha-weighted after the
+    // bulk pass (libwebp `WebPAccumulateRGBA`). None = opaque semantics.
+    alpha: Option<&[u8]>,
+) {
+    let src_chroma_width = w.div_ceil(2);
+    let src_chroma_height = h.div_ceil(2);
+    gamma_chroma_band(rgb, w, h, u_bytes, v_bytes, chroma_width, prec, alpha);
 
     // Edge replication for UV (Y's edges are already handled by caller).
     for y in 0..src_chroma_height {
@@ -1354,6 +1645,24 @@ pub(crate) fn import_yuv420_planes(
     height: u16,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let w = usize::from(width);
+    let uv_w = w.div_ceil(2);
+    import_yuv420_planes_strided(y_plane, w, u_plane, uv_w, v_plane, uv_w, width, height)
+}
+
+/// Import strided raw YUV 4:2:0 planes into macroblock-aligned buffers.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn import_yuv420_planes_strided(
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    width: u16,
+    height: u16,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let w = usize::from(width);
     let h = usize::from(height);
     let mb_width = w.div_ceil(16);
     let mb_height = h.div_ceil(16);
@@ -1369,45 +1678,202 @@ pub(crate) fn import_yuv420_planes(
     let mut u_bytes = vec![0u8; chroma_size];
     let mut v_bytes = vec![0u8; chroma_size];
 
-    // Copy Y plane with horizontal padding
     for y in 0..h {
-        let src_start = y * w;
+        let src_start = y * y_stride;
         let dst_start = y * luma_width;
         y_bytes[dst_start..dst_start + w].copy_from_slice(&y_plane[src_start..src_start + w]);
-        let last_y = y_bytes[dst_start + w - 1];
-        for x in w..luma_width {
-            y_bytes[dst_start + x] = last_y;
-        }
     }
-    // Vertical padding for Y
-    for y in h..(mb_height * 16) {
-        let src_row = (h - 1) * luma_width;
-        let dst_row = y * luma_width;
-        y_bytes.copy_within(src_row..src_row + luma_width, dst_row);
-    }
-
-    // Copy U/V planes with horizontal padding
     for y in 0..uv_h {
-        let src_start = y * uv_w;
+        let u_start = y * u_stride;
+        let v_start = y * v_stride;
         let dst_start = y * chroma_width;
-        u_bytes[dst_start..dst_start + uv_w].copy_from_slice(&u_plane[src_start..src_start + uv_w]);
-        v_bytes[dst_start..dst_start + uv_w].copy_from_slice(&v_plane[src_start..src_start + uv_w]);
-        let last_u = u_bytes[dst_start + uv_w - 1];
-        let last_v = v_bytes[dst_start + uv_w - 1];
-        for x in uv_w..chroma_width {
-            u_bytes[dst_start + x] = last_u;
-            v_bytes[dst_start + x] = last_v;
-        }
-    }
-    // Vertical padding for U/V
-    for y in uv_h..(mb_height * 8) {
-        let src_row = (uv_h - 1) * chroma_width;
-        let dst_row = y * chroma_width;
-        u_bytes.copy_within(src_row..src_row + chroma_width, dst_row);
-        v_bytes.copy_within(src_row..src_row + chroma_width, dst_row);
+        u_bytes[dst_start..dst_start + uv_w].copy_from_slice(&u_plane[u_start..u_start + uv_w]);
+        v_bytes[dst_start..dst_start + uv_w].copy_from_slice(&v_plane[v_start..v_start + uv_w]);
     }
 
+    pad_yuv_mb_edges(&mut y_bytes, &mut u_bytes, &mut v_bytes, w, h);
     (y_bytes, u_bytes, v_bytes)
+}
+
+/// Validate a [`zenpixels::PlanarView`] for VP8 native 4:2:0 YCbCr (or YCbCrA) encoding.
+///
+/// Requires:
+/// - 3-plane `Y + Cb + Cr` or 4-plane `Y + Cb + Cr + Alpha`
+/// - `U8` samples with `(1, 1)` luma/alpha and `(2, 2)` chroma subsampling
+/// - Even `crop_origin` (VP8 4:2:0 phase alignment)
+/// - `BT.601` or unspecified matrix coefficients
+/// - `Narrow` (limited) or unspecified signal range
+/// - Straight (or unspecified) alpha when an alpha plane is present
+#[allow(clippy::type_complexity)]
+pub(crate) fn validate_yuv420_planar_view<'a>(
+    planes: &zenpixels::PlanarView<'a>,
+) -> crate::encoder::EncodeResult<(
+    zenpixels::PlaneView<'a>,
+    zenpixels::PlaneView<'a>,
+    zenpixels::PlaneView<'a>,
+    Option<zenpixels::PlaneView<'a>>,
+)> {
+    use crate::encoder::EncodeError;
+    use whereat::at;
+    use zencodec::UnsupportedOperation;
+    use zenpixels::{AlphaMode, MatrixCoefficients, SampleType, SignalRange};
+
+    let (y_plane, cb_plane, cr_plane, alpha_plane) = planes
+        .ycbcra_planes()
+        .ok_or_else(|| at!(EncodeError::from(UnsupportedOperation::PixelFormat)))?;
+
+    let w = planes.width();
+    let h = planes.height();
+    let (ox, oy) = planes.crop_origin();
+    if ox % 2 != 0 || oy % 2 != 0 {
+        return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
+    }
+    let uv_w = w.div_ceil(2);
+    let uv_h = h.div_ceil(2);
+
+    let y_fmt = y_plane.format();
+    let cb_fmt = cb_plane.format();
+    let cr_fmt = cr_plane.format();
+    if y_fmt.sample() != SampleType::U8
+        || cb_fmt.sample() != SampleType::U8
+        || cr_fmt.sample() != SampleType::U8
+        || y_fmt.components() != 1
+        || cb_fmt.components() != 1
+        || cr_fmt.components() != 1
+        || y_fmt.subsampling_divisors() != (1, 1)
+        || cb_fmt.subsampling_divisors() != (2, 2)
+        || cr_fmt.subsampling_divisors() != (2, 2)
+        || y_plane.size() != (w, h)
+        || cb_plane.size() != (uv_w, uv_h)
+        || cr_plane.size() != (uv_w, uv_h)
+    {
+        return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
+    }
+
+    if let Some(a) = &alpha_plane {
+        let a_fmt = a.format();
+        if a_fmt.sample() != SampleType::U8
+            || a_fmt.components() != 1
+            || a_fmt.subsampling_divisors() != (1, 1)
+            || a.size() != (w, h)
+        {
+            return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
+        }
+        if matches!(
+            planes.effective_alpha(),
+            Some(AlphaMode::Premultiplied | AlphaMode::Undefined)
+        ) {
+            return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
+        }
+    }
+
+    if let Some(matrix) = planes.matrix_coefficients()
+        && matrix != MatrixCoefficients::BT601
+    {
+        return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
+    }
+    if let Some(range) = planes.effective_range()
+        && range != SignalRange::Narrow
+    {
+        return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
+    }
+
+    Ok((y_plane, cb_plane, cr_plane, alpha_plane))
+}
+
+/// Copy rows from a validated 4:2:0 [`zenpixels::PlanarView`] strip into MB-aligned
+/// `(y_bytes, u_bytes, v_bytes)` (and optional tight `alpha_plane`) starting at even `y_offset`.
+///
+/// Works seamlessly on both single-slab strided and multi-band `PlaneView`s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_planar_strip_into_mb_planes(
+    y_plane: &zenpixels::PlaneView<'_>,
+    cb_plane: &zenpixels::PlaneView<'_>,
+    cr_plane: &zenpixels::PlaneView<'_>,
+    alpha_plane: Option<&zenpixels::PlaneView<'_>>,
+    y_offset: usize,
+    y_bytes: &mut [u8],
+    u_bytes: &mut [u8],
+    v_bytes: &mut [u8],
+    alpha_out: Option<&mut [u8]>,
+    luma_width: usize,
+    chroma_width: usize,
+) {
+    debug_assert_eq!(y_offset % 2, 0);
+    let w = y_plane.width() as usize;
+    let h = y_plane.height() as usize;
+    let uv_w = cb_plane.width() as usize;
+    let uv_h = cb_plane.height() as usize;
+    let uv_offset = y_offset / 2;
+
+    for r in 0..h {
+        let dst = (y_offset + r) * luma_width;
+        y_bytes[dst..dst + w].copy_from_slice(y_plane.row(r as u32));
+    }
+    for r in 0..uv_h {
+        let dst = (uv_offset + r) * chroma_width;
+        u_bytes[dst..dst + uv_w].copy_from_slice(cb_plane.row(r as u32));
+        v_bytes[dst..dst + uv_w].copy_from_slice(cr_plane.row(r as u32));
+    }
+    if let (Some(a_in), Some(a_dst)) = (alpha_plane, alpha_out) {
+        for r in 0..h {
+            let dst = (y_offset + r) * w;
+            a_dst[dst..dst + w].copy_from_slice(a_in.row(r as u32));
+        }
+    }
+}
+
+/// Import a full-frame 4:2:0 YCbCr/YCbCrA [`zenpixels::PlanarView`] directly into
+/// MB-aligned `(y_bytes, u_bytes, v_bytes)` plus an optional tight alpha plane.
+#[allow(clippy::type_complexity)]
+pub(crate) fn import_yuv420_planar_view(
+    planes: &zenpixels::PlanarView<'_>,
+    alloc_pref: crate::decoder::alloc_util::AllocPreference,
+) -> crate::encoder::EncodeResult<(Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>)> {
+    let (y_plane, cb_plane, cr_plane, alpha_plane) = validate_yuv420_planar_view(planes)?;
+    let w = planes.width();
+    let h = planes.height();
+    crate::encoder::validate_frame_dimensions(w, h, true)?;
+
+    let ww = w as usize;
+    let hh = h as usize;
+    let mb_w = ww.div_ceil(16);
+    let mb_h = hh.div_ceil(16);
+    let luma_w = mb_w * 16;
+    let chroma_w = mb_w * 8;
+    let y_size = luma_w * mb_h * 16;
+    let uv_size = chroma_w * mb_h * 8;
+
+    let mut y_bytes = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, y_size)
+        .map_err(crate::encoder::alloc_failed_error)?;
+    let mut u_bytes = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, uv_size)
+        .map_err(crate::encoder::alloc_failed_error)?;
+    let mut v_bytes = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, uv_size)
+        .map_err(crate::encoder::alloc_failed_error)?;
+    let mut alpha_out = if alpha_plane.is_some() {
+        Some(
+            crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, ww * hh)
+                .map_err(crate::encoder::alloc_failed_error)?,
+        )
+    } else {
+        None
+    };
+
+    copy_planar_strip_into_mb_planes(
+        &y_plane,
+        &cb_plane,
+        &cr_plane,
+        alpha_plane.as_ref(),
+        0,
+        &mut y_bytes,
+        &mut u_bytes,
+        &mut v_bytes,
+        alpha_out.as_deref_mut(),
+        luma_w,
+        chroma_w,
+    );
+    pad_yuv_mb_edges(&mut y_bytes, &mut u_bytes, &mut v_bytes, ww, hh);
+    Ok((y_bytes, u_bytes, v_bytes, alpha_out))
 }
 
 #[cfg(test)]

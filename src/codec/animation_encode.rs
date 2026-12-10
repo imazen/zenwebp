@@ -43,6 +43,8 @@ pub struct WebpAnimationFrameEncoder {
     pub(super) frames: u32,
     pub(super) frame_color: Option<ColorSpace>,
     pub(super) failed: bool,
+    /// Reusable scratch buffer for packing padded or banded frames across pushes.
+    pub(super) pack_scratch: Vec<u8>,
 }
 
 /// Convert a [`MuxError`] to an [`EncodeError`].
@@ -80,7 +82,7 @@ impl WebpAnimationFrameEncoder {
                 self.icc.as_ref(),
                 self.cicp,
                 self.color_policy,
-                layout,
+                layout.has_alpha(),
             )? {
                 enc.icc_profile(icc.into_owned());
             }
@@ -198,40 +200,41 @@ impl WebpAnimationFrameEncoder {
             )))
         })?;
         // AnimationEncoder::add_frame assumes tightly-packed rows
-        // (stride == width). Pack to contiguous if the caller's PixelView has
-        // padded rows — e.g. imageflow's SIMD-aligned bitmaps, where the t_stride
-        // may be larger than width * bytes_per_pixel.
+        // (stride == width). Pack into reusable `self.pack_scratch` only when
+        // the caller's PixelView has padded rows or multiple bands.
         let bpp = layout.bytes_per_pixel();
         let dst_stride_bytes = w as usize * bpp;
-        let buf: alloc::borrow::Cow<'_, [u8]> = if let Some((bytes, stride)) = pixels.as_strided()
-            && stride == dst_stride_bytes
-        {
-            alloc::borrow::Cow::Borrowed(bytes)
-        } else {
-            let mut packed = Vec::new();
-            packed
-                .try_reserve_exact(dst_stride_bytes * h as usize)
-                .map_err(|_| {
-                    zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(
-                        "animation allocation failed".into()
-                    )))
-                })?;
+        let tight_bytes = pixels
+            .as_strided()
+            .and_then(|(bytes, stride)| (stride == dst_stride_bytes).then_some(bytes));
+        if tight_bytes.is_none() {
+            let needed = dst_stride_bytes * h as usize;
+            self.pack_scratch.clear();
+            if self.pack_scratch.capacity() < needed {
+                self.pack_scratch
+                    .try_reserve_exact(needed - self.pack_scratch.capacity())
+                    .map_err(|_| {
+                        zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(
+                            "animation allocation failed".into()
+                        )))
+                    })?;
+            }
             for row in 0..h {
                 enough::Stop::check(&stops)
                     .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
-                packed.extend_from_slice(pixels.row(row));
+                self.pack_scratch.extend_from_slice(pixels.row(row));
             }
-            alloc::borrow::Cow::Owned(packed)
-        };
+        }
         self.ensure_encoder(w, h, layout, &pixels)
             .at()
             .map_err(zencodec::CodecError::of)?;
         let timestamp_ms = self.cumulative_ms;
         let enc = self.anim_enc.as_mut().unwrap();
+        let frame_bytes: &[u8] = tight_bytes.unwrap_or(&self.pack_scratch);
         // Cancellation only: the job's pulse counts frames, not the frame's
         // encode percent.
         enc.add_frame_with_pulse(
-            &buf,
+            frame_bytes,
             layout,
             timestamp_ms,
             &inner,

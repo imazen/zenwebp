@@ -118,17 +118,231 @@ pub(crate) fn encode_vp8l_with_alloc(
         }
     }
 
-    // Note: BGR/BGRA callers must swap R↔B before calling encode_vp8l.
-    // The encoder API handles this in the pixel expansion step.
+    // Encode with the full pipeline (handles transparent cleanup & validation)
+    encode_vp8l_argb(argb, width, height, has_alpha, config, &stop)
+}
 
-    // Match libwebp: zero RGB under fully-transparent pixels (alpha=0) for
-    // better compression. Caller opts out via `config.exact = true`.
+/// Encode pre-packed ARGB `u32` pixels (`0xAARRGGBB`, i.e., `[B, G, R, A]` bytes
+/// on little-endian) directly through the full VP8L pipeline with zero
+/// intermediate RGB/RGBA staging copy.
+pub(crate) fn encode_vp8l_argb(
+    mut argb: Vec<u32>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    config: &Vp8lConfig,
+    stop: &dyn enough::Stop,
+) -> EncodeResult<Vec<u8>> {
+    let stop = stop.may_stop().then_some(stop);
+    if width == 0 || width > 16384 || height == 0 || height > 16384 {
+        return Err(at!(EncodeError::InvalidDimensions));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    if argb.len() != w * h {
+        return Err(at!(EncodeError::InvalidBufferSize(alloc::format!(
+            "expected {} ARGB pixels, got {}",
+            w * h,
+            argb.len()
+        ))));
+    }
+
+    #[cfg(feature = "mode_debug")]
+    if std::env::var("BITDBG").is_ok() {
+        std::eprintln!("ZBIT STREAM w={width} h={height}");
+    }
+
     if has_alpha && !config.exact {
         cleanup_transparent_argb(&mut argb);
     }
 
-    // Encode with the full pipeline
     encode_argb(&mut argb, w, h, has_alpha, config, &stop)
+}
+
+/// Convert strided source rows of any supported [`crate::encoder::PixelLayout`]
+/// directly into packed VP8L ARGB `u32` pixels (`0xAARRGGBB`) in a single SIMD
+/// pass. When `force_opaque` is true (used for `RGBX8`/`BGRX8`), the alpha byte
+/// is forced to `0xFF`.
+pub(crate) fn write_layout_to_argb_rows(
+    src: &[u8],
+    src_stride_bytes: usize,
+    dst_argb: &mut [u32],
+    width: usize,
+    height: usize,
+    layout: crate::encoder::PixelLayout,
+    force_opaque: bool,
+) {
+    use crate::encoder::PixelLayout;
+    if width == 0 || height == 0 {
+        return;
+    }
+    debug_assert_eq!(dst_argb.len(), width * height);
+
+    #[cfg(target_endian = "little")]
+    {
+        let dst_bytes: &mut [u8] = bytemuck::cast_slice_mut(dst_argb);
+        let dst_stride = width * 4;
+        match layout {
+            PixelLayout::Rgb8 => {
+                crate::packed_pixels::rgb_to_bgra_strided(
+                    src,
+                    dst_bytes,
+                    width,
+                    height,
+                    src_stride_bytes,
+                    dst_stride,
+                )
+                .expect("validated sizes");
+            }
+            PixelLayout::Rgba8 => {
+                crate::packed_pixels::rgba_to_bgra_strided(
+                    src,
+                    dst_bytes,
+                    width,
+                    height,
+                    src_stride_bytes,
+                    dst_stride,
+                )
+                .expect("validated sizes");
+                if force_opaque {
+                    crate::packed_pixels::fill_alpha_bgra(dst_bytes).expect("validated sizes");
+                }
+            }
+            PixelLayout::Bgr8 => {
+                crate::packed_pixels::bgr_to_bgra_strided(
+                    src,
+                    dst_bytes,
+                    width,
+                    height,
+                    src_stride_bytes,
+                    dst_stride,
+                )
+                .expect("validated sizes");
+            }
+            PixelLayout::Bgra8 => {
+                if src_stride_bytes == dst_stride {
+                    dst_bytes.copy_from_slice(&src[..dst_stride * height]);
+                } else {
+                    for y in 0..height {
+                        dst_bytes[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(
+                            &src[y * src_stride_bytes..y * src_stride_bytes + dst_stride],
+                        );
+                    }
+                }
+                if force_opaque {
+                    crate::packed_pixels::fill_alpha_bgra(dst_bytes).expect("validated sizes");
+                }
+            }
+            PixelLayout::Argb8 => {
+                crate::packed_pixels::argb_to_bgra_strided(
+                    src,
+                    dst_bytes,
+                    width,
+                    height,
+                    src_stride_bytes,
+                    dst_stride,
+                )
+                .expect("validated sizes");
+                if force_opaque {
+                    crate::packed_pixels::fill_alpha_bgra(dst_bytes).expect("validated sizes");
+                }
+            }
+            PixelLayout::L8 => {
+                crate::packed_pixels::gray_to_bgra_strided(
+                    src,
+                    dst_bytes,
+                    width,
+                    height,
+                    src_stride_bytes,
+                    dst_stride,
+                )
+                .expect("validated sizes");
+            }
+            PixelLayout::La8 => {
+                crate::packed_pixels::gray_alpha_to_bgra_strided(
+                    src,
+                    dst_bytes,
+                    width,
+                    height,
+                    src_stride_bytes,
+                    dst_stride,
+                )
+                .expect("validated sizes");
+                if force_opaque {
+                    crate::packed_pixels::fill_alpha_bgra(dst_bytes).expect("validated sizes");
+                }
+            }
+            PixelLayout::Yuv420 => unreachable!("YUV420 is not valid for VP8L"),
+        }
+    }
+
+    #[cfg(target_endian = "big")]
+    {
+        for y in 0..height {
+            let dst_row = &mut dst_argb[y * width..(y + 1) * width];
+            let src_row = &src[y * src_stride_bytes..];
+            match layout {
+                PixelLayout::Rgb8 => {
+                    for (dst, p) in dst_row
+                        .iter_mut()
+                        .zip(src_row[..width * 3].as_chunks::<3>().0)
+                    {
+                        *dst = make_argb(255, p[0], p[1], p[2]);
+                    }
+                }
+                PixelLayout::Rgba8 => {
+                    for (dst, p) in dst_row
+                        .iter_mut()
+                        .zip(src_row[..width * 4].as_chunks::<4>().0)
+                    {
+                        let a = if force_opaque { 255 } else { p[3] };
+                        *dst = make_argb(a, p[0], p[1], p[2]);
+                    }
+                }
+                PixelLayout::Bgr8 => {
+                    for (dst, p) in dst_row
+                        .iter_mut()
+                        .zip(src_row[..width * 3].as_chunks::<3>().0)
+                    {
+                        *dst = make_argb(255, p[2], p[1], p[0]);
+                    }
+                }
+                PixelLayout::Bgra8 => {
+                    for (dst, p) in dst_row
+                        .iter_mut()
+                        .zip(src_row[..width * 4].as_chunks::<4>().0)
+                    {
+                        let a = if force_opaque { 255 } else { p[3] };
+                        *dst = make_argb(a, p[2], p[1], p[0]);
+                    }
+                }
+                PixelLayout::Argb8 => {
+                    for (dst, p) in dst_row
+                        .iter_mut()
+                        .zip(src_row[..width * 4].as_chunks::<4>().0)
+                    {
+                        let a = if force_opaque { 255 } else { p[0] };
+                        *dst = make_argb(a, p[1], p[2], p[3]);
+                    }
+                }
+                PixelLayout::L8 => {
+                    for (dst, &g) in dst_row.iter_mut().zip(&src_row[..width]) {
+                        *dst = make_argb(255, g, g, g);
+                    }
+                }
+                PixelLayout::La8 => {
+                    for (dst, p) in dst_row
+                        .iter_mut()
+                        .zip(src_row[..width * 2].as_chunks::<2>().0)
+                    {
+                        let a = if force_opaque { 255 } else { p[1] };
+                        *dst = make_argb(a, p[0], p[0], p[0]);
+                    }
+                }
+                PixelLayout::Yuv420 => unreachable!("YUV420 is not valid for VP8L"),
+            }
+        }
+    }
 }
 
 /// Mask off RGB bits of any pixel whose alpha byte is 0. The u32 ARGB layout

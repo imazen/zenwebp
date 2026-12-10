@@ -13,7 +13,7 @@
 #   pub types (struct/enum/trait/alias)        80
 #   pub consts/statics                         75
 #   free functions                            174
-#   inherent methods                          245
+#   inherent methods                          246
 #   struct fields                             313
 #   enum variants                             100
 #   re-exports                                  5
@@ -21,7 +21,7 @@
 #   auto-trait-complete types                  33
 #
 # per-module pub lines:
-#   (root)                           79
+#   (root)                           80
 #   __expert                          5
 #   __test_helpers                   32
 #   common                           65
@@ -33,7 +33,7 @@
 #   sweep                           100
 #   zencodec                          5
 
-## items (912 lines)
+## items (913 lines)
 
 #[non_exhaustive] pub enum SharpYuvSetting [also: encoder, encoder::config]
 #[non_exhaustive] pub enum encoder::cost::ImageContentType [also: encoder::cost::classifier]
@@ -101,6 +101,7 @@ pub fn CostModel::assert_fields_are_eq(&self)
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::lossless(&'a encoder::config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossy(&'a encoder::config::LossyConfig, &'a [u8], PixelLayout, u32, u32) -> Self
+pub fn EncodeRequest<'a>::lossy_planar(&'a encoder::config::LossyConfig, zenpixels::planar::PlanarView<'a>) -> Self
 pub fn EncodeRequest<'a>::new(&'a encoder::config::EncoderConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn PixelLayout::assert_fields_are_eq(&self)
 pub fn Preset::assert_fields_are_eq(&self)

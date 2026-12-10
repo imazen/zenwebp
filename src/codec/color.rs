@@ -7,7 +7,7 @@ use whereat::{At, at};
 use zenpixels::{AlphaMode, ColorSpace, PixelFormat, SampleType, Transfer};
 
 use super::encode::ENCODE_CAPABILITIES;
-use crate::{DecodeError, EncodeError, PixelLayout};
+use crate::{DecodeError, EncodeError};
 
 #[track_caller]
 pub(super) fn decode_color_error(error: At<zenpixels::ColorError>) -> At<DecodeError> {
@@ -55,15 +55,14 @@ pub(super) fn resolve_webp_icc<'a>(
     authored_icc: Option<&'a Arc<[u8]>>,
     mut cicp: Option<zencodec::Cicp>,
     policy: zencodec::ColorEmitPolicy,
-    layout: PixelLayout,
+    has_alpha: bool,
 ) -> Result<Option<Cow<'a, [u8]>>, At<EncodeError>> {
     // Gray expands to RGB, RGBX loses its padding and the native float
     // adapter writes sRGB-transfer codes. Plan against the stored samples.
-    let alpha = match layout {
-        PixelLayout::La8 | PixelLayout::Rgba8 | PixelLayout::Bgra8 | PixelLayout::Argb8 => {
-            AlphaMode::Straight
-        }
-        _ => AlphaMode::None,
+    let alpha = if has_alpha {
+        AlphaMode::Straight
+    } else {
+        AlphaMode::None
     };
     let active = active_icc(spec.color());
     if let (Some(active), Some(authored)) = (active, authored_icc)
