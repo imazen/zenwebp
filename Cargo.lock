@@ -596,16 +596,6 @@ dependencies = [
 
 [[package]]
 name = "garb"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0734bf365f566a14a7a4898f9907c3292030fa0c6bbc68ec85c57f9d2eddee5"
-dependencies = [
- "archmage",
- "pastey 0.2.3",
-]
-
-[[package]]
-name = "garb"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ce29d5e0ef3d0073d8925ac410f010313e7a402436b0cbbf7e42eec95f751c1"
@@ -930,12 +920,6 @@ checksum = "0fae87c125b03c1d2c0150c90365d7d6bcc53fb73a9acaef207d2d065860f062"
 dependencies = [
  "imgref",
 ]
-
-[[package]]
-name = "lz4_flex"
-version = "0.11.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
 
 [[package]]
 name = "lz4_flex"
@@ -2192,10 +2176,11 @@ dependencies = [
 [[package]]
 name = "zenanalyze"
 version = "0.2.0"
-source = "git+https://github.com/imazen/zenanalyze?rev=659e1b23156f5a19d3cc6aa244a680271a82c59b#659e1b23156f5a19d3cc6aa244a680271a82c59b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea7ccbf31b3428e61bc48f3954b7073a2ab2d91ca75756178e57f9d883ad8b4d"
 dependencies = [
  "archmage",
- "garb 0.3.0",
+ "garb",
  "linear-srgb 0.7.1",
  "magetypes",
  "zenanalyze-api",
@@ -2206,7 +2191,8 @@ dependencies = [
 [[package]]
 name = "zenanalyze-api"
 version = "0.1.1"
-source = "git+https://github.com/imazen/zenanalyze?rev=659e1b23156f5a19d3cc6aa244a680271a82c59b#659e1b23156f5a19d3cc6aa244a680271a82c59b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8e2d418b586173dbbe02d919f4c3d53a2300815f051aa0dc95dfb5eb1e694d5"
 
 [[package]]
 name = "zenbench"
@@ -2335,39 +2321,16 @@ dependencies = [
  "archmage",
  "bytemuck",
  "enough",
- "garb 0.3.0",
+ "garb",
  "how-far",
  "libm",
  "linear-srgb 0.7.1",
- "lz4_flex 0.14.2",
+ "lz4_flex",
  "magemath",
  "magetypes",
  "once_cell",
  "whereat",
  "zenpixels 0.6.0",
-]
-
-[[package]]
-name = "zenpredict"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6470acef02352e08e68f05cf80e5d66588844a366ad2038ad97beb8eb2bf652"
-dependencies = [
- "archmage",
- "bytemuck",
- "libm",
- "lz4_flex 0.14.2",
-]
-
-[[package]]
-name = "zenpredict"
-version = "0.2.0"
-source = "git+https://github.com/imazen/zenanalyze?rev=05de3cbc44b19d8769077d99710b0146c761d6df#05de3cbc44b19d8769077d99710b0146c761d6df"
-dependencies = [
- "archmage",
- "bytemuck",
- "libm",
- "lz4_flex 0.11.7",
 ]
 
 [[package]]
@@ -2405,36 +2368,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zensim"
-version = "0.3.0"
-source = "git+https://github.com/imazen/zensimx?rev=6c7c14a300ace3b0e1631b754faf8bd99aebbcdf#6c7c14a300ace3b0e1631b754faf8bd99aebbcdf"
-dependencies = [
- "archmage",
- "bytemuck",
- "enough",
- "libm",
- "linear-srgb 0.6.15",
- "magetypes",
- "thiserror 2.0.21",
- "zenpredict 0.2.0 (git+https://github.com/imazen/zenanalyze?rev=05de3cbc44b19d8769077d99710b0146c761d6df)",
-]
-
-[[package]]
-name = "zensim"
-version = "0.3.0"
-source = "git+https://github.com/imazen/zensim?rev=f6ce89fd6d2675fc124eea7a124417235701c58e#f6ce89fd6d2675fc124eea7a124417235701c58e"
-dependencies = [
- "archmage",
- "bytemuck",
- "enough",
- "libm",
- "linear-srgb 0.6.15",
- "magetypes",
- "thiserror 2.0.21",
- "zenpredict 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
-]
-
-[[package]]
 name = "zensim-regress"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2445,7 +2378,7 @@ dependencies = [
  "image",
  "seahash",
  "thiserror 2.0.21",
- "zensim 0.2.7",
+ "zensim",
 ]
 
 [[package]]
@@ -2460,7 +2393,7 @@ dependencies = [
  "dssim-core",
  "enough",
  "fast-ssim2",
- "garb 0.2.9",
+ "garb",
  "hashbrown",
  "how-far",
  "how-far-along",
@@ -2469,7 +2402,7 @@ dependencies = [
  "jpeg-decoder",
  "libm",
  "libwebp-sys 0.14.5",
- "linear-srgb 0.6.15",
+ "linear-srgb 0.7.1",
  "magetypes",
  "pastey 0.2.3",
  "png",
@@ -2493,11 +2426,8 @@ dependencies = [
  "zenmeta",
  "zenpixels 0.6.0",
  "zenpixels-convert",
- "zenpredict 0.2.0 (git+https://github.com/imazen/zenanalyze?rev=05de3cbc44b19d8769077d99710b0146c761d6df)",
  "zenresize",
- "zensim 0.2.7",
- "zensim 0.3.0 (git+https://github.com/imazen/zensimx?rev=6c7c14a300ace3b0e1631b754faf8bd99aebbcdf)",
- "zensim 0.3.0 (git+https://github.com/imazen/zensim?rev=f6ce89fd6d2675fc124eea7a124417235701c58e)",
+ "zensim",
  "zensim-regress",
  "zenyuv",
 ]

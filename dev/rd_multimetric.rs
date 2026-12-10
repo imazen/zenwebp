@@ -7,18 +7,17 @@
 //! scoring the decoded RGB8 reconstruction against the original with:
 //!   - `fast-ssim2` (SSIMULACRA2, higher is better)
 //!   - `butteraugli` 3-norm (`pnorm_3`) and max-norm (`score`) (lower is better, score-only)
-//!   - `zensim-a` (adopted Revision-7 `ZensimProfile::A`, higher is better)
-//!   - `zensim` 0.2.7 (`ZensimProfile::latest()`, higher is better)
+//!   - `zensim` (`ZensimProfile::latest()`, higher is better)
 //!
 //! Lossless mode compares `zenwebp` vs `libwebp` (`exact=true`, default `q=75`) across
 //! methods and verifies 0-bit pixel-exact roundtrip through BOTH decoders on every cell.
 //!
 //! Usage:
-//!   cargo run --release --features target-zensim --example rd_multimetric -- \
+//!   cargo run --release --example rd_multimetric -- \
 //!     --mode lossy --corpus <dir> --methods 0,2,4,5,6 --qs 10,25,35,50,65,75,85,90,95 \
 //!     --threads 12 --out <tsv>
 //!
-//!   cargo run --release --features target-zensim --example rd_multimetric -- \
+//!   cargo run --release --example rd_multimetric -- \
 //!     --mode lossless --corpus <dir> --methods 0,1,2,4,5,6 --q 75 \
 //!     --threads 12 --out <tsv>
 
@@ -132,7 +131,6 @@ struct LossyRow {
     ssim2: f64,
     ba_p3: f64,
     ba_max: f64,
-    zensim_a: f64,
     zensim_02: f64,
 }
 
@@ -146,11 +144,10 @@ fn run_lossy(
     let mut tsv = std::fs::File::create(out_path).expect("create --out");
     writeln!(
         tsv,
-        "variant\timage\tw\th\tm\tq\tbytes\tssim2\tba_p3\tba_max\tzensim_a\tzensim_02"
+        "variant\timage\tw\th\tm\tq\tbytes\tssim2\tba_p3\tba_max\tzensim_02"
     )
     .unwrap();
 
-    let za = zensim_a::Zensim::new(zensim_a::ZensimProfile::A);
     let z02 = zensim::Zensim::new(zensim::ZensimProfile::latest());
     let ba_params = ButteraugliParams::default();
 
@@ -168,11 +165,6 @@ fn run_lossy(
         let ssim_ref = Ssimulacra2Reference::new(&src_ssim_slice).expect("ssim2 precompute");
 
         let src_rgb3: &[[u8; 3]] = bytemuck::cast_slice(&img.pixels);
-        let src_za_slice = zensim_a::RgbSlice::new(src_rgb3, wu, hu);
-        let za_ref = za
-            .precompute_reference(&src_za_slice)
-            .expect("zensim-a precompute");
-
         let src_z02_slice = zensim::RgbSlice::new(src_rgb3, wu, hu);
         let z02_ref = z02
             .precompute_reference(&src_z02_slice)
@@ -230,12 +222,6 @@ fn run_lossy(
                     )
                     .expect("butteraugli");
 
-                    let dec_za_slice = zensim_a::RgbSlice::new(dec_rgb3, wu, hu);
-                    let zensim_a_score = za
-                        .compute_with_ref(&za_ref, &dec_za_slice)
-                        .expect("zensim-a")
-                        .score();
-
                     let dec_z02_slice = zensim::RgbSlice::new(dec_rgb3, wu, hu);
                     let zensim_02_score = z02
                         .compute_with_ref(&z02_ref, &dec_z02_slice)
@@ -253,7 +239,6 @@ fn run_lossy(
                         ssim2,
                         ba_p3: ba_res.pnorm_3,
                         ba_max: ba_res.score,
-                        zensim_a: zensim_a_score,
                         zensim_02: zensim_02_score,
                     }
                 })
@@ -270,7 +255,7 @@ fn run_lossy(
         for r in &rows {
             writeln!(
                 tsv,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.5}\t{:.5}\t{:.4}\t{:.4}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{:.5}\t{:.5}\t{:.4}",
                 r.variant,
                 r.image,
                 r.w,
@@ -281,7 +266,6 @@ fn run_lossy(
                 r.ssim2,
                 r.ba_p3,
                 r.ba_max,
-                r.zensim_a,
                 r.zensim_02,
             )
             .unwrap();

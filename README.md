@@ -555,6 +555,35 @@ Both encoder and decoder work without std. The decoder takes `&[u8]` slices and 
 encoder writes to `Vec<u8>`. Only `EncodeRequest::encode_to` (writing to a
 `std::io::Write`) requires the `std` feature.
 
+## Production Supply Chain
+
+Default non-dev builds (`[dependencies]`, excluding dev/test/bench crates) resolve
+**33 crates** (19 direct, 14 transitive; `+1` `winarm-cpufeatures` on Windows ARM64):
+
+- **Imazen-maintained (15):** `archmage`, `archmage-macros`, `enough`, `garb`,
+  `how-far`, `linear-srgb` (`0.7.1` direct, `0.6.15` via `zenyuv`), `magemath`,
+  `magetypes`, `whereat`, `zencodec`, `zenmeta`, `zenpixels`, `zenpixels-convert`,
+  `zenyuv` (plus `winarm-cpufeatures` on Windows ARM64) — maintained in-house under
+  the same security, semver, and `#![forbid(unsafe_code)]` standards.
+- **Widely audited external (13):** `bytemuck` + `bytemuck_derive` (POD casting and
+  fallible zeroed heap allocations), `hashbrown` (Rust `std` SwissTable), `libm`
+  (`no_std` math), `num-traits`, `rgb` (`pixel-types` default feature),
+  `safe_unaligned_simd` (minimal safe wrapper over `core::arch` unaligned SIMD
+  loads/stores), `thiserror` + `thiserror-impl`, and compile-time-only proc-macro
+  support (`proc-macro2`, `quote`, `syn`, `unicode-ident`).
+- **Other runtime dependencies (5 in default builds, +1 optional):**
+  - `byteorder-lite` (`Unlicense OR MIT`): tiny, zero-dep, `no_std`-compatible
+    little/big-endian byte reader/writer (by the `image-rs` maintainers).
+  - `self_cell` (`Apache-2.0 OR GPL-2.0-only`, used under Apache-2.0): minimal
+    macro for self-referential owned animation decoder state in `no_std`.
+  - `foldhash` (`Zlib`, transitive via `hashbrown`): Rust `std` / `hashbrown`'s
+    default non-cryptographic hasher.
+  - `spin` (`MIT`, transitive via `zencodec`): `no_std` synchronization primitive.
+  - `once_cell` (`MIT OR Apache-2.0`, transitive via `zenpixels-convert 0.6.1`):
+    not used directly by `zenwebp`; tracked for upstream migration to `OnceLock`.
+  - `lz4_flex` (`MIT`, optional — pulled only when `--features cms` enables
+    `zenpixels-convert/icc-db`): pure-Rust LZ4 decompression for embedded ICC tables.
+
 ## Credits
 
 zenwebp started as a fork of [`image-webp`](https://github.com/image-rs/image-webp),

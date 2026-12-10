@@ -499,7 +499,8 @@ enum StreamAccum {
 /// Started row-level WebP encoder.
 ///
 /// Accumulates pushed strips directly into native VP8 YUV 4:2:0 planes or
-/// VP8L ARGB pixels (or native planar YCbCr via [`RowEncoder::push_planar`])
+/// VP8L ARGB pixels (or native planar YCbCr via
+/// [`RowEncoder::push_planar`](zencodec::encode::RowEncoder::push_planar))
 /// and emits the WebP container on
 /// [`RowEncoder::finish_output`](zencodec::encode::RowEncoder::finish_output),
 /// reporting [`OutputTiming::AT_FINISH`](zencodec::encode::OutputTiming::AT_FINISH)

@@ -38,34 +38,34 @@ fmt:
 
 # Build for WASM target with SIMD128
 wasm-build:
-    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features _wasm_profiling --bin profile_wasm
+    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features _wasm_profiling --example profile_wasm
 
 # Run WASM benchmark with wasmtime (requires wasmtime installed)
 # Usage: just wasm-bench path/to/image.webp [iterations]
 wasm-bench webp_path iterations="100":
-    wasmtime run --dir=. --dir=/home --dir=/tmp target/wasm32-wasip1/release/profile_wasm.wasm {{webp_path}} {{iterations}}
+    wasmtime run --dir=. --dir=/home --dir=/tmp target/wasm32-wasip1/release/examples/profile_wasm.wasm {{webp_path}} {{iterations}}
 
 # Run native benchmark for comparison
 # Usage: just native-bench path/to/image.webp [iterations]
 native-bench webp_path iterations="100":
-    cargo run --release --bin profile_wasm --features _wasm_profiling -- {{webp_path}} {{iterations}}
+    cargo run --release --example profile_wasm --features _wasm_profiling -- {{webp_path}} {{iterations}}
 
 # Compare WASM vs native performance
 # Usage: just bench-compare path/to/image.webp [iterations]
 bench-compare webp_path iterations="100":
     @echo "=== Native Performance ==="
-    cargo run --release --bin profile_wasm --features _wasm_profiling -- {{webp_path}} {{iterations}}
+    cargo run --release --example profile_wasm --features _wasm_profiling -- {{webp_path}} {{iterations}}
     @echo ""
     @echo "=== WASM Performance ==="
-    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features _wasm_profiling --bin profile_wasm
-    wasmtime run --dir=. --dir=/home --dir=/tmp target/wasm32-wasip1/release/profile_wasm.wasm {{webp_path}} {{iterations}}
+    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features _wasm_profiling --example profile_wasm
+    wasmtime run --dir=. --dir=/home --dir=/tmp target/wasm32-wasip1/release/examples/profile_wasm.wasm {{webp_path}} {{iterations}}
 
 # Run profiling benchmarks
 profile-decode webp_path="" iterations="100":
-    cargo run --release --bin profile_decode --features _profiling -- {{webp_path}} {{iterations}}
+    cargo run --release --example profile_decode --features _profiling -- {{webp_path}} {{iterations}}
 
 profile-encode png_path="" iterations="10":
-    cargo run --release --bin profile_encode --features _profiling -- {{png_path}} {{iterations}}
+    cargo run --release --example profile_encode --features _profiling -- {{png_path}} {{iterations}}
 
 # Run WASM lib tests via wasmtime, simd128 and scalar (as CI does)
 wasm-test:
@@ -378,9 +378,9 @@ allocation-runner-check:
 encode-dimensions-check:
     cargo test --locked --test encode_dimensions
 
-# Production target model identity plus the existing targeting contracts.
-target-zensim-check:
-    cargo test --locked --features target-zensim --test target_zensim --test target_zensim_a
-
-target-zensim-boundary:
-    cargo test --locked --features target-zensim,__expert --test target_zensim_a -- --nocapture
+# Deferred until `zensim 0.3.0` publishes to crates.io and `target-zensim` returns:
+# target-zensim-check:
+#     cargo test --locked --features target-zensim --test target_zensim --test target_zensim_a
+#
+# target-zensim-boundary:
+#     cargo test --locked --features target-zensim,__expert --test target_zensim_a -- --nocapture

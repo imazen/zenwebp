@@ -61,11 +61,13 @@ git checkout <full-commit-sha>          # the commit the numbers came from
 # lossy/lossless decode (_into + alloc) & lossy/lossless encode (m0/2/4/5/6)
 cargo bench --bench vs_libwebp_zenbench -- --format=llm --rounds=12
 
-# Multi-metric lossy RD sweep (fast-ssim2, butteraugli, zensim-a) & lossless sweep:
-cargo run --release --features target-zensim --example rd_multimetric -- \
+# Multi-metric lossy RD sweep (fast-ssim2, butteraugli, zensim 0.2) & lossless sweep:
+# (zensim-a columns in the 2026-12-10 table were recorded at 248c3a24 before
+# deferring `target-zensim` out of 0.5.0 pending crates.io zensim 0.3.0)
+cargo run --release --example rd_multimetric -- \
   --mode lossy --corpus <png_dir> --methods 0,2,4,5,6 \
   --qs 10,25,35,50,65,75,85,90,95 --out lossy.tsv
-cargo run --release --features target-zensim --example rd_multimetric -- \
+cargo run --release --example rd_multimetric -- \
   --mode lossless --corpus <png_dir> --methods 0,1,2,4,5,6 --q 75 --out lossless.tsv
 
 # Focused legacy harnesses:
