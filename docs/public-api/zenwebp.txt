@@ -6,20 +6,20 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1034 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 967 lines (1171 hidden + 258 excluded-feature)
+# files: zenwebp.txt 1045 lines (supported surface) | zenwebp.features.txt 84 added (features: ablation,analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,target-zensim,testable_dispatch) | zenwebp.internal.txt 968 lines (1172 hidden + 258 excluded-feature)
 
 ## summary
 #
 #   pub modules                                17
-#   pub types (struct/enum/trait/alias)        85
+#   pub types (struct/enum/trait/alias)        86
 #   pub consts/statics                         28
 #   free functions                             78
-#   inherent methods                          304
+#   inherent methods                          313
 #   struct fields                             280
 #   enum variants                             197
 #   re-exports                                 18
-#   trait roster entries (type × trait)       186
-#   auto-trait-complete types                  42
+#   trait roster entries (type × trait)       191
+#   auto-trait-complete types                  43
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
@@ -29,12 +29,12 @@
 #   encoder                         290
 #   heuristics                       14
 #   metadata                         10
-#   mux                             144
+#   mux                             154
 #   oneshot                          16
 #   pixel                            11
 #   zencodec                         53
 
-## items (960 lines)
+## items (970 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -660,6 +660,10 @@ pub mux::MuxFrame::is_lossless: bool
 pub mux::MuxFrame::width: u32
 pub mux::MuxFrame::x_offset: u32
 pub mux::MuxFrame::y_offset: u32
+#[non_exhaustive] pub struct mux::MuxOptions
+pub fn mux::MuxOptions::new() -> Self
+pub fn mux::MuxOptions::preserve_unknown_chunks(&self) -> bool
+pub fn mux::MuxOptions::with_preserve_unknown_chunks(self, bool) -> Self
 pub struct mux::WebPDemuxer<'a>
 pub fn mux::WebPDemuxer<'a>::background_color(&self) -> [u8; 4]
 pub fn mux::WebPDemuxer<'a>::canvas_height(&self) -> u32
@@ -674,24 +678,30 @@ pub fn mux::WebPDemuxer<'a>::is_animated(&self) -> bool
 pub fn mux::WebPDemuxer<'a>::loop_count(&self) -> decoder::LoopCount
 pub fn mux::WebPDemuxer<'a>::new(&'a [u8]) -> mux::MuxResult<Self>
 pub fn mux::WebPDemuxer<'a>::num_frames(&self) -> u32
+pub fn mux::WebPDemuxer<'a>::unknown_chunks(&self) -> impl core::iter::traits::exact_size::ExactSizeIterator<Item = ([u8; 4], &'a [u8])> + '_
 pub fn mux::WebPDemuxer<'a>::xmp(&self) -> core::option::Option<&'a [u8]>
 pub struct mux::WebPMux
+pub fn mux::WebPMux::add_unknown_chunk(&mut self, [u8; 4], alloc::vec::Vec<u8>) -> mux::MuxResult<()>
 pub fn mux::WebPMux::assemble(&self) -> mux::MuxResult<alloc::vec::Vec<u8>>
 pub fn mux::WebPMux::clear_exif(&mut self)
 pub fn mux::WebPMux::clear_icc_profile(&mut self)
+pub fn mux::WebPMux::clear_unknown_chunks(&mut self)
 pub fn mux::WebPMux::clear_xmp(&mut self)
 pub fn mux::WebPMux::downgrade_single_frame_to_static(&mut self)
 pub fn mux::WebPMux::exif(&self) -> core::option::Option<&[u8]>
 pub fn mux::WebPMux::from_data(&[u8]) -> mux::MuxResult<Self>
+pub fn mux::WebPMux::from_data_with_options(&[u8], &mux::MuxOptions) -> mux::MuxResult<Self>
 pub fn mux::WebPMux::icc_profile(&self) -> core::option::Option<&[u8]>
 pub fn mux::WebPMux::new(u32, u32) -> Self
 pub fn mux::WebPMux::num_frames(&self) -> u32
 pub fn mux::WebPMux::push_frame(&mut self, mux::MuxFrame) -> mux::MuxResult<()>
+pub fn mux::WebPMux::retain_unknown_chunks(&mut self, impl core::ops::function::FnMut([u8; 4], &[u8]) -> bool)
 pub fn mux::WebPMux::set_animation(&mut self, [u8; 4], decoder::LoopCount)
 pub fn mux::WebPMux::set_exif(&mut self, alloc::vec::Vec<u8>)
 pub fn mux::WebPMux::set_icc_profile(&mut self, alloc::vec::Vec<u8>)
 pub fn mux::WebPMux::set_image(&mut self, mux::MuxFrame)
 pub fn mux::WebPMux::set_xmp(&mut self, alloc::vec::Vec<u8>)
+pub fn mux::WebPMux::unknown_chunks(&self) -> impl core::iter::traits::exact_size::ExactSizeIterator<Item = ([u8; 4], &[u8])> + '_
 pub fn mux::WebPMux::xmp(&self) -> core::option::Option<&[u8]>
 pub type mux::MuxResult<T> = core::result::Result<T, whereat::at::At<mux::MuxError>>
 pub mod oneshot
@@ -997,7 +1007,7 @@ pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Op
 pub type DecodeResult<T> = core::result::Result<T, whereat::at::At<DecodeError>> [also: decoder]
 pub type EncodeResult<T> = core::result::Result<T, whereat::at::At<EncodeError>> [also: encoder]
 
-## trait impls (58 types)
+## trait impls (59 types)
 
 CostModel: Clone, Copy, Debug, Default, Eq, PartialEq
 DecodeConfig: Clone, Debug, Default, PartialEq
@@ -1038,6 +1048,7 @@ mux::DisposeMethod: Clone, Copy, Debug, Eq, PartialEq
 mux::FrameInfo: Clone, Copy, Debug
 mux::MuxError: Debug, Display, Error, From<DecodeError>, From<EncodeError>, zencodec::error::CategorizedError
 mux::MuxFrame: Clone, Debug
+mux::MuxOptions: Clone, Debug, Default, Eq, PartialEq
 rgb::formats::argb::Argb<u8>: pixel::EncodePixel
 rgb::formats::bgr::Bgr<u8>: pixel::DecodePixel, pixel::EncodePixel
 rgb::formats::bgra::Bgra<u8>: pixel::DecodePixel, pixel::EncodePixel
@@ -1060,7 +1071,7 @@ zencodec::WebpStreamingDecoder: zencodec::traits::decoder::StreamingDecode
 
 ## auto traits
 
-42 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+43 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 DecodeError: !RefUnwindSafe !UnwindSafe
 DecodeRequest<'a>: !RefUnwindSafe !UnwindSafe
 EncodeError: !RefUnwindSafe !UnwindSafe

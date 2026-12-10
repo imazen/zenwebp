@@ -130,112 +130,99 @@ impl zencodec::errors::CategorizedError for ProbeError {
 /// For lossy files, extracts the VP8 base quantizer and reverse-maps it to an
 /// estimated quality level.
 pub fn probe(data: &[u8]) -> Result<WebPProbe, ProbeError> {
-    // Need at least RIFF header (12 bytes) + chunk header (8 bytes) + VP8 frame header (10 bytes)
-    if data.len() < 12 {
-        return Err(ProbeError::TooShort);
-    }
+    use crate::container::{
+        RiffChunkCursor, RiffHeaderError, parse_riff_header, parse_vp8x_header,
+    };
 
-    // Validate RIFF/WEBP container
-    if &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
-        return Err(ProbeError::NotWebP);
-    }
+    let hdr = match parse_riff_header(data) {
+        Ok(h) => h,
+        Err(RiffHeaderError::TooShort) => return Err(ProbeError::TooShort),
+        Err(RiffHeaderError::InvalidRiff(_) | RiffHeaderError::InvalidWebp(_)) => {
+            return Err(ProbeError::NotWebP);
+        }
+        Err(RiffHeaderError::TruncatedFirstChunkHeader) => return Err(ProbeError::Truncated),
+    };
 
-    // Parse chunks to find the bitstream
-    let mut pos = 12;
-    let mut is_extended = false;
-    let mut has_alpha = false;
-    let mut has_animation = false;
-    let mut frame_count = 1u32;
-    let mut canvas_width = 0u32;
-    let mut canvas_height = 0u32;
-    let mut icc_profile = None;
-    let mut bitstream_result = None;
+    match &hdr.first_fourcc {
+        // Simple lossy format: the first chunk is the entire image.
+        b"VP8 " => {
+            let payload = hdr.first_payload_clamped(data);
+            let ParsedBitstream::Lossy(info) = parse_vp8_header(payload)? else {
+                unreachable!()
+            };
+            Ok(WebPProbe {
+                width: info.width,
+                height: info.height,
+                has_alpha: false,
+                has_animation: false,
+                frame_count: 1,
+                bitstream: BitstreamType::Lossy {
+                    quality_estimate: quant_index_to_quality(info.yac_abs),
+                    quantizer_index: info.yac_abs,
+                    has_segment_quant: info.has_segment_quant,
+                    filter_level: info.filter_level,
+                    sharpness_level: info.sharpness_level,
+                },
+                icc_profile: None,
+            })
+        }
+        // Simple lossless format: the first chunk is the entire image.
+        b"VP8L" => {
+            let payload = hdr.first_payload_clamped(data);
+            let (width, height, has_alpha) = parse_vp8l_header(payload).unwrap_or((0, 0, false));
+            Ok(WebPProbe {
+                width,
+                height,
+                has_alpha,
+                has_animation: false,
+                frame_count: 1,
+                bitstream: BitstreamType::Lossless,
+                icc_profile: None,
+            })
+        }
+        // Extended (VP8X) format: walk chunks bounded by `8 + riff_size` in a
+        // single pass, keeping the first VP8X, first ICCP, and first bitstream.
+        b"VP8X" => {
+            let vp8x = parse_vp8x_header(hdr.first_payload_clamped(data));
+            let mut canvas_width = vp8x.map_or(0, |h| h.canvas_width);
+            let mut canvas_height = vp8x.map_or(0, |h| h.canvas_height);
+            let mut has_alpha = vp8x.is_some_and(|h| h.has_alpha);
+            let has_animation = vp8x.is_some_and(|h| h.is_animated);
+            let mut anmf_count = 0u32;
+            let mut seen_icc = false;
+            let mut icc_profile = None;
+            let mut bitstream_result = None;
 
-    while pos + 8 <= data.len() {
-        let fourcc = &data[pos..pos + 4];
-        let chunk_size =
-            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-                as usize;
-        let payload_start = pos + 8;
-        let payload_end = (payload_start + chunk_size).min(data.len());
-
-        match fourcc {
-            b"VP8 "
-                // Lossy bitstream — parse frame header for quantizer
-                if bitstream_result.is_none() => {
-                    bitstream_result = Some(parse_vp8_header(&data[payload_start..payload_end])?);
-                }
-            b"VP8L"
-                // Lossless bitstream
-                if bitstream_result.is_none() => {
-                    // Parse VP8L header for dimensions
-                    if payload_end - payload_start >= 5 {
-                        let signature = data[payload_start];
-                        if signature == 0x2f {
-                            let bits = u32::from_le_bytes([
-                                data[payload_start + 1],
-                                data[payload_start + 2],
-                                data[payload_start + 3],
-                                data[payload_start + 4],
-                            ]);
-                            let w = (bits & 0x3FFF) + 1;
-                            let h = ((bits >> 14) & 0x3FFF) + 1;
-                            has_alpha = ((bits >> 28) & 1) != 0;
+            let mut cursor = RiffChunkCursor::new(data, hdr.second_chunk_pos, hdr.riff_end);
+            while let Some(chunk) = cursor.next_chunk() {
+                match &chunk.fourcc {
+                    b"VP8 " if bitstream_result.is_none() => {
+                        bitstream_result = Some(parse_vp8_header(chunk.payload_clamped(data))?);
+                    }
+                    b"VP8L" if bitstream_result.is_none() => {
+                        if vp8x.is_none()
+                            && let Some((w, h, alpha)) =
+                                parse_vp8l_header(chunk.payload_clamped(data))
+                        {
                             canvas_width = w;
                             canvas_height = h;
+                            has_alpha = alpha;
                         }
+                        bitstream_result = Some(ParsedBitstream::Lossless);
                     }
-                    bitstream_result = Some(ParsedBitstream::Lossless);
-                }
-            b"VP8X" => {
-                // Extended format header
-                is_extended = true;
-                if payload_end - payload_start >= 10 {
-                    let flags = data[payload_start];
-                    has_alpha = (flags & 0x10) != 0;
-                    has_animation = (flags & 0x02) != 0;
-                    let has_icc = (flags & 0x20) != 0;
-                    let _ = has_icc; // used to know if ICCP chunk expected
-                    canvas_width = u32::from_le_bytes([
-                        data[payload_start + 4],
-                        data[payload_start + 5],
-                        data[payload_start + 6],
-                        0,
-                    ]) + 1;
-                    canvas_height = u32::from_le_bytes([
-                        data[payload_start + 7],
-                        data[payload_start + 8],
-                        data[payload_start + 9],
-                        0,
-                    ]) + 1;
-                }
-            }
-            b"ANIM" => {
-                // Animation global parameters — frame count comes from ANMF chunks
-            }
-            b"ANMF"
-                // Animation frame — count them and parse the first one's bitstream
-                if has_animation => {
-                    frame_count = frame_count.max(1);
-                    // Each ANMF has a sub-bitstream; parse the first one for quality
-                    if bitstream_result.is_none() && payload_end - payload_start >= 24 {
-                        // ANMF payload: 16 bytes header + sub-chunks
-                        let sub_start = payload_start + 16;
-                        if sub_start + 8 <= payload_end {
-                            let sub_fourcc = &data[sub_start..sub_start + 4];
-                            let sub_size = u32::from_le_bytes([
-                                data[sub_start + 4],
-                                data[sub_start + 5],
-                                data[sub_start + 6],
-                                data[sub_start + 7],
-                            ]) as usize;
-                            let sub_payload_start = sub_start + 8;
-                            let sub_payload_end = (sub_payload_start + sub_size).min(payload_end);
+                    b"ANMF" if has_animation => {
+                        anmf_count += 1;
+                        let payload = chunk.payload_clamped(data);
+                        if bitstream_result.is_none() && payload.len() >= 24 {
+                            let sub = &payload[16..];
+                            let sub_fourcc = &sub[0..4];
+                            let sub_size =
+                                u32::from_le_bytes([sub[4], sub[5], sub[6], sub[7]]) as usize;
+                            let sub_end = 8usize.saturating_add(sub_size).min(sub.len());
+                            let sub_payload = &sub[8..sub_end];
                             match sub_fourcc {
                                 b"VP8 " => {
-                                    bitstream_result = Some(parse_vp8_header(
-                                        &data[sub_payload_start..sub_payload_end],
-                                    )?);
+                                    bitstream_result = Some(parse_vp8_header(sub_payload)?);
                                 }
                                 b"VP8L" => {
                                     bitstream_result = Some(ParsedBitstream::Lossless);
@@ -244,65 +231,53 @@ pub fn probe(data: &[u8]) -> Result<WebPProbe, ProbeError> {
                             }
                         }
                     }
+                    b"ICCP" if !seen_icc => {
+                        seen_icc = true;
+                        let payload = chunk.payload_clamped(data);
+                        if !payload.is_empty() {
+                            icc_profile = Some(payload.to_vec());
+                        }
+                    }
+                    _ => {}
                 }
-            b"ICCP"
-                if payload_end > payload_start => {
-                    icc_profile = Some(data[payload_start..payload_end].to_vec());
-                }
-            _ => {}
-        }
+            }
 
-        // Advance to next chunk (chunks are 2-byte aligned)
-        pos = payload_start + ((chunk_size + 1) & !1);
+            let parsed = bitstream_result.ok_or(ProbeError::Truncated)?;
+            let bitstream = match parsed {
+                ParsedBitstream::Lossy(info) => BitstreamType::Lossy {
+                    quality_estimate: quant_index_to_quality(info.yac_abs),
+                    quantizer_index: info.yac_abs,
+                    has_segment_quant: info.has_segment_quant,
+                    filter_level: info.filter_level,
+                    sharpness_level: info.sharpness_level,
+                },
+                ParsedBitstream::Lossless => BitstreamType::Lossless,
+            };
+
+            Ok(WebPProbe {
+                width: canvas_width,
+                height: canvas_height,
+                has_alpha,
+                has_animation,
+                frame_count: if has_animation { anmf_count } else { 1 },
+                bitstream,
+                icc_profile,
+            })
+        }
+        _ => Err(ProbeError::Truncated),
     }
+}
 
-    // Count ANMF chunks for animated images
-    if has_animation {
-        frame_count = 0;
-        let mut scan_pos = 12;
-        while scan_pos + 8 <= data.len() {
-            let fourcc = &data[scan_pos..scan_pos + 4];
-            let chunk_size = u32::from_le_bytes([
-                data[scan_pos + 4],
-                data[scan_pos + 5],
-                data[scan_pos + 6],
-                data[scan_pos + 7],
-            ]) as usize;
-            if fourcc == b"ANMF" {
-                frame_count += 1;
-            }
-            scan_pos = scan_pos + 8 + ((chunk_size + 1) & !1);
-        }
+/// Parse `(width, height, has_alpha)` from a 5-byte VP8L header if valid.
+fn parse_vp8l_header(payload: &[u8]) -> Option<(u32, u32, bool)> {
+    if payload.len() < 5 || payload[0] != 0x2f {
+        return None;
     }
-
-    let parsed = bitstream_result.ok_or(ProbeError::Truncated)?;
-
-    let bitstream = match parsed {
-        ParsedBitstream::Lossy(info) => {
-            if !is_extended {
-                canvas_width = info.width;
-                canvas_height = info.height;
-            }
-            BitstreamType::Lossy {
-                quality_estimate: quant_index_to_quality(info.yac_abs),
-                quantizer_index: info.yac_abs,
-                has_segment_quant: info.has_segment_quant,
-                filter_level: info.filter_level,
-                sharpness_level: info.sharpness_level,
-            }
-        }
-        ParsedBitstream::Lossless => BitstreamType::Lossless,
-    };
-
-    Ok(WebPProbe {
-        width: canvas_width,
-        height: canvas_height,
-        has_alpha,
-        has_animation,
-        frame_count,
-        bitstream,
-        icc_profile,
-    })
+    let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+    let w = (bits & 0x3FFF) + 1;
+    let h = ((bits >> 14) & 0x3FFF) + 1;
+    let has_alpha = ((bits >> 28) & 1) != 0;
+    Some((w, h, has_alpha))
 }
 
 impl WebPProbe {

@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use zencodec::CodecErrorExt;
 use zencodec::decode::{DecodeJob, DecoderConfig};
 use zencodec::inventory::{Disposition, Inventory, MetadataKind, PartKind, PartTag};
-use zenwebp::mux::{AnimationConfig, AnimationEncoder, WebPMux};
+use zenwebp::mux::{AnimationConfig, AnimationEncoder, MuxOptions, WebPMux};
 use zenwebp::zencodec::WebpDecoderConfig;
 use zenwebp::{EncodeRequest, EncoderConfig, LossyConfig, PixelLayout};
 
@@ -550,19 +550,37 @@ fn unknown_chunk_between_anmf_is_skipped() {
 }
 
 #[test]
-fn mux_roundtrip_drops_unknown_and_duplicate_chunks() {
-    // `WebPMux::from_data` keeps only chunk types it models, once each. The
-    // inventory shows what a mux round trip would silently lose.
-    let (data, ..) = everything_still();
+fn mux_roundtrip_preserves_unknown_chunks_and_deduplicates_metadata() {
+    // `WebPMux::from_data` preserves top-level unknown chunks by default and
+    // deduplicates ICCP/EXIF/XMP to the first occurrence. Opting out via
+    // `MuxOptions::with_preserve_unknown_chunks(false)` or
+    // `clear_unknown_chunks()` strips unknown chunks.
+    let (data, _, first_exif, _) = everything_still();
     let data = &data[..data.len() - 4];
+
+    // Default: unknown `ZEN1` chunk is preserved, duplicate `EXIF` collapses to first.
     let mux = WebPMux::from_data(data).unwrap();
     let out = mux.assemble().unwrap();
-    let names: Vec<_> = chunks_of(&out).into_iter().map(|c| c.0).collect();
+    let out_chunks = chunks_of(&out);
+    let names: Vec<_> = out_chunks.iter().map(|c| c.0).collect();
     assert!(
-        !names.contains(b"ZEN1"),
-        "unknown chunk should be dropped: {names:?}"
+        names.contains(b"ZEN1"),
+        "unknown chunk should be preserved by default: {names:?}"
     );
     assert_eq!(names.iter().filter(|n| *n == b"EXIF").count(), 1);
+    let kept_exif = out_chunks.iter().find(|c| &c.0 == b"EXIF").unwrap();
+    assert_eq!(kept_exif.1, first_exif, "first EXIF wins on mux roundtrip");
+
+    // Configurable opt-out on load: unknown chunks are stripped.
+    let opts = MuxOptions::new().with_preserve_unknown_chunks(false);
+    let mux_stripped = WebPMux::from_data_with_options(data, &opts).unwrap();
+    let out_stripped = mux_stripped.assemble().unwrap();
+    let names_stripped: Vec<_> = chunks_of(&out_stripped).into_iter().map(|c| c.0).collect();
+    assert!(
+        !names_stripped.contains(b"ZEN1"),
+        "unknown chunk should be dropped when preserve_unknown_chunks=false: {names_stripped:?}"
+    );
+    assert_eq!(names_stripped.iter().filter(|n| *n == b"EXIF").count(), 1);
 }
 
 // ── Malformed input never errors ────────────────────────────────────────────
@@ -698,8 +716,11 @@ fn trailing_data_after_a_vp8x_file_is_ignored() {
     let last = inv.get(inv.children(None).pop().unwrap()).unwrap();
     assert_eq!(last.disposition(), Disposition::Trailing);
     assert_eq!(last.range().end, data.len() as u64);
-    let d = last.detail().unwrap();
-    assert!(!d.contains("read_data"), "{d}");
+    assert!(
+        last.detail().is_none(),
+        "no reader scans trailing bytes: {:?}",
+        last.detail()
+    );
     // The same bytes after a simple-format file are harmless too.
     let mut simple = lossless_rgb();
     simple.extend(b"trailing junk, longer than a chunk header");
@@ -882,25 +903,23 @@ fn oracle_exiftool_chunk_list() {
     assert!(failures.is_empty(), "differences:\n{}", failures.join("\n"));
 }
 
-/// The three container walkers disagree on metadata: `WebPDecoder` (the zencodec
-/// path, which the inventory follows) keeps the first ICCP/EXIF/XMP and ignores
-/// the VP8X flags; `WebPDemuxer` keeps the last one and only when the flag is
-/// set.
+/// The container walkers agree on metadata (#111): both `WebPDecoder` and
+/// `WebPDemuxer` keep the first ICCP/EXIF/XMP and do not gate them on VP8X
+/// metadata flags.
 #[test]
-fn current_behaviour_decoder_and_demuxer_disagree_on_metadata() {
+fn unified_decoder_and_demuxer_agree_on_metadata() {
     let (mut data, _, exif, _) = everything_still_no_junk();
-    let second_exif = b"II*\0second-exif-ignored".to_vec();
-    // Flags say EXIF present: decoder keeps the first, demuxer the last.
+    // Flags say EXIF present: both decoder and demuxer keep the first.
     let info = WebpDecoderConfig::new().job().probe(&data).unwrap();
     assert_eq!(info.embedded_metadata.exif.as_deref(), Some(&exif[..]));
     let demux = zenwebp::mux::WebPDemuxer::new(&data).unwrap();
-    assert_eq!(demux.exif(), Some(&second_exif[..]));
-    // Flag cleared: decoder still reports EXIF, demuxer reports none.
+    assert_eq!(demux.exif(), Some(&exif[..]));
+    // Flag cleared: both decoder and demuxer still report the first EXIF.
     data[20] &= !0x08;
     let info = WebpDecoderConfig::new().job().probe(&data).unwrap();
     assert_eq!(info.embedded_metadata.exif.as_deref(), Some(&exif[..]));
     let demux = zenwebp::mux::WebPDemuxer::new(&data).unwrap();
-    assert_eq!(demux.exif(), None);
+    assert_eq!(demux.exif(), Some(&exif[..]));
 }
 
 // ── Review round 1: dispositions per zencodec entry point ───────────────────
@@ -982,8 +1001,9 @@ fn vp8x_still(w: u32, h: u32, flags: u8) -> Vec<u8> {
     v
 }
 
-/// Review F1: `decode()` takes a lossy VP8X still's pixels from `WebPDemuxer`,
-/// which keeps the LAST VP8 and the LAST ALPH; the native decoder keeps the first.
+/// Review F1 (updated for #111): all container walkers use first-wins on
+/// duplicate `VP8 ` and `ALPH` chunks and reject stills carrying both `VP8L`
+/// and `VP8 `.
 #[test]
 fn review_f1_duplicate_image_chunks_follow_decode() {
     let a = lossy_seed(32, 24, 0);
@@ -997,22 +1017,16 @@ fn review_f1_duplicate_image_chunks_follow_decode() {
     ]);
     assert_eq!(
         zc_pixels(&data),
-        zc_pixels(&b),
-        "decode() uses the last VP8"
+        zc_pixels(&a),
+        "decode() uses the first VP8 (matching WebPDecoder)"
     );
-    assert_ne!(zc_pixels(&data), zc_pixels(&a));
+    assert_ne!(zc_pixels(&data), zc_pixels(&b));
     let inv = inventory_of(&data);
     let vp8 = find(&inv, "VP8 ");
-    assert_eq!(vp8[0].disposition(), Disposition::Skipped, "{inv}");
-    assert_eq!(vp8[1].disposition(), Disposition::ImageData, "{inv}");
-    assert!(
-        vp8[1]
-            .detail()
-            .unwrap()
-            .contains("native WebPDecoder would use the first")
-    );
+    assert_eq!(vp8[0].disposition(), Disposition::ImageData, "{inv}");
+    assert_eq!(vp8[1].disposition(), Disposition::Skipped, "{inv}");
 
-    // Duplicate ALPH: the last plane is applied.
+    // Duplicate ALPH: the first plane is applied.
     let (la, lb) = (lossy_alpha_seed(32, 24, 0), lossy_alpha_seed(32, 24, 0x5a));
     let (ca, cb) = (chunks_of(&la), chunks_of(&lb));
     let two = riff(&[
@@ -1021,37 +1035,46 @@ fn review_f1_duplicate_image_chunks_follow_decode() {
         (*b"ALPH", chunk_payload(&cb, b"ALPH")),
         (*b"VP8 ", chunk_payload(&ca, b"VP8 ")),
     ]);
-    let second_only = riff(&[
+    let first_only = riff(&[
         (*b"VP8X", chunk_payload(&ca, b"VP8X")),
-        (*b"ALPH", chunk_payload(&cb, b"ALPH")),
+        (*b"ALPH", chunk_payload(&ca, b"ALPH")),
         (*b"VP8 ", chunk_payload(&ca, b"VP8 ")),
     ]);
-    assert_eq!(zc_pixels(&two), zc_pixels(&second_only));
+    assert_eq!(zc_pixels(&two), zc_pixels(&first_only));
     let inv = inventory_of(&two);
     let alph = find(&inv, "ALPH");
-    assert_eq!(alph[0].disposition(), Disposition::Skipped, "{inv}");
-    assert!(alph[1].disposition().is_consumed(), "{inv}");
+    assert!(alph[0].disposition().is_consumed(), "{inv}");
+    assert_eq!(alph[1].disposition(), Disposition::Skipped, "{inv}");
 
-    // [VP8L, VP8 ]: the native decoder rejects the file, the demuxer path decodes the VP8.
+    // [VP8L, VP8 ] and [VP8 , VP8L]: rejected consistently by both decoder and demuxer.
     let ll = chunk_payload(&chunks_of(&lossless_rgb()), b"VP8L");
     let vp8_32 = chunk_payload(&chunks_of(&a), b"VP8 ");
-    let mixed = riff(&[
-        (*b"VP8X", vp8x_still(32, 24, 0)),
-        (*b"VP8L", ll),
-        (*b"VP8 ", vp8_32),
-    ]);
-    assert!(WebpDecoderConfig::new().decode(&mixed).is_ok());
-    let inv = inventory_of(&mixed);
-    assert_eq!(
-        find(&inv, "VP8L")[0].disposition(),
-        Disposition::Skipped,
-        "{inv}"
-    );
-    assert_eq!(
-        find(&inv, "VP8 ")[0].disposition(),
-        Disposition::ImageData,
-        "{inv}"
-    );
+    for mixed in [
+        riff(&[
+            (*b"VP8X", vp8x_still(32, 24, 0)),
+            (*b"VP8L", ll.clone()),
+            (*b"VP8 ", vp8_32.clone()),
+        ]),
+        riff(&[
+            (*b"VP8X", vp8x_still(32, 24, 0)),
+            (*b"VP8 ", vp8_32),
+            (*b"VP8L", ll),
+        ]),
+    ] {
+        assert!(WebpDecoderConfig::new().decode(&mixed).is_err());
+        assert!(zenwebp::mux::WebPDemuxer::new(&mixed).is_err());
+        let inv = inventory_of(&mixed);
+        assert_eq!(
+            find(&inv, "VP8L")[0].disposition(),
+            Disposition::Skipped,
+            "{inv}"
+        );
+        assert_eq!(
+            find(&inv, "VP8 ")[0].disposition(),
+            Disposition::Skipped,
+            "{inv}"
+        );
+    }
 }
 
 /// Review F2: when `read_data` fails on a VP8X lossy still that the demuxer
@@ -1123,34 +1146,36 @@ fn review_f2_trailing_bytes_drop_metadata_in_decode() {
     );
 }
 
-/// Review F3: `detect::probe` (source_encoding_details) reads chunks the decoder skips.
+/// Review F3 (updated for #111): `detect::probe` shares the unified container
+/// walker — it stops after a simple image, stays inside `8 + riff_size`, and
+/// keeps the first `VP8X` and first `ICCP`.
 #[test]
 fn review_f3_probe_view_of_skipped_chunks() {
-    // (a) ICCP after a simple image, and past the RIFF end.
+    // (a) ICCP after a simple image, and past the RIFF end: ignored by all readers.
     let vp8l = chunk_payload(&chunks_of(&lossless_rgb()), b"VP8L");
     let icc = b"ICC-after-simple-image-serial-777".to_vec();
     let after = riff(&[(*b"VP8L", vp8l.clone()), (*b"ICCP", icc.clone())]);
     let mut past_end = riff(&[(*b"VP8L", vp8l)]);
     past_end.extend(chunk_bytes(b"ICCP", &icc));
-    for data in [after, past_end] {
+    for (is_past_end, data) in [(false, after), (true, past_end)] {
         let out = WebpDecoderConfig::new().decode(&data).unwrap();
         assert!(out.info().source_color.icc_profile.is_none());
         assert_eq!(
-            webp_probe(out.source_encoding_details())
-                .icc_profile
-                .as_deref(),
-            Some(&icc[..])
+            webp_probe(out.source_encoding_details()).icc_profile,
+            None,
+            "detect::probe stops after simple VP8L / RIFF end"
         );
         let inv = inventory_of(&data);
-        let part = find(&inv, "ICCP")[0];
-        assert_eq!(
-            part.disposition(),
-            Disposition::Metadata(MetadataKind::Icc),
-            "{inv}"
-        );
-        assert!(part.detail().unwrap().contains("source_encoding_details"));
+        if is_past_end {
+            assert!(find(&inv, "ICCP").is_empty(), "{inv}");
+            let last = inv.get(inv.children(None).pop().unwrap()).unwrap();
+            assert_eq!(last.disposition(), Disposition::Trailing, "{inv}");
+        } else {
+            let part = find(&inv, "ICCP")[0];
+            assert_eq!(part.disposition(), Disposition::Skipped, "{inv}");
+        }
     }
-    // (b) duplicate ICCP in a VP8X still: ImageInfo keeps the first, WebPProbe the last.
+    // (b) duplicate ICCP in a VP8X still: both ImageInfo and WebPProbe keep the first.
     let vp8 = chunk_payload(&chunks_of(&lossy_seed(16, 16, 2)), b"VP8 ");
     let data = riff(&[
         (*b"VP8X", vp8x_still(16, 16, 0x20)),
@@ -1167,7 +1192,7 @@ fn review_f3_probe_view_of_skipped_chunks() {
         webp_probe(out.source_encoding_details())
             .icc_profile
             .as_deref(),
-        Some(&b"second-icc-skipped"[..])
+        Some(&b"first-icc"[..])
     );
     let inv = inventory_of(&data);
     let iccs = find(&inv, "ICCP");
@@ -1175,27 +1200,18 @@ fn review_f3_probe_view_of_skipped_chunks() {
         iccs[0].disposition(),
         Disposition::Metadata(MetadataKind::Icc)
     );
-    assert_eq!(
-        iccs[1].disposition(),
-        Disposition::Metadata(MetadataKind::Icc),
-        "{inv}"
-    );
-    assert!(iccs[1].detail().unwrap().contains("duplicate"));
-    // (c) a second VP8X feeds WebPProbe's size and alpha.
+    assert_eq!(iccs[1].disposition(), Disposition::Skipped, "{inv}");
+    // (c) a second VP8X is ignored by detect::probe (first VP8X wins).
     let data = riff(&[
         (*b"VP8X", vp8x_still(16, 16, 0)),
         (*b"VP8 ", vp8),
         (*b"VP8X", vec![0x10, 0, 0, 0, 0xff, 0x0f, 0, 0xff, 0x0f, 0]),
     ]);
     let p = probe_details(&WebpDecoderConfig::new().job().probe(&data).unwrap());
-    assert_eq!((p.width, p.has_alpha), (4096, true));
+    assert_eq!((p.width, p.has_alpha), (16, false));
     let inv = inventory_of(&data);
-    assert!(
-        find(&inv, "VP8X")[1]
-            .detail()
-            .unwrap()
-            .contains("WebPProbe")
-    );
+    assert_eq!(find(&inv, "VP8X")[1].disposition(), Disposition::Skipped);
+    assert!(field_children(&inv, find(&inv, "VP8X")[1]).is_empty());
     // (d) animated file with a top-level VP8 before the first ANMF: WebPProbe's quality comes from it.
     let mut chunks = chunks_of(&animation());
     let i = chunks.iter().position(|c| &c.0 == b"ANMF").unwrap();
@@ -1899,35 +1915,50 @@ fn review2_r5_probe_bitstream_owner_in_file_order() {
     );
 }
 
-/// R7: a truncated final ICCP is clamped and delivered through `WebPProbe`.
+/// R7 (updated for #111): a truncated final ICCP in a VP8X file is clamped and
+/// delivered through `WebPProbe`; after a simple `VP8 ` chunk, `detect::probe`
+/// stops at the image chunk and does not read it.
 #[test]
 fn review2_r7_truncated_final_iccp_is_still_metadata() {
     let vp8 = chunk_payload(&chunks_of(&lossy_seed(16, 16, 2)), b"VP8 ");
     let mut simple = riff(&[(*b"VP8 ", vp8.clone()), (*b"ICCP", vec![0x77; 8])]);
     simple.pop(); // 7 of the declared 8 payload bytes remain
+    let out_simple = WebpDecoderConfig::new().decode(&simple).unwrap();
+    assert_eq!(
+        webp_probe(out_simple.source_encoding_details()).icc_profile,
+        None,
+        "detect::probe stops after simple VP8"
+    );
+    let inv_simple = inventory_of(&simple);
+    let iccp_simple = find(&inv_simple, "ICCP")[0];
+    assert_eq!(
+        iccp_simple.disposition(),
+        Disposition::Malformed,
+        "{inv_simple}"
+    );
+    assert!(iccp_simple.detail().unwrap().contains("only 7 are present"));
+
     let mut ext = riff(&[
         (*b"VP8X", vp8x_still(16, 16, 0x20)),
         (*b"VP8 ", vp8),
         (*b"ICCP", vec![0x77; 8]),
     ]);
     ext.pop();
-    for data in [simple, ext] {
-        let out = WebpDecoderConfig::new().decode(&data).unwrap();
-        assert_eq!(
-            webp_probe(out.source_encoding_details())
-                .icc_profile
-                .as_deref(),
-            Some(&[0x77u8; 7][..])
-        );
-        let inv = inventory_of(&data);
-        let iccp = find(&inv, "ICCP")[0];
-        assert_eq!(
-            iccp.disposition(),
-            Disposition::Metadata(MetadataKind::Icc),
-            "{inv}"
-        );
-        assert!(iccp.detail().unwrap().contains("only 7 are present"));
-    }
+    let out = WebpDecoderConfig::new().decode(&ext).unwrap();
+    assert_eq!(
+        webp_probe(out.source_encoding_details())
+            .icc_profile
+            .as_deref(),
+        Some(&[0x77u8; 7][..])
+    );
+    let inv = inventory_of(&ext);
+    let iccp = find(&inv, "ICCP")[0];
+    assert_eq!(
+        iccp.disposition(),
+        Disposition::Metadata(MetadataKind::Icc),
+        "{inv}"
+    );
+    assert!(iccp.detail().unwrap().contains("only 7 are present"));
 }
 
 /// R9: `read_data`'s first-chunk header checks are modelled for simple files.
@@ -2043,20 +2074,33 @@ fn review3_n1_truncated_last_chunk_is_image_data_with_a_conditional_note() {
         );
     }
 
-    // Cut 20 bytes: decode fails, and the wording still says "when they suffice".
+    // Cut 20 bytes from a single VP8: decode fails, and the wording still says "when they suffice".
     let vp8 = chunk_payload(&chunks_of(&lossy_seed(32, 24, 2)), b"VP8 ");
     let mut data = riff(&[
         (*b"VP8X", vp8x_still(32, 24, 0x20)),
         (*b"ICCP", b"icc".to_vec()),
         (*b"VP8 ", vp8.clone()),
-        (*b"VP8 ", vp8),
     ]);
     data.truncate(data.len() - 20);
     assert!(WebpDecoderConfig::new().decode(&data).is_err());
     let inv = inventory_of(&data);
-    let last = find(&inv, "VP8 ").into_iter().next_back().unwrap();
-    assert_eq!(last.disposition(), Disposition::ImageData, "{inv}");
-    assert!(last.detail().unwrap().contains("when they suffice"));
+    let img = find(&inv, "VP8 ")[0];
+    assert_eq!(img.disposition(), Disposition::ImageData, "{inv}");
+    assert!(img.detail().unwrap().contains("when they suffice"));
+
+    // With two VP8 chunks where the second is truncated, first-wins decodes the first cleanly.
+    let mut dup_data = riff(&[
+        (*b"VP8X", vp8x_still(32, 24, 0x20)),
+        (*b"ICCP", b"icc".to_vec()),
+        (*b"VP8 ", vp8.clone()),
+        (*b"VP8 ", vp8),
+    ]);
+    dup_data.truncate(dup_data.len() - 20);
+    assert!(WebpDecoderConfig::new().decode(&dup_data).is_ok());
+    let inv_dup = inventory_of(&dup_data);
+    let vp8s = find(&inv_dup, "VP8 ");
+    assert_eq!(vp8s[0].disposition(), Disposition::ImageData, "{inv_dup}");
+    assert_eq!(vp8s[1].disposition(), Disposition::Malformed, "{inv_dup}");
 
     // Simple files: a truncated VP8 still decodes (ImageData); a truncated VP8L fails (Malformed).
     let vp8 = chunk_payload(&chunks_of(&lossy_seed(64, 64, 4)), b"VP8 ");
@@ -2156,7 +2200,9 @@ fn review3_n2_first_partition_under_two_bytes() {
         "{inv}"
     );
 
-    // Two VP8 chunks in a VP8X still: decode() uses the last, detect::probe fails on the first.
+    // Two VP8 chunks in a VP8X still: with first-wins (#111), both decode()
+    // and detect::probe fail on the first (corrupt) VP8 rather than silently
+    // decoding the second.
     let good = chunk_payload(&chunks_of(&lossy_seed(16, 16, 2)), b"VP8 ");
     let data = riff(&[
         (*b"VP8X", vp8x_still(16, 16, 0x20)),
@@ -2166,7 +2212,7 @@ fn review3_n2_first_partition_under_two_bytes() {
         (*b"ICCP", b"icc-dup".to_vec()),
     ]);
     assert!(zenwebp::detect::probe(&data).is_err());
-    assert!(WebpDecoderConfig::new().decode(&data).is_ok());
+    assert!(WebpDecoderConfig::new().decode(&data).is_err());
     let inv = inventory_of(&data);
     let iccs = find(&inv, "ICCP");
     assert_eq!(iccs[1].disposition(), Disposition::Skipped, "{inv}");
@@ -2559,10 +2605,11 @@ fn review4_q4_partial_cover() {
     }
 }
 
-/// Q3: bytes other readers read carry a note (or a small Structure child).
+/// Q3 (updated for #111): unified container walk eliminates divergent trailing
+/// and duplicate-VP8X reads while keeping truncated-header and dropped-ALPH notes.
 #[test]
 fn review4_q3_other_readers() {
-    // (b) a second VP8X: detect::probe reads its 10 bytes.
+    // (b) a second VP8X is skipped with no detect::probe child (first VP8X wins).
     let vp8 = chunk_payload(&chunks_of(&lossy_seed(16, 16, 2)), b"VP8 ");
     let data = riff(&[
         (*b"VP8X", vp8x_still(16, 16, 0)),
@@ -2571,33 +2618,26 @@ fn review4_q3_other_readers() {
     ]);
     let inv = inventory_of(&data);
     let second = find(&inv, "VP8X")[1];
-    let kids = field_children(&inv, second);
-    assert_eq!(kids.len(), 1, "{inv}");
-    assert_eq!(kids[0].disposition(), Disposition::Structure);
-    assert_eq!(kids[0].range().end - kids[0].range().start, 10);
-    // ... also after a simple image.
+    assert_eq!(second.disposition(), Disposition::Skipped, "{inv}");
+    assert!(field_children(&inv, second).is_empty(), "{inv}");
+    // ... also after a simple image: detect::probe stops after simple VP8.
     let data = riff(&[
         (*b"VP8 ", vp8.clone()),
         (*b"VP8X", vec![0x10, 0, 0, 0, 7, 0, 0, 7, 0, 0]),
     ]);
     let inv = inventory_of(&data);
-    assert_eq!(
-        field_children(&inv, find(&inv, "VP8X")[0]).len(),
-        1,
+    assert!(
+        field_children(&inv, find(&inv, "VP8X")[0]).is_empty(),
         "{inv}"
     );
 
-    // (c) trailing bytes after a VP8X file name the readers.
+    // (c) trailing bytes after a VP8X file are ignored by every reader.
     let mut data = riff(&[(*b"VP8X", vp8x_still(16, 16, 0)), (*b"VP8 ", vp8.clone())]);
     data.extend(b"ZZZZ\x04\0\0\0abcd");
     let inv = inventory_of(&data);
     let last = inv.get(inv.children(None).pop().unwrap()).unwrap();
     assert_eq!(last.disposition(), Disposition::Trailing);
-    let d = last.detail().unwrap();
-    assert!(
-        !d.contains("read_data") && d.contains("detect::probe"),
-        "{d}"
-    );
+    assert!(last.detail().is_none(), "{:?}", last.detail());
 
     // (d) a truncated simple VP8L: the 5-byte header is Structure.
     let mut ll = riff(&[(*b"VP8L", lossless_rgba_vp8l(16, 16, 1))]);
@@ -2629,7 +2669,7 @@ fn review4_q3_other_readers() {
         "{inv}"
     );
 
-    // (e)(f) ALPH notes on the demuxer path.
+    // (e)(f) ALPH notes on the unified first-wins demuxer path.
     let (la, lb) = (lossy_alpha_seed(32, 24, 0), lossy_alpha_seed(32, 24, 0x5a));
     let (ca, cb) = (chunks_of(&la), chunks_of(&lb));
     let two = riff(&[
@@ -2640,20 +2680,25 @@ fn review4_q3_other_readers() {
     ]);
     let inv = inventory_of(&two);
     let alph = find(&inv, "ALPH");
+    assert_eq!(alph[0].disposition(), Disposition::ImageData, "{inv}");
+    assert_eq!(alph[1].disposition(), Disposition::Skipped, "{inv}");
     assert!(
-        alph[0]
+        !alph[0]
             .detail()
-            .unwrap()
-            .contains("falls back to WebPDecoder")
+            .unwrap_or("")
+            .contains("falls back to WebPDecoder"),
+        "{inv}"
     );
     let mut cleared = two.clone();
     cleared[20] &= !0x10;
     let inv = inventory_of(&cleared);
-    let last = find(&inv, "ALPH").into_iter().next_back().unwrap();
-    assert_eq!(last.disposition(), Disposition::Dropped);
+    let alph = find(&inv, "ALPH");
+    assert_eq!(alph[0].disposition(), Disposition::Dropped, "{inv}");
     assert!(
-        last.detail()
+        alph[0]
+            .detail()
             .unwrap()
             .contains("a corrupt ALPH makes decode() fail")
     );
+    assert_eq!(alph[1].disposition(), Disposition::Skipped, "{inv}");
 }

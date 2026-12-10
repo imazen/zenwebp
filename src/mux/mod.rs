@@ -19,6 +19,6 @@ mod error;
 
 pub use anim::{AnimationConfig, AnimationEncoder};
 pub use anim_decode::{AnimFrame, AnimationDecoder, AnimationInfo, FrameInfo};
-pub use assemble::{MuxFrame, WebPMux};
+pub use assemble::{MuxFrame, MuxOptions, WebPMux};
 pub use demux::{BlendMethod, DemuxFrame, DemuxFrameIter, DisposeMethod, WebPDemuxer};
 pub use error::{MuxError, MuxResult};
