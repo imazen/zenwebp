@@ -15,7 +15,8 @@ zenwebp is a pure-Rust WebP codec — lossy (VP8) and lossless (VP8L) encode and
 decode, plus alpha, animation, and ICC/EXIF/XMP metadata. No C dependencies,
 `#![forbid(unsafe_code)]`, and `no_std`-compatible (just `alloc`). It is
 SIMD-accelerated on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128) via
-runtime CPU detection, and tracks libwebp on both features and performance.
+runtime CPU detection, matching libwebp's feature set while running faster on
+decode and producing smaller lossy files at equal perceptual quality.
 
 ## Quick start
 
@@ -308,6 +309,19 @@ let config = LossyConfig::new().with_quality(75.0).with_method(6);
 let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode()?;
 ```
 
+
+## Status
+
+**Preview** (`0.5.x`): production-tested for lossy, lossless, alpha, animation,
+and metadata; API is stabilizing toward `1.0` (`cargo semver-checks` gated on
+releases).
+
+**Not supported** (use `webpx` if you require these):
+- Incremental partial-byte decoding (streaming `push_decoder` emits 16-row strips
+  from a complete input buffer, not chunked network reads)
+- Decode-time crop or scale (compose with `zenresize` after decode)
+- Multi-partition VP8 token streams (`>1` partition) or multi-threaded encode
+- MIPS DSP intrinsics
 
 ## no_std support
 

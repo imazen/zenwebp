@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 360" width="920" height="360" role="img" aria-label="Lossless VP8L Encode: Compression &amp; Speed vs C libwebp 1.6.0">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, "Liberation Sans", "DejaVu Sans", sans-serif; }
+  .title { font-size: 16px; font-weight: 700; fill: #e6edf3; }
+  .sub { font-size: 11px; fill: #9ca3af; }
+  .panel-title { font-size: 12.5px; font-weight: 600; fill: #e6edf3; }
+  .lbl { font-size: 11px; fill: #e6edf3; }
+  .lbl-muted { font-size: 10.5px; fill: #9ca3af; }
+  .tick { font-size: 10px; fill: #8b949e; }
+  .val { font-size: 10px; font-weight: 600; fill: #e6edf3; }
+  .win { font-size: 10px; font-weight: 700; fill: #34d399; }
+  .loss { font-size: 10px; font-weight: 600; fill: #fbbf24; }
+  .foot { font-size: 9.5px; fill: #8b949e; }
+</style>
+<rect width="920" height="360" fill="#0d1117" rx="8" stroke="#30363d" stroke-width="1"/>
+<text x="20" y="28" class="title">Lossless VP8L Encode: Compression &amp; Speed vs C libwebp 1.6.0</text>
+<text x="20" y="45" class="sub">62 images verified 0-bit pixel-exact through both decoders (q75, exact=true) · m0 cuts screenshot size by 38-52%</text>
+<rect x="20" y="62" width="465" height="264" rx="6" fill="#161b22" stroke="#30363d" stroke-width="0.8"/>
+<text x="34" y="84" class="panel-title">Output Size Delta vs libwebp (% — negative is smaller)</text>
+<rect x="34" y="94" width="10" height="10" rx="2" fill="#2dd4bf"/>
+<text x="48" y="102.5" class="lbl" font-size="10">m0 (fast)</text>
+<rect x="114" y="94" width="10" height="10" rx="2" fill="#fbbf24"/>
+<text x="128" y="102.5" class="lbl" font-size="10">m4 (default)</text>
+<rect x="210" y="94" width="10" height="10" rx="2" fill="#818cf8"/>
+<text x="224" y="102.5" class="lbl" font-size="10">m6 (best)</text>
+<rect x="182.0" y="114" width="250.5" height="180.0" fill="#0b2924" opacity="0.45"/>
+<line x1="216.5" y1="114" x2="216.5" y2="298.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="216.5" y="312.0" text-anchor="middle" class="tick">-50%</text>
+<line x1="259.7" y1="114" x2="259.7" y2="298.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="259.7" y="312.0" text-anchor="middle" class="tick">-40%</text>
+<line x1="302.9" y1="114" x2="302.9" y2="298.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="302.9" y="312.0" text-anchor="middle" class="tick">-30%</text>
+<line x1="346.1" y1="114" x2="346.1" y2="298.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="346.1" y="312.0" text-anchor="middle" class="tick">-20%</text>
+<line x1="389.3" y1="114" x2="389.3" y2="298.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="389.3" y="312.0" text-anchor="middle" class="tick">-10%</text>
+<line x1="432.5" y1="114" x2="432.5" y2="298.0" stroke="#484f58" stroke-width="1.2" stroke-dasharray="3,2"/>
+<text x="432.5" y="312.0" text-anchor="middle" class="tick">0%</text>
+<text x="174" y="139.0" text-anchor="end" class="lbl" font-size="10">gb82-sc screenshots (10)</text>
+<rect x="208.6" y="119.0" width="223.9" height="9" rx="1.5" fill="#2dd4bf"/>
+<text x="213.6" y="126.8" text-anchor="start" fill="#042f2e" font-size="9" font-weight="700">-51.8%</text>
+<rect x="432.5" y="131.0" width="7.5" height="9" rx="1.5" fill="#fbbf24"/>
+<text x="444.0" y="138.8" text-anchor="start" class="loss" font-size="9">+1.7%</text>
+<rect x="431.5" y="143.0" width="1.8" height="9" rx="1.5" fill="#818cf8"/>
+<text x="427.5" y="150.8" text-anchor="end" class="win" font-size="9">-0.2%</text>
+<line x1="30" y1="160.0" x2="475" y2="160.0" stroke="#21262d" stroke-width="0.6"/>
+<text x="174" y="185.0" text-anchor="end" class="lbl" font-size="10">Web/Wikimedia RGBA (6)</text>
+<rect x="269.4" y="165.0" width="163.1" height="9" rx="1.5" fill="#2dd4bf"/>
+<text x="274.4" y="172.8" text-anchor="start" fill="#042f2e" font-size="9" font-weight="700">-37.8%</text>
+<rect x="432.5" y="177.0" width="1.8" height="9" rx="1.5" fill="#fbbf24"/>
+<text x="438.3" y="184.8" text-anchor="start" class="lbl-muted" font-size="9">0.0%</text>
+<rect x="432.3" y="189.0" width="1.8" height="9" rx="1.5" fill="#818cf8"/>
+<text x="438.1" y="196.8" text-anchor="start" class="lbl-muted" font-size="9">0.0%</text>
+<line x1="30" y1="206.0" x2="475" y2="206.0" stroke="#21262d" stroke-width="0.6"/>
+<text x="174" y="231.0" text-anchor="end" class="lbl" font-size="10">CLIC2025 2K photos (5)</text>
+<rect x="423.0" y="211.0" width="9.4" height="9" rx="1.5" fill="#2dd4bf"/>
+<text x="419.0" y="218.8" text-anchor="end" class="win" font-size="9">-2.2%</text>
+<rect x="432.4" y="223.0" width="1.8" height="9" rx="1.5" fill="#fbbf24"/>
+<text x="438.2" y="230.8" text-anchor="start" class="lbl-muted" font-size="9">0.0%</text>
+<rect x="420.9" y="235.0" width="11.6" height="9" rx="1.5" fill="#818cf8"/>
+<text x="416.9" y="242.8" text-anchor="end" class="win" font-size="9">-2.7%</text>
+<line x1="30" y1="252.0" x2="475" y2="252.0" stroke="#21262d" stroke-width="0.6"/>
+<text x="174" y="277.0" text-anchor="end" class="lbl" font-size="10">CID22-512 photos (41)</text>
+<rect x="425.5" y="257.0" width="7.0" height="9" rx="1.5" fill="#2dd4bf"/>
+<text x="421.5" y="264.8" text-anchor="end" class="win" font-size="9">-1.6%</text>
+<rect x="432.5" y="269.0" width="1.8" height="9" rx="1.5" fill="#fbbf24"/>
+<text x="438.3" y="276.8" text-anchor="start" class="lbl-muted" font-size="9">0.0%</text>
+<rect x="431.7" y="281.0" width="1.8" height="9" rx="1.5" fill="#818cf8"/>
+<text x="427.7" y="288.8" text-anchor="end" class="win" font-size="9">-0.2%</text>
+<rect x="500" y="62" width="400" height="264" rx="6" fill="#161b22" stroke="#30363d" stroke-width="0.8"/>
+<text x="514" y="84" class="panel-title">Encode Wall Ratio vs libwebp (1.0x = parity)</text>
+<rect x="632.0" y="98" width="137.5" height="198.0" fill="#0b2924" opacity="0.45"/>
+<line x1="632.0" y1="98" x2="632.0" y2="300.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="632.0" y="313.0" text-anchor="middle" class="tick">0x</text>
+<line x1="700.8" y1="98" x2="700.8" y2="300.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="700.8" y="313.0" text-anchor="middle" class="tick">0.5x</text>
+<line x1="769.5" y1="98" x2="769.5" y2="300.0" stroke="#484f58" stroke-width="1.2" stroke-dasharray="3,2"/>
+<text x="769.5" y="313.0" text-anchor="middle" class="tick">1x</text>
+<line x1="838.2" y1="98" x2="838.2" y2="300.0" stroke="#21262d" stroke-width="0.7"/>
+<text x="838.2" y="313.0" text-anchor="middle" class="tick">1.5x</text>
+<text x="624" y="114.0" text-anchor="end" class="lbl" font-size="10">ph_512 m0 (fast)</text>
+<rect x="632" y="104.0" width="114.1" height="13" rx="2" fill="#2dd4bf"/>
+<text x="751.1" y="114.0" class="win" font-size="10">0.83x</text>
+<text x="624" y="139.0" text-anchor="end" class="lbl" font-size="10">sc_1k m0 (fast)</text>
+<rect x="632" y="129.0" width="170.5" height="13" rx="2" fill="#64748b"/>
+<text x="807.5" y="139.0" class="val" font-size="10">1.24x</text>
+<text x="624" y="164.0" text-anchor="end" class="lbl" font-size="10">sc_2k m0 (fast)</text>
+<rect x="632" y="154.0" width="170.5" height="13" rx="2" fill="#64748b"/>
+<text x="807.5" y="164.0" class="val" font-size="10">1.24x</text>
+<text x="624" y="189.0" text-anchor="end" class="lbl" font-size="10">ph_512 m4 (default)</text>
+<rect x="632" y="179.0" width="174.6" height="13" rx="2" fill="#64748b"/>
+<text x="811.6" y="189.0" class="val" font-size="10">1.27x</text>
+<text x="624" y="214.0" text-anchor="end" class="lbl" font-size="10">sc_1k m4 (default)</text>
+<rect x="632" y="204.0" width="167.8" height="13" rx="2" fill="#64748b"/>
+<text x="804.8" y="214.0" class="val" font-size="10">1.22x</text>
+<text x="624" y="239.0" text-anchor="end" class="lbl" font-size="10">ph_512 m5</text>
+<rect x="632" y="229.0" width="165.0" height="13" rx="2" fill="#64748b"/>
+<text x="802.0" y="239.0" class="val" font-size="10">1.20x</text>
+<text x="624" y="264.0" text-anchor="end" class="lbl" font-size="10">ph_512 m6 (best)</text>
+<rect x="632" y="254.0" width="171.9" height="13" rx="2" fill="#64748b"/>
+<text x="808.9" y="264.0" class="val" font-size="10">1.25x</text>
+<text x="624" y="289.0" text-anchor="end" class="lbl" font-size="10">sc_2k m6 (best)</text>
+<rect x="632" y="279.0" width="185.6" height="13" rx="2" fill="#64748b"/>
+<text x="822.6" y="289.0" class="val" font-size="10">1.35x</text>
+<text x="20" y="349" class="foot">zenwebp 0.5.0 (248c3a24) · Note: sc_2k_wiki m2/m4 are 2.14x/1.84x (full table in benchmarks/vs_libwebp_2026-12-10.md); m5/m6 match or beat size at 1.20-1.72x.</text>
+</svg>

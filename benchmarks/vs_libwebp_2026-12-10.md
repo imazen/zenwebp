@@ -22,6 +22,18 @@ compression) against C `libwebp 1.6.0` on identical inputs and output formats.
 
 ## 1. Lossy Rate-Distortion (Multi-Metric BD-Rate vs C libwebp 1.6.0)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/lossy_rd_metrics_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="charts/lossy_rd_metrics_light.svg">
+  <img alt="Three-panel lossy BD-rate delta vs C libwebp 1.6.0 across fast-ssim2, butteraugli 3-norm, and zensim-a" src="charts/lossy_rd_metrics_light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/encode_pareto_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="charts/encode_pareto_light.svg">
+  <img alt="Lossy encoder effort frontier comparing encode time against SSIMULACRA2 BD-rate across m0 through m6" src="charts/encode_pareto_light.svg">
+</picture>
+
 Swept across `q ∈ {10, 25, 35, 50, 65, 75, 85, 90, 95}` (default preset both
 sides; `CostModel::ZenwebpDefault` for `zenwebp`). Values are geometric means
 of per-image piecewise-linear Bjøntegaard-Delta bitrate ratios
@@ -69,6 +81,12 @@ Parentheses show per-image win count (`ratio < 1.0`).
 
 ## 2. Lossless Compression (`q75`, `exact=true`, 0-Bit Roundtrip Verified)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/lossless_encode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="charts/lossless_encode_light.svg">
+  <img alt="Lossless VP8L output size delta and relative encode time vs C libwebp 1.6.0 across 62 images" src="charts/lossless_encode_light.svg">
+</picture>
+
 Aggregate output size ratios (`zenwebp / libwebp`, `< 1.000` = zenwebp smaller),
 62 images across 4 corpora. Every output roundtripped 0-bit pixel-exact through
 both `zenwebp` and `libwebp` decoders.
@@ -88,6 +106,12 @@ both `zenwebp` and `libwebp` decoders.
 ---
 
 ## 3. Lossy Decode Speed (`zenbench`, 12 Interleaved Rounds)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/decode_speed_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="charts/decode_speed_light.svg">
+  <img alt="Decode throughput horizontal bar chart comparing zenwebp 0.5.0 against C libwebp 1.6.0 across 14 lossy and 6 lossless images" src="charts/decode_speed_light.svg">
+</picture>
 
 Same `libwebp Q75 m4` WebP bytes decoded into pre-allocated `RGBA8` caller
 buffer (`decode_rgba_into` vs `webpx::decode_rgba_into`), 0-bit verified before

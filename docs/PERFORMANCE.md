@@ -18,6 +18,12 @@ pixel-exact verification on all decode and lossless roundtrip checks.
 
 ## Results Summary (`2026-12-10`, `zenwebp 0.5.0` vs C `libwebp 1.6.0`)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../benchmarks/charts/decode_speed_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../benchmarks/charts/decode_speed_light.svg">
+  <img alt="Single-threaded decode throughput comparing zenwebp 0.5.0 against C libwebp 1.6.0 across 14 lossy and 6 lossless images" src="../benchmarks/charts/decode_speed_light.svg">
+</picture>
+
 ### Lossy Decode (14-image corpus, Q75 m4, `decode_rgba_into` vs `WebPDecodeRGBAInto`)
 
 Both decoders consume identical `libwebp`-encoded WebP bytes into a
@@ -74,6 +80,18 @@ on all 6 images (`3.6–34.6%` faster).**
 
 ### Lossy Encode (Speed + Multi-Metric BD-Rate vs C `libwebp 1.6.0`)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../benchmarks/charts/lossy_rd_metrics_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../benchmarks/charts/lossy_rd_metrics_light.svg">
+  <img alt="Lossy BD-rate bitrate delta vs C libwebp 1.6.0 across fast-ssim2, butteraugli 3-norm, and zensim-a on 56 images" src="../benchmarks/charts/lossy_rd_metrics_light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../benchmarks/charts/encode_pareto_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../benchmarks/charts/encode_pareto_light.svg">
+  <img alt="Lossy encoder effort frontier comparing relative encode time against SSIMULACRA2 BD-rate across m0 through m6" src="../benchmarks/charts/encode_pareto_light.svg">
+</picture>
+
 Speed measured via interleaved `zenbench` at Q75 across 4 images (`512²` photo,
 `2048×1360` CLIC2025 photo, `1646×1062` terminal, `2560×1664` wiki).
 Compression ratios are piecewise-linear BD-rate (`zenwebp / libwebp`,
@@ -95,6 +113,12 @@ CID22-512 (41 photos), CLIC2025 2K (5 photos), and `gb82-sc` (10 screenshots):
 ---
 
 ### Lossless Encode (Speed + 0-Bit Verified Compression, Q75 `exact=true`)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../benchmarks/charts/lossless_encode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="../benchmarks/charts/lossless_encode_light.svg">
+  <img alt="Lossless VP8L output size delta and relative encode time vs C libwebp 1.6.0 across 62 images" src="../benchmarks/charts/lossless_encode_light.svg">
+</picture>
 
 Compression measured across 62 images (41 CID22-512, 5 CLIC2025 2K, 10 `gb82-sc`,
 6 Web/Wikimedia RGBA; every output verified 0-bit pixel-exact through both
