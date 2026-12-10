@@ -57,15 +57,22 @@ any results file you commit — `git rev-parse HEAD`).
 git clone https://github.com/imazen/zenwebp && cd zenwebp
 git checkout <full-commit-sha>          # the commit the numbers came from
 
-# Decode throughput, zenwebp vs libwebp (14-image corpus, lossy Q75 m4):
+# Full apples-to-apples speed suite vs C libwebp 1.6.0 (webpx):
+# lossy/lossless decode (_into + alloc) & lossy/lossless encode (m0/2/4/5/6)
+cargo bench --bench vs_libwebp_zenbench -- --format=llm --rounds=12
+
+# Multi-metric lossy RD sweep (fast-ssim2, butteraugli, zensim-a) & lossless sweep:
+cargo run --release --features target-zensim --example rd_multimetric -- \
+  --mode lossy --corpus <png_dir> --methods 0,2,4,5,6 \
+  --qs 10,25,35,50,65,75,85,90,95 --out lossy.tsv
+cargo run --release --features target-zensim --example rd_multimetric -- \
+  --mode lossless --corpus <png_dir> --methods 0,1,2,4,5,6 --q 75 --out lossless.tsv
+
+# Focused legacy harnesses:
 cargo bench --bench decode_compare
-
-# Lossless decode throughput:
 cargo bench --bench decode_lossless_compare
-
-# Encode speed vs libwebp:
 cargo bench --bench encode_vs_libwebp
-cargo bench --bench encode_benchmark
+cargo bench --bench streaming_zenbench
 ```
 
 Do **not** prefix with `RUSTFLAGS="-C target-cpu=native"`. The corpus is fetched
@@ -79,12 +86,20 @@ Available harnesses (`[[bench]]` in `Cargo.toml`): `decode_compare`,
 
 ## Charts
 
-zenbench renders sorted-throughput bar charts in the terminal directly; for a
-self-contained report use `--format=html`, or the `charts` feature for standalone
-SVGs. For "speed vs size" codec comparisons, plot an RD/Pareto scatter (x = bytes
-or bpp, y = SSIMULACRA2 / butteraugli / zensim) from the exported per-cell
-samples — one line per codec swept across quality. Avoid pie/3D/dual-axis charts.
-See the zen* README conventions (§7) for chart-choice guidance.
+Theme-matched light/dark SVG charts live in `benchmarks/charts/` and are
+regenerated from the recorded `2026-12-10` sweep numbers via:
+
+```sh
+python3 benchmarks/render_charts.py
+```
+
+- `decode_speed_{light,dark}.svg` — sorted horizontal throughput bars (14 lossy + 6 lossless fixtures vs C `libwebp 1.6.0`)
+- `lossy_rd_metrics_{light,dark}.svg` — 3-panel BD-rate comparison across `fast-ssim2`, `butteraugli` 3-norm, and `zensim-a`
+- `encode_pareto_{light,dark}.svg` — lossy effort frontier (`m0`–`m6`, time vs SSIMULACRA2 BD-rate)
+- `lossless_encode_{light,dark}.svg` — lossless size delta (62 images) and encode wall-time ratio
+
+For interactive local reports, `zenbench` also supports `--format=html` and
+terminal bar charts. Avoid pie/3D/dual-axis charts (see `zenutils/docs/readme-conventions.md` §7).
 
 ## Profiling (instruction-level, not wall-clock)
 

@@ -22,7 +22,8 @@ zenwebp is a pure-Rust WebP codec — lossy (VP8) and lossless (VP8L) encode and
 decode, plus alpha, animation, and ICC/EXIF/XMP metadata. No C dependencies,
 `#![forbid(unsafe_code)]`, and `no_std`-compatible (just `alloc`). It is
 SIMD-accelerated on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128) via
-runtime CPU detection, and tracks libwebp on both features and performance.
+runtime CPU detection, matching libwebp's feature set while running faster on
+decode and producing smaller lossy files at equal perceptual quality.
 
 ## Quick start
 
@@ -338,6 +339,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | Fancy chroma upsampling | :white_check_mark: | :white_check_mark: |
 | Bilinear chroma upsampling | :white_check_mark: | :white_check_mark: |
 | Nearest-neighbor upsampling | :white_check_mark: | :white_check_mark: |
+| Streaming / push decode (16-row strips, 1.5 MB peak) | :white_check_mark: | :x: |
 | Incremental decode (partial bytes in, rows out) | :x: | :white_check_mark: |
 | Crop during decode | :x: | :white_check_mark: |
 | Scale during decode | :x: | :white_check_mark: |
@@ -369,7 +371,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | Multi-pass encoding | :white_check_mark: | :white_check_mark: |
 | Near-lossless | :white_check_mark: | :white_check_mark: |
 | Encoding statistics | :white_check_mark: | :white_check_mark: |
-| Progress callback | :white_check_mark: | :white_check_mark: |
+| Progress & cooperative cancellation (`how-far` / `enough`) | :white_check_mark: | :white_check_mark: progress only |
 | [Cancellation without thread killing](#untrusted-input-cancellation-no-thread-killing) (key for untrusted input) | :white_check_mark: | :x: |
 | Alpha encoded on 2nd thread | :x: | :white_check_mark: |
 
@@ -411,6 +413,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | VP8X extended format | :white_check_mark: | :white_check_mark: |
 | ICC/EXIF/XMP read | :white_check_mark: | :white_check_mark: |
 | ICC/EXIF/XMP write | :white_check_mark: | :white_check_mark: via libwebpmux |
+| Unknown RIFF chunk preservation (configurable) | :white_check_mark: | :white_check_mark: via libwebpmux |
 | Animation encode | :white_check_mark: | :white_check_mark: |
 | Mux API (assemble chunks) | :white_check_mark: | :white_check_mark: via libwebpmux |
 | Demux API (frame iteration) | :white_check_mark: | :white_check_mark: via libwebpdemux |
@@ -425,69 +428,121 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | WASM | :white_check_mark: | :white_check_mark: via Emscripten |
 | WASM SIMD128 acceleration | :white_check_mark: | :white_check_mark: via SIMDe |
 | SSE2 / SSE4.1 | :white_check_mark: | :white_check_mark: |
-| AVX2 | :white_check_mark: | :x: |
+| AVX2 | :white_check_mark: VP8 + VP8L | :white_check_mark: VP8L only |
 | NEON (ARM64) | :white_check_mark: | :white_check_mark: |
 | MIPS DSP | :x: | :white_check_mark: |
 | Runtime CPU detection | :white_check_mark: | :white_check_mark: |
 
 ## Performance
 
-Benchmarks compare against libwebp (C reference) with runtime SIMD dispatch (no
-`-C target-cpu=native` — that is what ships to users). Full methodology, harnesses,
-competitor pinning, and result files are under
-[`benchmarks/`](https://github.com/imazen/zenwebp/tree/main/benchmarks) and
-[`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md).
+Benchmarks compare `zenwebp 0.5.0` against C `libwebp 1.6.0` (via `webpx 0.4.1`)
+using **shipped runtime SIMD dispatch** (no `-C target-cpu=native`), single-threaded
+on both sides, with 0-bit pixel-exact verification. Full tables, methodology, and
+reproduction commands are in
+[`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md)
+and [`benchmarks/vs_libwebp_2026-12-10.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-10.md).
 
 ### Lossy decoder
 
 **Bit-exact with libwebp** — 0 pixel diffs on 12,825 scraped WebP files and 218
-conformance files. The v2 streaming decoder (`src/decoder/vp8v2/`) is the default
-path, byte-identical to v1 on all conformance + roundtrip tests.
+conformance files, and **faster than C `libwebp 1.6.0` on 14/14 lossy images
+and 6/6 lossless images** (`decode_rgba_into` vs `WebPDecodeRGBAInto`, identical
+WebP bytes):
 
-Tested across 14 images (CLIC2025 photos, screenshots, CID22):
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/decode_speed_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/decode_speed_light.svg">
+  <img alt="Horizontal bar chart of single-threaded decode throughput comparing zenwebp 0.5.0 against C libwebp 1.6.0 across 14 lossy images (6 to 15 percent faster) and 6 lossless images (4 to 35 percent faster)" src="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/decode_speed_light.svg">
+</picture>
 
-| Content | zenwebp vs libwebp (C) |
-|---------|------------------------|
-| Photos (CLIC2025, 2K) | 1.09–1.12x |
-| Screenshots (1K–4K) | 1.06–1.14x |
-| Small photos (512–576px) | 1.10–1.15x |
+| Content | `zenwebp` vs `libwebp 1.6.0` |
+|---------|------------------------------|
+| Screenshots (1K–4K, 5 images) | **0.85–0.91x** (**9–15% faster**) |
+| Photos (CLIC2025 2K, 5 images) | **0.85–0.89x** (**11–15% faster**) |
+| Small photos (512–576px, 4 images) | **0.87–0.94x** (**6–13% faster**) |
 
-Streaming via zencodec's `StreamingDecode` trait yields 16-row
-RGB strips — the full decoded image never needs to exist in memory:
+Direct-to-sink `push_decoder` (both VP8 and VP8L) and `StreamingDecode` emit
+16-row strips straight into caller/sink slabs — the full decoded frame never
+needs to exist in memory (plus zero-copy planar `YUV420` decode/encode and
+bandwise `RowEncoder` via `zencodec`):
 
 | Decode mode | Peak memory (2940×1912) |
 |-------------|-------------------------|
-| `StreamingDecode::next_batch()` | 1.5 MB |
+| Streaming / `push_decoder` | 1.5 MB |
 | `decode_rgb()` (full frame) | 35 MB |
 | libwebp `WebPDecodeRGB` | 34 MB |
 
 ### Lossless decoder
 
-| Content | zenwebp vs libwebp (C) |
-|---------|------------------------|
-| Photos (512px) | at parity or faster |
-| Screenshots (2K) | 1.23–1.31x |
+**Bit-exact with libwebp** and **faster than C `libwebp 1.6.0` on 6/6 images**
+(`decode_rgba_into` vs `WebPDecodeRGBAInto`, identical lossless m4 bytes):
+
+| Content | `zenwebp` vs `libwebp 1.6.0` |
+|---------|------------------------------|
+| Photos (512² – 2K) | **0.65–0.96x** (**4–35% faster**) |
+| Screenshots (1K–4K) | **0.81–0.90x** (**10–19% faster**) |
 
 ### Lossy encoder
 
-| Method | Speed vs libwebp | Size vs libwebp |
-|--------|------------------|-----------------|
-| m4 (default) | 1.35x | 1.01x |
-| m5 | 1.34x | 1.0002x |
-| m6 (best) | 1.32x | 1.002x |
+`zenwebp` beats `libwebp 1.6.0` in rate-distortion across **three independent
+perceptual metrics** (`fast-ssim2`, `butteraugli` 3-norm, `zensim-a`; BD-rate
+ratio across `q ∈ {10..95}`, `< 1.000` = smaller at equal quality; 41 CID22-512
+photos / 5 CLIC2025 2K photos / 10 `gb82-sc` screenshots):
 
-File sizes within 0.02% of libwebp at method 5.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/lossy_rd_metrics_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/lossy_rd_metrics_light.svg">
+  <img alt="Three-panel chart of lossy BD-rate bitrate delta vs C libwebp 1.6.0 across fast-ssim2, butteraugli 3-norm, and zensim-a for CID22-512 photos, CLIC2025 2K photos, and gb82-sc screenshots" src="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/lossy_rd_metrics_light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/encode_pareto_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/encode_pareto_light.svg">
+  <img alt="Pareto frontier scatter plot comparing relative encode time against SSIMULACRA2 BD-rate vs libwebp m4 across methods m0 through m6 on CID22-512 photos and gb82-sc screenshots" src="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/encode_pareto_light.svg">
+</picture>
+
+| Method | Speed vs `libwebp` | `fast-ssim2` BD-rate | `butteraugli` 3-norm | `zensim-a` BD-rate |
+|--------|--------------------|----------------------|----------------------|--------------------|
+| `m0` | 1.78–1.91x | **0.903–0.976** (-2–10%) | **0.865–0.924** (-8–14%) | **0.900–0.972** (-3–10%) |
+| `m2` | **1.03–1.04x** | 1.016–1.042 (+2–4%) | **0.996**–1.005 | **1.000**–1.034 |
+| `m4` (default) | **1.12–1.15x** | **0.984–0.997** (-0.3–1.6%) | **0.995–1.000** | **0.992–0.998** |
+| `m5` | **1.11–1.15x** | **0.977–0.989** (-1.1–2.4%) | **0.974–0.989** (-1.1–2.6%) | **0.977–0.989** (-1.1–2.3%) |
+| `m6` (best) | 1.32–1.43x | **0.981–0.990** (-1.0–1.9%) | **0.976–0.996** (-0.4–2.4%) | **0.987–0.993** (-0.7–1.3%) |
+
+`m5` is a strong quality/speed sweet spot: within `11–15%` of `libwebp m5` wall
+time while saving `1.1–2.6%` across all three metrics (and matching `libwebp m6`
+on screenshots at lower encode cost).
 
 ### Lossless encoder
 
-| Method | Speed vs libwebp | Size vs libwebp |
-|--------|------------------|-----------------|
-| m2–m4 | 1.03x (near parity) | 1.00–1.01x |
-| m6 | 2.6x faster | 1.01x |
+62/62 images verified 0-bit pixel-exact through both `zenwebp` and `libwebp`
+decoders (`q75`, `exact=true`):
 
-24/24 pixel-exact lossless roundtrips verified. At the same quality setting,
-zenwebp produces files within 1–5% of libwebp's size with comparable visual quality.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/lossless_encode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/lossless_encode_light.svg">
+  <img alt="Two-panel chart of lossless VP8L compression size delta across four corpora and relative encode time versus C libwebp 1.6.0" src="https://raw.githubusercontent.com/imazen/zenwebp/main/benchmarks/charts/lossless_encode_light.svg">
+</picture>
+
+| Method | Speed vs `libwebp` | Size: photos (CID22 / CLIC) | Size: screens (`gb82-sc` / Web RGBA) |
+|--------|--------------------|-----------------------------|--------------------------------------|
+| `m0` (fast) | **0.83x** (photo) / 1.24x (screen) | **0.978–0.984** (-1.6–2.2%) | **0.482–0.622** (**-38% to -52%**) |
+| `m2–m4` | 1.22–2.14x | **1.000** (parity) | 1.000–1.019 |
+| `m5–m6` | 1.20–1.72x | **0.973–1.000** (parity to -2.7%) | **0.998–1.001** (parity) |
 <!-- crates.io:skip-end -->
+
+## Status
+
+**Preview** (`0.5.x`): production-tested for lossy, lossless, alpha, animation,
+and metadata; API is stabilizing toward `1.0` (`cargo semver-checks` gated on
+releases).
+
+**Not supported** (use `webpx` if you require these):
+- Incremental partial-byte decoding (streaming `push_decoder` emits 16-row strips
+  from a complete input buffer, not chunked network reads)
+- Decode-time crop or scale (compose with `zenresize` after decode)
+- Multi-partition VP8 token streams (`>1` partition) or multi-threaded encode
+- MIPS DSP intrinsics
 
 ## no_std support
 

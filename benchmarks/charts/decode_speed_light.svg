@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 542" width="920" height="542" role="img" aria-label="Decode Throughput: zenwebp 0.5.0 vs C libwebp 1.6.0">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, "Liberation Sans", "DejaVu Sans", sans-serif; }
+  .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+  .sub { font-size: 11px; fill: #475569; }
+  .panel-title { font-size: 12.5px; font-weight: 600; fill: #0f172a; }
+  .lbl { font-size: 11px; fill: #0f172a; }
+  .lbl-muted { font-size: 10.5px; fill: #475569; }
+  .tick { font-size: 10px; fill: #64748b; }
+  .val { font-size: 10px; font-weight: 600; fill: #0f172a; }
+  .win { font-size: 10px; font-weight: 700; fill: #047857; }
+  .loss { font-size: 10px; font-weight: 600; fill: #b45309; }
+  .foot { font-size: 9.5px; fill: #64748b; }
+</style>
+<rect width="920" height="542" fill="#ffffff" rx="8" stroke="#d0d7de" stroke-width="1"/>
+<text x="20" y="28" class="title">Decode Throughput: zenwebp 0.5.0 vs C libwebp 1.6.0</text>
+<text x="20" y="45" class="sub">Single-threaded decode_rgba_into (identical bytes, 0-bit pixel-exact, runtime SIMD dispatch) · higher MPix/s is faster</text>
+<rect x="652" y="18" width="12" height="12" rx="2" fill="#0f766e"/>
+<text x="669" y="28" class="lbl" font-weight="600">zenwebp 0.5.0</text>
+<rect x="774" y="18" width="12" height="12" rx="2" fill="#94a3b8"/>
+<text x="791" y="28" class="lbl-muted">libwebp 1.6.0 (C)</text>
+<rect x="20" y="62" width="475" height="450" rx="6" fill="#f8fafc" stroke="#d0d7de" stroke-width="0.8"/>
+<text x="34" y="84" class="panel-title">Lossy VP8 Decode (Q75 m4) — 14/14 faster (-6% to -15% time)</text>
+<line x1="168.0" y1="94" x2="168.0" y2="469.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="168.0" y="482.0" text-anchor="middle" class="tick">0</text>
+<line x1="243.7" y1="94" x2="243.7" y2="469.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="243.7" y="482.0" text-anchor="middle" class="tick">200</text>
+<line x1="319.4" y1="94" x2="319.4" y2="469.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="319.4" y="482.0" text-anchor="middle" class="tick">400</text>
+<line x1="395.1" y1="94" x2="395.1" y2="469.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="395.1" y="482.0" text-anchor="middle" class="tick">600</text>
+<text x="291.0" y="498.0" text-anchor="middle" class="tick">Throughput (MPix/s)</text>
+<text x="160" y="112.0" text-anchor="end" class="lbl" font-size="10">sc_2k_ui (1920²)</text>
+<rect x="168" y="100.0" width="224.4" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="109.5" width="199.3" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="397.4" y="108.5" class="val">593</text>
+<text x="483" y="111.5" text-anchor="end" class="win">-11.1%</text>
+<text x="160" y="138.5" text-anchor="end" class="lbl" font-size="10">sc_2k_wiki (2560×1664)</text>
+<rect x="168" y="126.5" width="197.4" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="136.0" width="174.9" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="370.4" y="135.0" class="val">522</text>
+<text x="483" y="138.0" text-anchor="end" class="win">-11.4%</text>
+<text x="160" y="165.0" text-anchor="end" class="lbl" font-size="10">sc_1k_term (1646×1062)</text>
+<rect x="168" y="153.0" width="135.0" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="162.5" width="116.8" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="308.0" y="161.5" class="val">357</text>
+<text x="483" y="164.5" text-anchor="end" class="win">-13.6%</text>
+<text x="160" y="191.5" text-anchor="end" class="lbl" font-size="10">sc_3k_imac (2940×1912)</text>
+<rect x="168" y="179.5" width="108.6" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="189.0" width="92.8" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="281.6" y="188.0" class="val">287</text>
+<text x="483" y="191.0" text-anchor="end" class="win">-14.6%</text>
+<text x="160" y="218.0" text-anchor="end" class="lbl" font-size="10">ph_2k_pt (1360×2048)</text>
+<rect x="168" y="206.0" width="107.4" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="215.5" width="94.6" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="280.4" y="214.5" class="val">284</text>
+<text x="483" y="217.5" text-anchor="end" class="win">-11.9%</text>
+<text x="160" y="244.5" text-anchor="end" class="lbl" font-size="10">ph_512_cid (512²)</text>
+<rect x="168" y="232.5" width="106.2" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="242.0" width="99.5" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="279.2" y="241.0" class="val">281</text>
+<text x="483" y="244.0" text-anchor="end" class="win">-6.4%</text>
+<text x="160" y="271.0" text-anchor="end" class="lbl" font-size="10">ph_576_baby (576²)</text>
+<rect x="168" y="259.0" width="102.9" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="268.5" width="94.6" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="275.9" y="267.5" class="val">272</text>
+<text x="483" y="270.5" text-anchor="end" class="win">-8.3%</text>
+<text x="160" y="297.5" text-anchor="end" class="lbl" font-size="10">ph_2k_sq (2048²)</text>
+<rect x="168" y="285.5" width="99.0" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="295.0" width="85.7" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="272.0" y="294.0" class="val">262</text>
+<text x="483" y="297.0" text-anchor="end" class="win">-13.5%</text>
+<text x="160" y="324.0" text-anchor="end" class="lbl" font-size="10">sc_4k_wiki (3508×2480)</text>
+<rect x="168" y="312.0" width="92.7" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="321.5" width="84.3" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="265.7" y="320.5" class="val">245</text>
+<text x="483" y="323.5" text-anchor="end" class="win">-9.1%</text>
+<text x="160" y="350.5" text-anchor="end" class="lbl" font-size="10">ph_2k_32 (2048×1360)</text>
+<rect x="168" y="338.5" width="75.4" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="348.0" width="66.8" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="248.4" y="347.0" class="val">199</text>
+<text x="483" y="350.0" text-anchor="end" class="win">-11.4%</text>
+<text x="160" y="377.0" text-anchor="end" class="lbl" font-size="10">ph_576_city (576²)</text>
+<rect x="168" y="365.0" width="50.8" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="374.5" width="44.6" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="223.8" y="373.5" class="val">134</text>
+<text x="483" y="376.5" text-anchor="end" class="win">-12.4%</text>
+<text x="160" y="403.5" text-anchor="end" class="lbl" font-size="10">ph_2k_uw (2048×976)</text>
+<rect x="168" y="391.5" width="46.3" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="401.0" width="40.0" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="219.3" y="400.0" class="val">122</text>
+<text x="483" y="403.0" text-anchor="end" class="win">-13.6%</text>
+<text x="160" y="430.0" text-anchor="end" class="lbl" font-size="10">ph_576_flowers (576²)</text>
+<rect x="168" y="418.0" width="42.1" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="427.5" width="36.8" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="215.1" y="426.5" class="val">111</text>
+<text x="483" y="429.5" text-anchor="end" class="win">-12.6%</text>
+<text x="160" y="456.5" text-anchor="end" class="lbl" font-size="10">ph_2k_43 (2048×1536)</text>
+<rect x="168" y="444.5" width="24.1" height="8.5" rx="2" fill="#0f766e"/>
+<rect x="168" y="454.0" width="20.4" height="7.5" rx="2" fill="#94a3b8"/>
+<text x="197.1" y="453.0" class="val">64</text>
+<text x="483" y="456.0" text-anchor="end" class="win">-15.2%</text>
+<rect x="510" y="62" width="390" height="450" rx="6" fill="#f8fafc" stroke="#d0d7de" stroke-width="0.8"/>
+<text x="524" y="84" class="panel-title">Lossless VP8L Decode (m4) — 6/6 faster</text>
+<line x1="652.0" y1="100" x2="652.0" y2="382.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="652.0" y="396.0" text-anchor="middle" class="tick">0</text>
+<line x1="703.0" y1="100" x2="703.0" y2="382.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="703.0" y="396.0" text-anchor="middle" class="tick">400</text>
+<line x1="753.9" y1="100" x2="753.9" y2="382.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="753.9" y="396.0" text-anchor="middle" class="tick">800</text>
+<line x1="804.9" y1="100" x2="804.9" y2="382.0" stroke="#e2e8f0" stroke-width="0.8"/>
+<text x="804.9" y="396.0" text-anchor="middle" class="tick">1.2G</text>
+<text x="738.0" y="412.0" text-anchor="middle" class="tick">Throughput (MPix/s)</text>
+<text x="644" y="123.0" text-anchor="end" class="lbl" font-size="10">sc_1k_term (1646×1062)</text>
+<rect x="652" y="108.0" width="156.7" height="12" rx="2" fill="#0f766e"/>
+<rect x="652" y="122.0" width="126.7" height="10" rx="2" fill="#94a3b8"/>
+<text x="813.7" y="118.0" class="val">1.23G</text>
+<text x="888" y="129.0" text-anchor="end" class="win">-19.3%</text>
+<text x="644" y="170.0" text-anchor="end" class="lbl" font-size="10">sc_2k_wiki (2560×1664)</text>
+<rect x="652" y="155.0" width="71.1" height="12" rx="2" fill="#0f766e"/>
+<rect x="652" y="169.0" width="64.0" height="10" rx="2" fill="#94a3b8"/>
+<text x="728.1" y="165.0" class="val">558</text>
+<text x="888" y="176.0" text-anchor="end" class="win">-10.0%</text>
+<text x="644" y="217.0" text-anchor="end" class="lbl" font-size="10">sc_3k_imac (2940×1912)</text>
+<rect x="652" y="202.0" width="56.1" height="12" rx="2" fill="#0f766e"/>
+<rect x="652" y="216.0" width="46.8" height="10" rx="2" fill="#94a3b8"/>
+<text x="713.1" y="212.0" class="val">440</text>
+<text x="888" y="223.0" text-anchor="end" class="win">-16.5%</text>
+<text x="644" y="264.0" text-anchor="end" class="lbl" font-size="10">sc_4k_wiki (3508×2480)</text>
+<rect x="652" y="249.0" width="36.7" height="12" rx="2" fill="#0f766e"/>
+<rect x="652" y="263.0" width="33.1" height="10" rx="2" fill="#94a3b8"/>
+<text x="693.7" y="259.0" class="val">288</text>
+<text x="888" y="270.0" text-anchor="end" class="win">-9.9%</text>
+<text x="644" y="311.0" text-anchor="end" class="lbl" font-size="10">ph_2k_32 (2048×1360)</text>
+<rect x="652" y="296.0" width="15.7" height="12" rx="2" fill="#0f766e"/>
+<rect x="652" y="310.0" width="10.3" height="10" rx="2" fill="#94a3b8"/>
+<text x="672.7" y="306.0" class="val">123</text>
+<text x="888" y="317.0" text-anchor="end" class="win">-34.6%</text>
+<text x="644" y="358.0" text-anchor="end" class="lbl" font-size="10">ph_512_cid (512²)</text>
+<rect x="652" y="343.0" width="14.0" height="12" rx="2" fill="#0f766e"/>
+<rect x="652" y="357.0" width="13.5" height="10" rx="2" fill="#94a3b8"/>
+<text x="671.0" y="353.0" class="val">110</text>
+<text x="888" y="364.0" text-anchor="end" class="win">-3.6%</text>
+<rect x="524" y="430" width="362" height="68" rx="5" fill="#ecfdf5" stroke="#0f766e" stroke-width="0.7" stroke-opacity="0.5"/>
+<text x="536" y="450" class="win" font-size="11">20 / 20 fixtures faster than C libwebp 1.6.0</text>
+<text x="536" y="467" class="lbl-muted" font-size="10">Lossy: -6.4% to -15.2% time · Lossless: -3.6% to -34.6%</text>
+<text x="536" y="483" class="lbl-muted" font-size="10">Streaming push_decoder peak RAM: 1.5 MB (vs 34 MB full frame)</text>
+<text x="20" y="531" class="foot">zenwebp 0.5.0 (248c3a24) · AMD Ryzen 9 5900XT · zenbench interleaved (12 lossy / 16 lossless rounds) · % = wall-time delta vs libwebp</text>
+</svg>
