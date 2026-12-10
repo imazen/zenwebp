@@ -267,7 +267,9 @@ zero-cost. For a ready-made, thread-safe cancel/deadline token see
   XMP in encoded WebP bytes without decoding pixels
 - **Server-safe** — memory/pixel limits and cooperative cancellation for untrusted input
 - **zencodec integration** — always-available unified codec traits (no feature flag),
-  streaming decode, color/metadata policy, and resource estimation
+  streaming decode, color/metadata policy, resource estimation, and unified
+  `EncodeParams` / `OperatingPoint` / `WebpCustomParams` selection
+  ([guide & roadmap](https://github.com/imazen/zenwebp/blob/main/docs/zencodec-params.md))
 
 ### Safe SIMD
 
