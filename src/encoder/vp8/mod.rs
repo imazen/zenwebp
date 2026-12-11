@@ -36,7 +36,7 @@ use core::mem;
 #[allow(unused_imports)]
 use whereat::{ResultAtExt, at};
 
-use super::analysis::analyze_image_with_hint_gate;
+use super::analysis::analyze_image_cancellable;
 use super::api::EncodeError;
 use super::api::PixelLayout;
 use super::arithmetic::ArithmeticEncoder;
@@ -44,6 +44,7 @@ use super::cost::{
     LevelCosts, ProbaStats, assign_segments_kmeans, classify_image_type, compute_segment_quant,
     content_type_to_tuning,
 };
+use super::search::{BracketedSearch, ScaledProgress};
 use super::vec_writer::VecWriter;
 use crate::common::prediction::*;
 use crate::common::types::Frame;
@@ -64,15 +65,6 @@ mod residuals;
 // Use centralized functions from fast_math module
 
 use super::fast_math::quality_to_quant_index;
-
-//------------------------------------------------------------------------------
-// Quality search state for target_size convergence
-//
-// Ported from libwebp src/enc/frame_enc.c PassStats
-
-/// Convergence threshold for quality search (ported from libwebp DQ_LIMIT).
-/// Quality search is considered converged when |dq| < DQ_LIMIT.
-const DQ_LIMIT: f32 = 0.4;
 
 /// Running totals threaded through a single encoding-pass row loop.
 ///
@@ -96,91 +88,16 @@ struct MbRowState {
     refresh_countdown: i32,
 }
 
-/// State for quality search convergence (target size or PSNR).
-/// Uses secant method to interpolate toward target value.
-/// Ported from libwebp's PassStats struct.
-struct PassStats {
-    is_first: bool,
-    dq: f32,
-    q: f32,
-    last_q: f32,
-    qmin: f32,
-    qmax: f32,
-    value: f64,      // current encoded size
-    last_value: f64, // previous encoded size
-    target: f64,     // target size
-}
-
-impl PassStats {
-    /// Initialize pass stats for target size search.
-    fn new_for_size(target_size: u32, quality: u8, qmin: u8, qmax: u8) -> Self {
-        let qmin_f = f32::from(qmin);
-        let qmax_f = f32::from(qmax);
-        let q = f32::from(quality).clamp(qmin_f, qmax_f);
-        Self {
-            is_first: true,
-            dq: 10.0,
-            q,
-            last_q: q,
-            qmin: qmin_f,
-            qmax: qmax_f,
-            value: 0.0,
-            last_value: 0.0,
-            target: f64::from(target_size),
-        }
-    }
-
-    /// Initialize pass stats for target PSNR search.
-    /// PSNR increases with quality, so the secant direction is reversed
-    /// compared to size search (higher quality = higher PSNR).
-    fn new_for_psnr(target_psnr: f32, quality: u8, qmin: u8, qmax: u8) -> Self {
-        let qmin_f = f32::from(qmin);
-        let qmax_f = f32::from(qmax);
-        let q = f32::from(quality).clamp(qmin_f, qmax_f);
-        Self {
-            is_first: true,
-            dq: 10.0,
-            q,
-            last_q: q,
-            qmin: qmin_f,
-            qmax: qmax_f,
-            value: 0.0,
-            last_value: 0.0,
-            target: f64::from(target_psnr),
-        }
-    }
-
-    /// Compute next quality value using secant method.
-    /// Returns the new quality to try.
-    fn compute_next_q(&mut self) -> f32 {
-        let dq = if self.is_first {
-            // First iteration: move in direction of target
-            self.is_first = false;
-            if self.value > self.target {
-                -self.dq
-            } else {
-                self.dq
-            }
-        } else if (self.value - self.last_value).abs() > f64::EPSILON {
-            // Secant method: linear interpolation to find next q
-            let slope = (self.target - self.value) / (self.last_value - self.value);
-            (slope * f64::from(self.last_q - self.q)) as f32
-        } else {
-            0.0 // converged
-        };
-
-        // Limit dq to avoid large swings
-        self.dq = dq.clamp(-30.0, 30.0);
-        self.last_q = self.q;
-        self.last_value = self.value;
-        self.q = (self.q + self.dq).clamp(self.qmin, self.qmax);
-        self.q
-    }
-
-    /// Check if convergence is reached.
-    fn is_converged(&self) -> bool {
-        self.dq.abs() <= DQ_LIMIT
-    }
+/// Quality-independent segment analysis cached across multi-trial search passes
+/// (`target_size`, `target_psnr`, and `zenpsy-api` perceptual targeting).
+struct CachedSegmentAnalysis {
+    centers: [u8; 4],
+    mid_alpha: i32,
+    segment_map: Vec<u8>,
+    uv_alpha_avg: i32,
+    /// Resolved `(sns_strength, filter_strength, filter_sharpness, num_segments)`
+    /// when `Preset::Auto` classified the YUV frame.
+    auto_tuning: Option<(u8, u8, u8, u8)>,
 }
 
 //------------------------------------------------------------------------------
@@ -1246,9 +1163,12 @@ impl<'a> Vp8Encoder<'a> {
     /// sanity check, then forwards into [`Self::setup_encoding`] which fills
     /// `self.frame.{ybuf,ubuf,vbuf}` and initialises per-segment quant /
     /// filter state.
+    /// Convert input pixels to MB-aligned YUV420 planes with optional
+    /// transparent-area cleanup. Shared between the single-pass encode path
+    /// and [`PreparedLossyFrame`] (multi-trial search paths) so RGB→YUV and
+    /// SharpYUV only ever run once per image.
     #[allow(clippy::too_many_arguments)]
-    fn prepare_input_for_encoding(
-        &mut self,
+    fn convert_input_to_yuv(
         data: &[u8],
         color: PixelLayout,
         width: u16,
@@ -1256,7 +1176,11 @@ impl<'a> Vp8Encoder<'a> {
         stride_bytes: usize,
         force_opaque: bool,
         params: &super::api::EncoderParams,
-    ) -> super::api::EncodeResult<()> {
+        stop: Option<&dyn enough::Stop>,
+    ) -> super::api::EncodeResult<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        if let Some(s) = stop {
+            s.check().map_err(|e| at!(EncodeError::from(e)))?;
+        }
         // For ARGB input, convert to RGBA so the standard RGBA code path handles it.
         let argb_converted;
         let (data, color, stride_bytes) = if color == PixelLayout::Argb8 {
@@ -1270,6 +1194,11 @@ impl<'a> Vp8Encoder<'a> {
                 crate::decoder::alloc_util::alloc_zeroed(params.alloc_pref, false, w * h * 4)
                     .map_err(super::api::alloc_failed_error)?;
             for y in 0..h {
+                if let Some(s) = stop
+                    && (y & 15) == 0
+                {
+                    s.check().map_err(|e| at!(EncodeError::from(e)))?;
+                }
                 crate::packed_pixels::argb_to_rgba(
                     &data[y * stride_bytes..y * stride_bytes + row_bytes],
                     &mut out[y * w * 4..(y + 1) * w * 4],
@@ -1308,7 +1237,9 @@ impl<'a> Vp8Encoder<'a> {
                     width,
                     height,
                     stride_bytes,
+                    stop,
                 )
+                .map_err(|e| at!(EncodeError::from(e)))?
             } else {
                 let prec = if params.cost_model == super::api::CostModel::StrictLibwebpParity {
                     crate::decoder::yuv::ChromaPrec::LibwebpExact
@@ -1365,6 +1296,10 @@ impl<'a> Vp8Encoder<'a> {
             }
         };
 
+        if let Some(s) = stop {
+            s.check().map_err(|e| at!(EncodeError::from(e)))?;
+        }
+
         if color != PixelLayout::Yuv420 {
             let bpp = match color {
                 PixelLayout::L8 => 1usize,
@@ -1420,6 +1355,9 @@ impl<'a> Vp8Encoder<'a> {
                 w,
                 h,
             );
+            if let Some(s) = stop {
+                s.check().map_err(|e| at!(EncodeError::from(e)))?;
+            }
         }
 
         // ZYUVDUMP=<path>: dump the tight Y/U/V region of the encoder input
@@ -1444,15 +1382,41 @@ impl<'a> Vp8Encoder<'a> {
             std::fs::write(path, out).unwrap();
         }
 
-        self.setup_encoding(
+        Ok((y_bytes, u_bytes, v_bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_input_for_encoding(
+        &mut self,
+        data: &[u8],
+        color: PixelLayout,
+        width: u16,
+        height: u16,
+        stride_bytes: usize,
+        force_opaque: bool,
+        params: &super::api::EncoderParams,
+        stop: Option<&dyn enough::Stop>,
+    ) -> super::api::EncodeResult<()> {
+        let (y_bytes, u_bytes, v_bytes) = Self::convert_input_to_yuv(
+            data,
+            color,
+            width,
+            height,
+            stride_bytes,
+            force_opaque,
+            params,
+            stop,
+        )?;
+        self.setup_encoding_with_cache(
             params.lossy_quality,
             width,
             height,
             y_bytes,
             u_bytes,
             v_bytes,
-        );
-        Ok(())
+            None,
+            stop,
+        )
     }
 
     fn cleanup_transparent_and_repad(
@@ -1525,6 +1489,7 @@ impl<'a> Vp8Encoder<'a> {
         stop: &dyn enough::Stop,
         progress: &dyn super::api::EncodeProgress,
     ) -> super::api::EncodeResult<super::api::EncodeStats> {
+        let active_stop = stop.may_stop().then_some(stop);
         self.apply_encoder_params(params);
         self.prepare_input_for_encoding(
             data,
@@ -1534,6 +1499,7 @@ impl<'a> Vp8Encoder<'a> {
             stride_bytes,
             force_opaque,
             params,
+            active_stop,
         )
         .at()?;
         self.encode_loaded_frame(stop, progress)
@@ -1548,18 +1514,23 @@ impl<'a> Vp8Encoder<'a> {
         width: u16,
         height: u16,
         params: &super::api::EncoderParams,
+        cached: Option<&CachedSegmentAnalysis>,
         stop: &dyn enough::Stop,
         progress: &dyn super::api::EncodeProgress,
     ) -> super::api::EncodeResult<super::api::EncodeStats> {
+        let active_stop = stop.may_stop().then_some(stop);
         self.apply_encoder_params(params);
-        self.setup_encoding(
+        self.setup_encoding_with_cache(
             params.lossy_quality,
             width,
             height,
             y_bytes,
             u_bytes,
             v_bytes,
-        );
+            cached,
+            active_stop,
+        )
+        .at()?;
         self.encode_loaded_frame(stop, progress)
     }
 
@@ -2503,30 +2474,20 @@ impl<'a> Vp8Encoder<'a> {
     /// - Textured areas (low alpha) need finer quantization to preserve detail
     ///
     /// Ported from libwebp's VP8EncAnalyze / MBAnalyze.
-    fn analyze_and_assign_segments(&mut self, quality: u8) {
+    fn analyze_and_assign_segments(
+        &mut self,
+        quality: u8,
+        stop: Option<&dyn enough::Stop>,
+    ) -> super::api::EncodeResult<()> {
         let y_stride = usize::from(self.macroblock_width * 16);
         let uv_stride = usize::from(self.macroblock_width * 8);
         let width = usize::from(self.frame.width);
         let height = usize::from(self.frame.height);
 
-        // Run full DCT-based analysis pass using libwebp-compatible algorithm
-        // This tests DC and TM modes for I16 and UV, computes per-MB alpha,
-        // and builds the alpha histogram.
-        //
-        // Gate FastMBAnalyze hint collection: libwebp populates hints whenever
-        // method <= 1, but the consumer (`choose_macroblock_info`) discards
-        // them when `partition_limit >= 100` because that mode forces I16-only
-        // anyway. Skipping the per-MB DC sums when we already know they'll be
-        // unused saves ~16 sums per MB on large noisy images that hit the
-        // partition_limit retry path.
-        // The `partition_limit < 100` clause is a zenwebp-only optimization
-        // (plim100 forces I16-only in the tuned default, so hints are dead
-        // weight). libwebp's analysis never consults partition_limit, so
-        // parity collects hints at every limit. (#38)
         let collect_mode_hints = self.method <= 1
             && (self.partition_limit < 100
                 || self.cost_model == super::api::CostModel::StrictLibwebpParity);
-        let analysis = analyze_image_with_hint_gate(
+        let analysis = analyze_image_cancellable(
             &self.frame.ybuf,
             &self.frame.ubuf,
             &self.frame.vbuf,
@@ -2539,7 +2500,9 @@ impl<'a> Vp8Encoder<'a> {
             self.cost_model,
             i32::from(quality),
             collect_mode_hints,
-        );
+            stop,
+        )
+        .map_err(|e| at!(EncodeError::from(e)))?;
 
         // Auto-detect content type when Preset::Auto is selected.
         // Runs after analyze_image (reuses alpha histogram, nearly free).
@@ -2563,24 +2526,6 @@ impl<'a> Vp8Encoder<'a> {
         let (centers, alpha_to_segment, mid_alpha) =
             assign_segments_kmeans(&analysis.alpha_histogram, usize::from(self.num_segments));
 
-        // Find min and max of centers for alpha transformation
-        // This matches libwebp's SetSegmentAlphas
-        let min_center = centers.iter().copied().min().unwrap_or(0) as i32;
-        let max_center = centers.iter().copied().max().unwrap_or(255) as i32;
-        let range = if max_center == min_center {
-            1 // Avoid division by zero
-        } else {
-            max_center - min_center
-        };
-
-        // libwebp's `SetSegmentAlphas` (`analysis_enc.c:92`) only handles the
-        // degenerate `min == max` case (`if (max == min) max = min + 1;`) — no
-        // additional floor. The previous `MIN_ALPHA_RANGE = 64` floor in
-        // zenwebp dampened the SNS modulation by up to 6.4× on flat content
-        // (gradients, skies), losing most of the per-segment quantizer spread
-        // that makes the larger segments compress better. Removed in #30.
-        let effective_range = range; // already >= 1 above
-
         // Assign segment IDs to macroblocks
         self.segment_map = analysis
             .mb_alphas
@@ -2588,18 +2533,10 @@ impl<'a> Vp8Encoder<'a> {
             .map(|&alpha| alpha_to_segment[alpha as usize])
             .collect();
 
-        // Store FastMBAnalyze mode hints from the analysis pass. These are only
-        // populated at method <= 1 — the encode pass uses them to skip RD mode
-        // selection (mirroring libwebp's `RefineUsingDistortion(try_both_modes=0)`).
+        // Store FastMBAnalyze mode hints from the analysis pass.
         self.fast_mb_hints = analysis.mb_mode_hints.unwrap_or_default();
         self.fast_mb_uv_hints = analysis.mb_uv_hints.unwrap_or_default();
 
-        // Smooth segment map (3x3 majority filter) only when the preprocessing
-        // smooth_segment_map flag explicitly opts in. libwebp gates this on `config->preprocessing & 1`
-        // (`analysis_enc.c:217-218`), default OFF (`config_enc.c:48`); we match.
-        // zenwebp previously smoothed unconditionally whenever multi-segment, which
-        // could collapse 4 segments into 2 after `simplify_segments` and lose
-        // differential-quantization savings (#26).
         if self.num_segments > 1 && self.smooth_segment_map {
             super::cost::smooth_segment_map(
                 &mut self.segment_map,
@@ -2608,25 +2545,43 @@ impl<'a> Vp8Encoder<'a> {
             );
         }
 
+        self.apply_segment_quantization(quality, &centers, mid_alpha, analysis.uv_alpha_avg);
+        Ok(())
+    }
+
+    /// Apply per-segment quantization, filter deltas, simplification, and tree
+    /// probabilities from already-computed k-means centers and `self.segment_map`.
+    /// Shared by both fresh `analyze_and_assign_segments` and cached search trials
+    /// so cached multi-pass encodes are bit-identical to fresh single-pass encodes.
+    fn apply_segment_quantization(
+        &mut self,
+        quality: u8,
+        centers: &[u8],
+        mid_alpha: i32,
+        uv_alpha_avg: i32,
+    ) {
+        // Find min and max of centers for alpha transformation (libwebp SetSegmentAlphas)
+        let min_center = centers.iter().copied().min().unwrap_or(0) as i32;
+        let max_center = centers.iter().copied().max().unwrap_or(255) as i32;
+        let effective_range = if max_center == min_center {
+            1
+        } else {
+            max_center - min_center
+        };
+
         // Configure per-segment quantization using preset's SNS strength
         let sns_strength = self.sns_strength;
 
         // Compute UV quant deltas from uv_alpha average (from libwebp's VP8SetSegmentParams)
-        // uv_alpha is typically ~30 (bad) to ~100 (ok to decimate UV more), centered ~60
-        // Constants from libwebp quant_enc.c
         const MID_UV_ALPHA: i32 = 64;
         const MIN_UV_ALPHA: i32 = 30;
         const MAX_UV_ALPHA: i32 = 100;
         const MAX_DQ_UV: i32 = 6;
         const MIN_DQ_UV: i32 = -4;
 
-        // Map uv_alpha to the safe maximal range of MAX/MIN_DQ_UV
-        let dq_uv_ac = (analysis.uv_alpha_avg - MID_UV_ALPHA) * (MAX_DQ_UV - MIN_DQ_UV)
-            / (MAX_UV_ALPHA - MIN_UV_ALPHA);
-        // Rescale by user-defined SNS strength
+        let dq_uv_ac =
+            (uv_alpha_avg - MID_UV_ALPHA) * (MAX_DQ_UV - MIN_DQ_UV) / (MAX_UV_ALPHA - MIN_UV_ALPHA);
         let dq_uv_ac = (dq_uv_ac * i32::from(sns_strength) / 100).clamp(MIN_DQ_UV, MAX_DQ_UV);
-
-        // Boost dc-uv-quant based on sns-strength (UV is more reactive to high quants)
         let dq_uv_dc = (-4 * i32::from(sns_strength) / 100).clamp(-15, 15);
 
         // Write UV quant deltas to the bitstream header so the decoder knows about them.
@@ -2841,7 +2796,8 @@ impl<'a> Vp8Encoder<'a> {
     }
 
     // sets up the encoding of the encoder by setting all the encoder params based on the width and height
-    fn setup_encoding(
+    #[allow(clippy::too_many_arguments)]
+    fn setup_encoding_with_cache(
         &mut self,
         lossy_quality: u8,
         width: u16,
@@ -2849,7 +2805,9 @@ impl<'a> Vp8Encoder<'a> {
         y_buf: Vec<u8>,
         u_buf: Vec<u8>,
         v_buf: Vec<u8>,
-    ) {
+        cached: Option<&CachedSegmentAnalysis>,
+        stop: Option<&dyn enough::Stop>,
+    ) -> super::api::EncodeResult<()> {
         // choosing the quantization quality based on the quality passed in
         if lossy_quality > 100 {
             panic!("lossy quality must be between 0 and 100");
@@ -2971,10 +2929,28 @@ impl<'a> Vp8Encoder<'a> {
         let use_segments = self.num_segments > 1;
 
         if use_segments {
-            // DCT-based segment analysis and assignment.
-            // For Preset::Auto, this also runs content detection and may override
-            // sns_strength, filter_strength, filter_sharpness, and num_segments.
-            self.analyze_and_assign_segments(lossy_quality);
+            if let Some(c) = cached {
+                if let Some((sns, filter, sharp, segs)) = c.auto_tuning {
+                    self.sns_strength = sns;
+                    self.filter_strength = filter;
+                    self.filter_sharpness = sharp;
+                    self.num_segments = segs;
+                }
+                self.segment_map = c.segment_map.clone();
+                self.fast_mb_hints.clear();
+                self.fast_mb_uv_hints.clear();
+                self.apply_segment_quantization(
+                    lossy_quality,
+                    &c.centers,
+                    c.mid_alpha,
+                    c.uv_alpha_avg,
+                );
+            } else {
+                // DCT-based segment analysis and assignment.
+                // For Preset::Auto, this also runs content detection and may override
+                // sns_strength, filter_strength, filter_sharpness, and num_segments.
+                self.analyze_and_assign_segments(lossy_quality, stop)?;
+            }
 
             // If Auto detection changed filter params, recompute frame filter level
             if self.preset == super::api::Preset::Auto {
@@ -2992,13 +2968,6 @@ impl<'a> Vp8Encoder<'a> {
             self.segments_update_map = false;
             self.segment_map = Vec::new();
 
-            // libwebp's analysis gate is `do_segments = ... || method <= 1`
-            // (analysis_enc.c:434): FastMBAnalyze — which drives m0/m1 mode
-            // selection — runs even with one segment. `analyze_and_assign_
-            // segments` (the multi-segment path above) is where hints were
-            // populated, so a single-segment m0/m1 encode was left with an
-            // empty `fast_mb_hints` and collapsed every MB to I16-DC. Run the
-            // hint-collecting analysis here too (segments stay disabled).
             let mut uv_alpha_avg: i32 = 0; // libwebp's no-analysis default (analysis_enc.c:372)
             if self.method <= 1
                 && (self.partition_limit < 100
@@ -3008,7 +2977,7 @@ impl<'a> Vp8Encoder<'a> {
                 let uv_stride = usize::from(self.macroblock_width * 8);
                 let width = usize::from(self.frame.width);
                 let height = usize::from(self.frame.height);
-                let analysis = analyze_image_with_hint_gate(
+                let analysis = analyze_image_cancellable(
                     &self.frame.ybuf,
                     &self.frame.ubuf,
                     &self.frame.vbuf,
@@ -3021,7 +2990,9 @@ impl<'a> Vp8Encoder<'a> {
                     self.cost_model,
                     i32::from(lossy_quality),
                     true,
-                );
+                    stop,
+                )
+                .map_err(|e| at!(EncodeError::from(e)))?;
                 self.fast_mb_hints = analysis.mb_mode_hints.unwrap_or_default();
                 self.fast_mb_uv_hints = analysis.mb_uv_hints.unwrap_or_default();
                 uv_alpha_avg = analysis.uv_alpha_avg;
@@ -3084,6 +3055,404 @@ impl<'a> Vp8Encoder<'a> {
         // [channel][position], channels are U=0, V=1
         self.top_derr = vec![[[0i8; 2]; 2]; usize::from(self.macroblock_width)];
         self.left_derr = [[0; 2]; 2];
+        Ok(())
+    }
+}
+
+/// Prepared lossy VP8 frame that holds MB-aligned YUV planes and quality-independent
+/// segment analysis across multiple quality search trials (`target_size`,
+/// `target_psnr`, and `zenpsy-api` `PsyTarget`).
+///
+/// RGB→YUV (including SharpYUV), transparent-area cleanup, and DCT susceptibility +
+/// k-means segmentation run ONCE; every subsequent trial moves the YUV planes into
+/// `Vp8Encoder` with zero clones and reconfigures only the 4-segment quantizers.
+pub(crate) struct PreparedLossyFrame {
+    width: u16,
+    height: u16,
+    y_bytes: Vec<u8>,
+    u_bytes: Vec<u8>,
+    v_bytes: Vec<u8>,
+    params: super::api::EncoderParams,
+    cached_segments: Option<CachedSegmentAnalysis>,
+}
+
+impl PreparedLossyFrame {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_pixels(
+        data: &[u8],
+        color: PixelLayout,
+        width: u32,
+        height: u32,
+        stride_bytes: usize,
+        force_opaque: bool,
+        params: &super::api::EncoderParams,
+        stop: &dyn enough::Stop,
+    ) -> super::api::EncodeResult<Self> {
+        super::api::validate_frame_dimensions(width, height, true).at()?;
+        let width_u16: u16 = width
+            .try_into()
+            .map_err(|_| at!(EncodeError::InvalidDimensions))?;
+        let height_u16: u16 = height
+            .try_into()
+            .map_err(|_| at!(EncodeError::InvalidDimensions))?;
+        let active_stop = stop.may_stop().then_some(stop);
+        if let Some(s) = active_stop {
+            s.check().map_err(|e| at!(EncodeError::from(e)))?;
+        }
+        let resolved_params =
+            resolve_auto_preset_via_analyzer(params, data, width, height, stride_bytes, color);
+        let eff_params = resolved_params.unwrap_or_else(|| params.clone());
+        let (y_bytes, u_bytes, v_bytes) = Vp8Encoder::convert_input_to_yuv(
+            data,
+            color,
+            width_u16,
+            height_u16,
+            stride_bytes,
+            force_opaque,
+            &eff_params,
+            active_stop,
+        )?;
+        Self::from_yuv(
+            y_bytes, u_bytes, v_bytes, width_u16, height_u16, eff_params, stop,
+        )
+    }
+
+    pub(crate) fn from_yuv(
+        y_bytes: Vec<u8>,
+        u_bytes: Vec<u8>,
+        v_bytes: Vec<u8>,
+        width: u16,
+        height: u16,
+        params: super::api::EncoderParams,
+        stop: &dyn enough::Stop,
+    ) -> super::api::EncodeResult<Self> {
+        let active_stop = stop.may_stop().then_some(stop);
+        let method = params.method.min(6);
+        let num_segments = params.num_segments.clamp(1, 4);
+
+        // Cache DCT analysis + k-means segmentation once when multi-segment and
+        // method >= 2 (at method <= 1, FastMBAnalyze hints depend on quality).
+        let cached_segments = if num_segments > 1 && method >= 2 {
+            let mb_w = usize::from(width.div_ceil(16));
+            let mb_h = usize::from(height.div_ceil(16));
+            let y_stride = mb_w * 16;
+            let uv_stride = mb_w * 8;
+            let analysis = analyze_image_cancellable(
+                &y_bytes,
+                &u_bytes,
+                &v_bytes,
+                usize::from(width),
+                usize::from(height),
+                y_stride,
+                uv_stride,
+                method,
+                params.sns_strength.min(100),
+                params.cost_model,
+                i32::from(params.lossy_quality),
+                false,
+                active_stop,
+            )
+            .map_err(|e| at!(EncodeError::from(e)))?;
+
+            let mut eff_segs = num_segments;
+            let auto_tuning = if params.preset == super::api::Preset::Auto {
+                let ct = classify_image_type(
+                    &y_bytes,
+                    usize::from(width),
+                    usize::from(height),
+                    y_stride,
+                    &analysis.alpha_histogram,
+                );
+                let tuning = content_type_to_tuning(ct);
+                eff_segs = tuning.3;
+                Some(tuning)
+            } else {
+                None
+            };
+
+            let (centers, alpha_to_segment, mid_alpha) =
+                assign_segments_kmeans(&analysis.alpha_histogram, usize::from(eff_segs));
+            let mut segment_map: Vec<u8> = analysis
+                .mb_alphas
+                .iter()
+                .map(|&a| alpha_to_segment[a as usize])
+                .collect();
+            if eff_segs > 1 && params.smooth_segment_map {
+                super::cost::smooth_segment_map(&mut segment_map, mb_w, mb_h);
+            }
+            Some(CachedSegmentAnalysis {
+                centers,
+                mid_alpha,
+                segment_map,
+                uv_alpha_avg: analysis.uv_alpha_avg,
+                auto_tuning,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            width,
+            height,
+            y_bytes,
+            u_bytes,
+            v_bytes,
+            params,
+            cached_segments,
+        })
+    }
+
+    /// Encode one trial at `quality` (optionally overriding `method` for fast
+    /// coarse bracketing), reusing YUV planes with zero clones and honoring
+    /// automatic partition-0 overflow escalation.
+    pub(crate) fn encode_trial(
+        &mut self,
+        quality: u8,
+        method_override: Option<u8>,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<(Vec<u8>, super::api::EncodeStats)> {
+        let mut trial_params = self.params.clone();
+        trial_params.lossy_quality = quality.min(100);
+        if let Some(m) = method_override {
+            trial_params.method = m.min(6);
+        }
+        // Only reuse cached segments when method >= 2 (m0/m1 need quality-dependent FastMBAnalyze hints).
+        let use_cache = trial_params.method >= 2;
+
+        let custom_limit;
+        let retry_limits: &[u8] = if let Some(limit) = trial_params.partition_limit {
+            custom_limit = [limit];
+            &custom_limit
+        } else {
+            &[0, 40, 70, 100]
+        };
+
+        let mut last_overflow = None;
+        for &limit in retry_limits {
+            stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+            let mut trial_buf = Vec::new();
+            let mut p = trial_params.clone();
+            p.partition_limit = Some(limit);
+
+            let y = mem::take(&mut self.y_bytes);
+            let u = mem::take(&mut self.u_bytes);
+            let v = mem::take(&mut self.v_bytes);
+            let cached_ref = if use_cache {
+                self.cached_segments.as_ref()
+            } else {
+                None
+            };
+
+            let mut enc = Vp8Encoder::new(&mut trial_buf);
+            let res = enc.encode_prepared_yuv(
+                y,
+                u,
+                v,
+                self.width,
+                self.height,
+                &p,
+                cached_ref,
+                stop,
+                progress,
+            );
+            // Always recover the YUV planes (zero clones on both Ok and Err!).
+            self.y_bytes = mem::take(&mut enc.frame.ybuf);
+            self.u_bytes = mem::take(&mut enc.frame.ubuf);
+            self.v_bytes = mem::take(&mut enc.frame.vbuf);
+
+            match res {
+                Ok(stats) => return Ok((trial_buf, stats)),
+                Err(e)
+                    if matches!(e.error(), EncodeError::Partition0Overflow { .. })
+                        && trial_params.partition_limit.is_none()
+                        && limit < 100 =>
+                {
+                    last_overflow = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_overflow.unwrap_or_else(|| {
+            at!(EncodeError::Partition0Overflow {
+                size: 0,
+                max: (1 << 19) - 1,
+            })
+        }))
+    }
+
+    /// Bracketed log-byte search for `target_size` (using fast `m2` coarse
+    /// warm-start on `m5`/`m6` followed by exact-method refinement).
+    fn search_target_size(
+        &mut self,
+        writer: &mut Vec<u8>,
+        vp8_target_bytes: u32,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<super::api::EncodeStats> {
+        let target_bytes = f64::from(vp8_target_bytes.max(1));
+        let target_ln = libm::log(target_bytes);
+        let final_method = self.params.method.min(6);
+
+        let mut start_q = f32::from(self.params.lossy_quality.clamp(1, 100));
+        let mut pass_counter = 0usize;
+
+        // Stage 1: on slower methods (m4/m5/m6), quickly bracket the quality
+        // neighborhood at m2 (~3-7x faster), shifting target for the m2/final ratio.
+        let est_total_passes = if final_method >= 4 { 6usize } else { 5usize };
+        if final_method >= 4 {
+            let ratio_shift = match final_method {
+                4 => 0.035,
+                5 => 0.065,
+                _ => 0.075,
+            };
+            let coarse_target_ln = target_ln + ratio_shift;
+            let mut coarse =
+                BracketedSearch::new(1.0, 100.0, 1.0, coarse_target_ln, 0.025, 0.025, 5, 25.0);
+            let mut q = start_q;
+            let mut best_coarse_q = q;
+            let mut best_coarse_err = f64::MAX;
+            loop {
+                let p = ScaledProgress::for_pass(progress, pass_counter, est_total_passes);
+                pass_counter += 1;
+                let (buf, _) = self.encode_trial(q as u8, Some(2), stop, &p)?;
+                let val = libm::log(buf.len().max(1) as f64);
+                let err = (val - coarse_target_ln).abs();
+                if err < best_coarse_err {
+                    best_coarse_err = err;
+                    best_coarse_q = q;
+                }
+                match coarse.next_q(q, val) {
+                    Some(next) => q = next,
+                    None => break,
+                }
+            }
+            start_q = best_coarse_q;
+        }
+
+        // Stage 2: exact final-method bracketed secant/bisection in ln(bytes) space.
+        let max_exact_passes = if final_method >= 4 { 4u8 } else { 6u8 };
+        let mut search = BracketedSearch::new(
+            1.0,
+            100.0,
+            1.0,
+            target_ln,
+            0.015,
+            0.015,
+            max_exact_passes,
+            25.0,
+        );
+        let mut q = search.snap(start_q);
+        let mut best_output: Option<Vec<u8>> = None;
+        let mut best_stats = super::api::EncodeStats::default();
+        let mut best_diff = f64::MAX;
+
+        loop {
+            let p = ScaledProgress::for_pass(
+                progress,
+                pass_counter,
+                est_total_passes.max(pass_counter + 1),
+            );
+            pass_counter += 1;
+            let (buf, stats) = self.encode_trial(q as u8, None, stop, &p)?;
+            let size = buf.len().max(1) as f64;
+            let diff = (size - target_bytes).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_stats = stats;
+                best_output = Some(buf);
+            }
+            match search.next_q(q, libm::log(size)) {
+                Some(next) => q = next,
+                None => break,
+            }
+        }
+
+        if let Some(output) = best_output {
+            writer.extend_from_slice(&output);
+        }
+        progress
+            .on_progress(100)
+            .map_err(|e| at!(EncodeError::from(e)))?;
+        Ok(best_stats)
+    }
+
+    /// Bracketed PSNR (dB) search (using fast `m2` coarse warm-start on `m5`/`m6`
+    /// followed by exact-method refinement).
+    fn search_target_psnr(
+        &mut self,
+        writer: &mut Vec<u8>,
+        target_psnr: f32,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<super::api::EncodeStats> {
+        let target = f64::from(target_psnr);
+        let final_method = self.params.method.min(6);
+        let mut start_q = f32::from(self.params.lossy_quality.clamp(1, 100));
+        let mut pass_counter = 0usize;
+        let est_total_passes = if final_method >= 4 { 6usize } else { 5usize };
+
+        if final_method >= 4 {
+            let mut coarse = BracketedSearch::new(1.0, 100.0, 1.0, target, 0.15, 0.15, 5, 4.0);
+            let mut q = start_q;
+            let mut best_coarse_q = q;
+            let mut best_coarse_err = f64::MAX;
+            loop {
+                let p = ScaledProgress::for_pass(progress, pass_counter, est_total_passes);
+                pass_counter += 1;
+                let (_, stats) = self.encode_trial(q as u8, Some(2), stop, &p)?;
+                let val = f64::from(stats.psnr[3]);
+                let err = (val - target).abs();
+                if err < best_coarse_err {
+                    best_coarse_err = err;
+                    best_coarse_q = q;
+                }
+                match coarse.next_q(q, val) {
+                    Some(next) => q = next,
+                    None => break,
+                }
+            }
+            start_q = best_coarse_q;
+        }
+
+        let max_exact_passes = if final_method >= 4 { 4u8 } else { 6u8 };
+        let mut search =
+            BracketedSearch::new(1.0, 100.0, 1.0, target, 0.05, 0.05, max_exact_passes, 4.0);
+        let mut q = search.snap(start_q);
+        let mut best_output: Option<Vec<u8>> = None;
+        let mut best_stats = super::api::EncodeStats::default();
+        let mut best_diff = f64::MAX;
+
+        loop {
+            let p = ScaledProgress::for_pass(
+                progress,
+                pass_counter,
+                est_total_passes.max(pass_counter + 1),
+            );
+            pass_counter += 1;
+            let (buf, stats) = self.encode_trial(q as u8, None, stop, &p)?;
+            let psnr = f64::from(stats.psnr[3]);
+            let diff = (psnr - target).abs();
+            if diff < best_diff {
+                best_diff = diff;
+                best_stats = stats;
+                best_output = Some(buf);
+            }
+            match search.next_q(q, psnr) {
+                Some(next) => q = next,
+                None => break,
+            }
+        }
+
+        if let Some(output) = best_output {
+            writer.extend_from_slice(&output);
+        }
+        progress
+            .on_progress(100)
+            .map_err(|e| at!(EncodeError::from(e)))?;
+        Ok(best_stats)
     }
 }
 
@@ -3149,31 +3518,29 @@ pub(crate) fn encode_frame_lossy_with_opaque(
     let params_eff = resolved_params.as_ref().unwrap_or(params);
 
     if params_eff.target_size > 0 {
-        Ok(encode_with_quality_search(
-            writer,
+        let mut prepared = PreparedLossyFrame::from_pixels(
             data,
-            width_u16,
-            height_u16,
-            stride_bytes,
             color,
+            width,
+            height,
+            stride_bytes,
             force_opaque,
             params_eff,
             stop,
-            progress,
-        )?)
+        )?;
+        prepared.search_target_size(writer, params_eff.target_size, stop, progress)
     } else if params_eff.target_psnr > 0.0 {
-        Ok(encode_with_psnr_search(
-            writer,
+        let mut prepared = PreparedLossyFrame::from_pixels(
             data,
-            width_u16,
-            height_u16,
-            stride_bytes,
             color,
+            width,
+            height,
+            stride_bytes,
             force_opaque,
             params_eff,
             stop,
-            progress,
-        )?)
+        )?;
+        prepared.search_target_psnr(writer, params_eff.target_psnr, stop, progress)
     } else {
         encode_with_partition_retry(
             writer,
@@ -3230,95 +3597,35 @@ pub(crate) fn encode_frame_lossy_yuv(
     }
 
     if params.target_size > 0 {
-        let mut pass_stats =
-            PassStats::new_for_size(params.target_size, params.lossy_quality, 1, 100);
-        let max_passes = (params.method + 3).max(6) as usize;
-        let mut best_output: Option<Vec<u8>> = None;
-        let mut best_enc_stats = super::api::EncodeStats::default();
-        let mut best_diff = f64::MAX;
-
-        for pass in 0..max_passes {
-            stop.check().map_err(|e| at!(EncodeError::from(e)))?;
-            let mut trial_buffer = Vec::new();
-            let mut trial_encoder = Vp8Encoder::new(&mut trial_buffer);
-            let mut trial_params = params.clone();
-            trial_params.lossy_quality = libm::roundf(pass_stats.q).clamp(0.0, 100.0) as u8;
-            let enc_stats = trial_encoder.encode_prepared_yuv(
-                y_bytes.clone(),
-                u_bytes.clone(),
-                v_bytes.clone(),
-                width_u16,
-                height_u16,
-                &trial_params,
-                stop,
-                progress,
-            )?;
-            let output_size = trial_buffer.len() as f64;
-            pass_stats.value = output_size;
-            let diff = (output_size - pass_stats.target).abs();
-            if diff < best_diff {
-                best_diff = diff;
-                best_enc_stats = enc_stats;
-                best_output = Some(trial_buffer);
-            }
-            if pass + 1 >= max_passes || pass_stats.is_converged() {
-                break;
-            }
-            pass_stats.compute_next_q();
-        }
-        if let Some(output) = best_output {
-            writer.extend_from_slice(&output);
-        }
-        return Ok(best_enc_stats);
+        let mut prepared = PreparedLossyFrame::from_yuv(
+            y_bytes,
+            u_bytes,
+            v_bytes,
+            width_u16,
+            height_u16,
+            params.clone(),
+            stop,
+        )?;
+        return prepared.search_target_size(writer, params.target_size, stop, progress);
     }
 
     if params.target_psnr > 0.0 {
-        let mut pass_stats =
-            PassStats::new_for_psnr(params.target_psnr, params.lossy_quality, 1, 100);
-        let max_passes = (params.method + 3).max(6) as usize;
-        let mut best_output: Option<Vec<u8>> = None;
-        let mut best_enc_stats = super::api::EncodeStats::default();
-        let mut best_diff = f64::MAX;
-
-        for pass in 0..max_passes {
-            stop.check().map_err(|e| at!(EncodeError::from(e)))?;
-            let mut trial_buffer = Vec::new();
-            let mut trial_encoder = Vp8Encoder::new(&mut trial_buffer);
-            let mut trial_params = params.clone();
-            trial_params.lossy_quality = libm::roundf(pass_stats.q).clamp(0.0, 100.0) as u8;
-            let enc_stats = trial_encoder.encode_prepared_yuv(
-                y_bytes.clone(),
-                u_bytes.clone(),
-                v_bytes.clone(),
-                width_u16,
-                height_u16,
-                &trial_params,
-                stop,
-                progress,
-            )?;
-            let psnr_value = f64::from(enc_stats.psnr[3]);
-            pass_stats.value = psnr_value;
-            let diff = (psnr_value - pass_stats.target).abs();
-            if diff < best_diff {
-                best_diff = diff;
-                best_enc_stats = enc_stats;
-                best_output = Some(trial_buffer);
-            }
-            if pass + 1 >= max_passes || pass_stats.is_converged() {
-                break;
-            }
-            pass_stats.compute_next_q();
-        }
-        if let Some(output) = best_output {
-            writer.extend_from_slice(&output);
-        }
-        return Ok(best_enc_stats);
+        let mut prepared = PreparedLossyFrame::from_yuv(
+            y_bytes,
+            u_bytes,
+            v_bytes,
+            width_u16,
+            height_u16,
+            params.clone(),
+            stop,
+        )?;
+        return prepared.search_target_psnr(writer, params.target_psnr, stop, progress);
     }
 
     if params.partition_limit.is_some() {
         let mut vp8_encoder = Vp8Encoder::new(writer);
         return vp8_encoder.encode_prepared_yuv(
-            y_bytes, u_bytes, v_bytes, width_u16, height_u16, params, stop, progress,
+            y_bytes, u_bytes, v_bytes, width_u16, height_u16, params, None, stop, progress,
         );
     }
 
@@ -3342,6 +3649,7 @@ pub(crate) fn encode_frame_lossy_yuv(
             width_u16,
             height_u16,
             &trial_params,
+            None,
             stop,
             progress,
         ) {
@@ -3595,155 +3903,6 @@ pub(crate) fn encode_frame_lossy_with_diagnostics(
             max: (1 << 19) - 1,
         })
     }))
-}
-
-/// Encode with quality search to meet target file size.
-/// Uses secant method to converge on target size within DQ_LIMIT threshold.
-#[allow(clippy::too_many_arguments)]
-fn encode_with_quality_search(
-    writer: &mut Vec<u8>,
-    data: &[u8],
-    width: u16,
-    height: u16,
-    stride_bytes: usize,
-    color: PixelLayout,
-    force_opaque: bool,
-    params: &super::api::EncoderParams,
-    stop: &dyn enough::Stop,
-    progress: &dyn super::api::EncodeProgress,
-) -> super::api::EncodeResult<super::api::EncodeStats> {
-    // Initialize quality search state
-    // qmin=1, qmax=100 (full range) - libwebp uses config->qmin/qmax
-    let mut pass_stats = PassStats::new_for_size(params.target_size, params.lossy_quality, 1, 100);
-
-    // Max iterations (matches libwebp's config->pass, default 6 for target_size search)
-    let max_passes = (params.method + 3).max(6) as usize;
-    let mut best_output: Option<Vec<u8>> = None;
-    let mut best_enc_stats = super::api::EncodeStats::default();
-    let mut best_diff = f64::MAX;
-
-    for pass in 0..max_passes {
-        stop.check().map_err(|e| at!(EncodeError::from(e)))?;
-
-        // Create temporary buffer for this trial encoding
-        let mut trial_buffer = Vec::new();
-        let mut trial_encoder = Vp8Encoder::new(&mut trial_buffer);
-
-        // Create params with adjusted quality
-        let mut trial_params = params.clone();
-        trial_params.lossy_quality = libm::roundf(pass_stats.q).clamp(0.0, 100.0) as u8;
-
-        // Encode to trial buffer
-        let enc_stats = trial_encoder.encode_image(
-            data,
-            color,
-            width,
-            height,
-            stride_bytes,
-            force_opaque,
-            &trial_params,
-            stop,
-            progress,
-        )?;
-
-        // Update stats with resulting size
-        let output_size = trial_buffer.len() as f64;
-        pass_stats.value = output_size;
-
-        // Track best result (closest to target)
-        let diff = (output_size - pass_stats.target).abs();
-        if diff < best_diff {
-            best_diff = diff;
-            best_enc_stats = enc_stats;
-            best_output = Some(trial_buffer);
-        }
-
-        // Check convergence
-        let is_last = pass + 1 >= max_passes || pass_stats.is_converged();
-        if is_last {
-            break;
-        }
-
-        // Compute next quality to try
-        pass_stats.compute_next_q();
-    }
-
-    // Write best result to output
-    if let Some(output) = best_output {
-        writer.extend_from_slice(&output);
-    }
-
-    Ok(best_enc_stats)
-}
-
-/// Encode with quality search to meet target PSNR.
-/// Uses secant method to converge on target PSNR within DQ_LIMIT threshold.
-#[allow(clippy::too_many_arguments)]
-fn encode_with_psnr_search(
-    writer: &mut Vec<u8>,
-    data: &[u8],
-    width: u16,
-    height: u16,
-    stride_bytes: usize,
-    color: PixelLayout,
-    force_opaque: bool,
-    params: &super::api::EncoderParams,
-    stop: &dyn enough::Stop,
-    progress: &dyn super::api::EncodeProgress,
-) -> super::api::EncodeResult<super::api::EncodeStats> {
-    let mut pass_stats = PassStats::new_for_psnr(params.target_psnr, params.lossy_quality, 1, 100);
-
-    let max_passes = (params.method + 3).max(6) as usize;
-    let mut best_output: Option<Vec<u8>> = None;
-    let mut best_enc_stats = super::api::EncodeStats::default();
-    let mut best_diff = f64::MAX;
-
-    for pass in 0..max_passes {
-        stop.check().map_err(|e| at!(EncodeError::from(e)))?;
-
-        let mut trial_buffer = Vec::new();
-        let mut trial_encoder = Vp8Encoder::new(&mut trial_buffer);
-
-        let mut trial_params = params.clone();
-        trial_params.lossy_quality = libm::roundf(pass_stats.q).clamp(0.0, 100.0) as u8;
-
-        let enc_stats = trial_encoder.encode_image(
-            data,
-            color,
-            width,
-            height,
-            stride_bytes,
-            force_opaque,
-            &trial_params,
-            stop,
-            progress,
-        )?;
-
-        // Use "All" PSNR (index 3) as the convergence metric
-        let psnr_value = f64::from(enc_stats.psnr[3]);
-        pass_stats.value = psnr_value;
-
-        // Track best result (closest PSNR to target)
-        let diff = (psnr_value - pass_stats.target).abs();
-        if diff < best_diff {
-            best_diff = diff;
-            best_enc_stats = enc_stats;
-            best_output = Some(trial_buffer);
-        }
-
-        let is_last = pass + 1 >= max_passes || pass_stats.is_converged();
-        if is_last {
-            break;
-        }
-
-        pass_stats.compute_next_q();
-    }
-
-    if let Some(output) = best_output {
-        writer.extend_from_slice(&output);
-    }
-
-    Ok(best_enc_stats)
 }
 
 /// wasm SIMD128 (and x86, same domain) SSE kernels vs the scalar reference.

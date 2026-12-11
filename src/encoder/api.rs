@@ -95,6 +95,12 @@ pub enum EncodeError {
          or PixelLayout::Rgba8 first, or remove target_zensim from the config"
     )]
     TargetZensimUnsupportedLayout(PixelLayout),
+
+    /// A pluggable perceptual metric ([`zenpsy_api::Metric`]) failed during
+    /// closed-loop targeting, or a strict target score was unreachable within
+    /// the configured quality/size bounds.
+    #[error("perceptual metric targeting failed: {0}")]
+    Metric(String),
 }
 
 /// Result type alias using `At<EncodeError>` for automatic location tracking.
@@ -161,6 +167,9 @@ impl zencodec::errors::CategorizedError for EncodeError {
 
             // === Unsupported codec operation — delegate to the zencodec cause type ===
             EncodeError::UnsupportedOperation(op) => op.category(),
+
+            // === Pluggable metric failure or strict target unreachable ===
+            EncodeError::Metric(_) => C::Request(RE::Invalid(IK::Parameters)),
         }
     }
 }
@@ -1520,6 +1529,114 @@ impl<'a> EncodeRequest<'a> {
         Ok(Some(triple))
     }
 
+    /// Encode to WebP bytes, searching encoder quality (lossy VP8) or
+    /// `near_lossless` band (lossless VP8L) to hit a perceptual quality target
+    /// measured by any [`zenpsy_api::Metric`].
+    ///
+    /// Works with both higher-is-better (SSIMULACRA2, zensim, PSNR) and
+    /// lower-is-better (Butteraugli, DSSIM, MAE) metrics automatically,
+    /// including type-erased [`zenpsy_api::DynMetric`] wrappers.
+    ///
+    /// When the metric implements [`zenpsy_api::PrepareReference`], prefer
+    /// [`Self::encode_to_preparable_metric`] (or [`Self::encode_to_prepared_metric`])
+    /// so reference precomputation runs once across all search trials.
+    #[track_caller]
+    pub fn encode_to_metric<M: zenpsy_api::Metric + ?Sized>(
+        self,
+        metric: &mut M,
+        target: &super::psy_target::PsyTarget,
+    ) -> EncodeResult<super::psy_target::PsyEncodeResult> {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::psy_target::encode_to_metric(input, metric, target, stop, progress)
+        })
+    }
+
+    /// Encode to WebP bytes against a [`zenpsy_api::PrepareReference`] metric,
+    /// preparing the reference image once and reusing the warm cache across
+    /// every trial of the closed-loop search.
+    #[track_caller]
+    pub fn encode_to_preparable_metric<M: zenpsy_api::PrepareReference + ?Sized>(
+        self,
+        metric: &M,
+        target: &super::psy_target::PsyTarget,
+    ) -> EncodeResult<super::psy_target::PsyEncodeResult> {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::psy_target::encode_to_preparable_metric(input, metric, target, stop, progress)
+        })
+    }
+
+    /// Encode to WebP bytes against a caller-owned
+    /// [`zenpsy_api::PreparedReference`], reusing precomputed reference state
+    /// across multiple targets or encodes.
+    #[track_caller]
+    pub fn encode_to_prepared_metric<P: zenpsy_api::WarmReference>(
+        self,
+        prepared: &mut zenpsy_api::PreparedReference<P>,
+        target: &super::psy_target::PsyTarget,
+    ) -> EncodeResult<super::psy_target::PsyEncodeResult> {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::psy_target::encode_to_prepared_metric(input, prepared, target, stop, progress)
+        })
+    }
+
+    /// Validate and unpack this request into [`super::psy_target::PsyEncodeInput`].
+    fn into_psy_input(self) -> EncodeResult<super::psy_target::PsyEncodeInput<'a>> {
+        let params = self.config.to_params();
+        validate_frame_dimensions(self.width, self.height, params.use_lossy).at()?;
+        self.config
+            .get_limits()
+            .check_dimensions(self.width, self.height)
+            .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+
+        let (pixels, color, stride_opt, force_opaque) = match self.source {
+            PixelSource::Packed {
+                pixels,
+                color_type,
+                stride,
+                force_opaque,
+            } => (pixels, color_type, stride, force_opaque),
+            PixelSource::Planar(_) => {
+                return Err(at!(EncodeError::UnsupportedOperation(
+                    zencodec::UnsupportedOperation::PixelFormat,
+                )));
+            }
+        };
+        if color == PixelLayout::Yuv420 {
+            return Err(at!(EncodeError::UnsupportedOperation(
+                zencodec::UnsupportedOperation::PixelFormat,
+            )));
+        }
+
+        let bpp = color.bytes_per_pixel();
+        let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
+        validate_buffer_size_bytes(pixels.len(), self.width, self.height, stride_bytes, bpp)?;
+
+        Ok(super::psy_target::PsyEncodeInput {
+            pixels,
+            color,
+            width: self.width,
+            height: self.height,
+            stride_bytes,
+            force_opaque,
+            params,
+            icc_profile: self.icc_profile.unwrap_or(&[]),
+            exif_metadata: self.exif_metadata.unwrap_or(&[]),
+            xmp_metadata: self.xmp_metadata.unwrap_or(&[]),
+        })
+    }
+
     /// Encode to WebP, writing to an [`io::Write`](std::io::Write) implementor.
     #[cfg(feature = "std")]
     #[track_caller]
@@ -1893,11 +2010,89 @@ pub(crate) fn encode_frame_lossless_with_opaque(
     );
     let has_alpha = color.has_alpha() && !force_opaque;
 
-    encode_frame_lossless_argb(writer, argb, width, height, has_alpha, params, stop)
+    encode_frame_lossless_argb_with_progress(
+        writer,
+        argb,
+        width,
+        height,
+        has_alpha,
+        params,
+        stop,
+        &NoProgress,
+    )
 }
 
-/// Encode pre-packed VP8L ARGB `u32` pixels directly into `writer`.
-pub(crate) fn encode_frame_lossless_argb(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_frame_lossless_with_opaque_progress(
+    writer: &mut Vec<u8>,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    stride_bytes: usize,
+    color: PixelLayout,
+    force_opaque: bool,
+    params: EncoderParams,
+    stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
+) -> EncodeResult<()> {
+    let bytes_per_pixel = match color {
+        PixelLayout::L8 => 1,
+        PixelLayout::La8 => 2,
+        PixelLayout::Rgb8 | PixelLayout::Bgr8 => 3,
+        PixelLayout::Rgba8 | PixelLayout::Bgra8 | PixelLayout::Argb8 => 4,
+        PixelLayout::Yuv420 => {
+            return Err(at!(EncodeError::InvalidBufferSize(
+                "YUV 4:2:0 input only supports lossy encoding".into(),
+            )));
+        }
+    };
+
+    let bpp = bytes_per_pixel as usize;
+    let ww = width as usize;
+    let hh = height as usize;
+    let min_size = if hh > 0 {
+        stride_bytes * (hh - 1) + ww * bpp
+    } else {
+        0
+    };
+    assert!(
+        data.len() >= min_size,
+        "buffer too small: got {}, need at least {} for {}x{} stride_bytes={} {:?}",
+        data.len(),
+        min_size,
+        ww,
+        hh,
+        stride_bytes,
+        color
+    );
+
+    if width == 0 || width > 16384 || height == 0 || height > 16384 {
+        return Err(at!(EncodeError::InvalidDimensions));
+    }
+
+    let mut argb: Vec<u32> =
+        crate::decoder::alloc_util::alloc_zeroed_typed(params.alloc_pref, false, ww * hh)
+            .map_err(alloc_failed_error)?;
+    super::vp8l::write_layout_to_argb_rows(
+        data,
+        stride_bytes,
+        &mut argb,
+        ww,
+        hh,
+        color,
+        force_opaque,
+    );
+    let has_alpha = color.has_alpha() && !force_opaque;
+
+    encode_frame_lossless_argb_with_progress(
+        writer, argb, width, height, has_alpha, params, stop, progress,
+    )
+}
+
+/// Encode pre-packed VP8L ARGB `u32` pixels with phase progress and
+/// `near_lossless` heuristic binary search when `params.target_size > 0`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_frame_lossless_argb_with_progress(
     writer: &mut Vec<u8>,
     argb: Vec<u32>,
     width: u32,
@@ -1905,7 +2100,14 @@ pub(crate) fn encode_frame_lossless_argb(
     has_alpha: bool,
     params: EncoderParams,
     stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
 ) -> EncodeResult<()> {
+    if params.target_size > 0 {
+        return encode_frame_lossless_target_size(
+            writer, argb, width, height, has_alpha, &params, stop, progress,
+        );
+    }
+
     let quality = params.lossy_quality; // quality field controls lossless effort
     let method = params.method;
     let vp8l_config = super::vp8l::Vp8lConfig {
@@ -1915,9 +2117,165 @@ pub(crate) fn encode_frame_lossless_argb(
         ..super::vp8l::Vp8lConfig::default()
     };
 
-    let vp8l_data =
-        super::vp8l::encode_vp8l_argb(argb, width, height, has_alpha, &vp8l_config, stop)?;
+    let vp8l_data = super::vp8l::encode_vp8l_argb_with_progress(
+        argb,
+        width,
+        height,
+        has_alpha,
+        &vp8l_config,
+        stop,
+        progress,
+    )?;
     writer.extend_from_slice(&vp8l_data);
+    Ok(())
+}
+
+/// VP8L `target_size` search over the 6 discrete `near_lossless` quantization
+/// bands (`[0, 20, 40, 60, 80, 100]`) using a bits-per-pixel heuristic starting
+/// guess + binary search (at most 3 probes, often 1–2).
+///
+/// For `method >= 4`, probes run at `method = 2` (fast, within ~1–2% of final
+/// size) and only the winning band runs at the caller's full `method`.
+#[allow(clippy::too_many_arguments)]
+fn encode_frame_lossless_target_size(
+    writer: &mut Vec<u8>,
+    argb: Vec<u32>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    params: &EncoderParams,
+    stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
+) -> EncodeResult<()> {
+    use super::search::{ScaledProgress, vp8l_near_lossless_bands, vp8l_near_lossless_heuristic};
+
+    let target_bytes = params.target_size.max(1) as usize;
+    let bands = vp8l_near_lossless_bands(params.near_lossless);
+    let final_method = params.method.min(6);
+    let quality = params.lossy_quality;
+
+    let make_cfg = |method: u8, nl: u8| super::vp8l::Vp8lConfig {
+        quality: super::vp8l::Vp8lQuality { quality, method },
+        exact: params.exact,
+        near_lossless: nl,
+        ..super::vp8l::Vp8lConfig::default()
+    };
+
+    // Single available band (e.g. caller pinned near_lossless < 20): zero clones.
+    if bands.len() == 1 {
+        let cfg = make_cfg(final_method, bands[0]);
+        let out = super::vp8l::encode_vp8l_argb_with_progress(
+            argb, width, height, has_alpha, &cfg, stop, progress,
+        )?;
+        writer.extend_from_slice(&out);
+        return Ok(());
+    }
+
+    let use_fast_probe = final_method >= 4;
+    let probe_method = if use_fast_probe { 2 } else { final_method };
+    let pixels = u64::from(width) * u64::from(height);
+    let mut probe_idx =
+        vp8l_near_lossless_heuristic(params.target_size, pixels, has_alpha, bands.len());
+    let est_passes = if use_fast_probe { 4usize } else { 3usize };
+    let mut pass = 0usize;
+
+    let mut lo: usize = 0;
+    let mut hi: usize = bands.len() - 1;
+    let mut best_fit: Option<(usize, Vec<u8>)> = None;
+    let mut smallest: Option<(usize, Vec<u8>)> = None;
+
+    while lo <= hi {
+        stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+        let nl = bands[probe_idx];
+        let cfg = make_cfg(probe_method, nl);
+        let sub = ScaledProgress::for_pass(progress, pass, est_passes.max(pass + 1));
+        pass += 1;
+
+        let out = super::vp8l::encode_vp8l_argb_with_progress(
+            argb.clone(),
+            width,
+            height,
+            has_alpha,
+            &cfg,
+            stop,
+            &sub,
+        )?;
+        let len = out.len();
+        if smallest.as_ref().is_none_or(|(_, b)| len < b.len()) {
+            smallest = Some((probe_idx, out.clone()));
+        }
+        if len <= target_bytes {
+            // Fits within budget: try higher quality (higher near_lossless band).
+            if best_fit.as_ref().is_none_or(|(bi, _)| probe_idx > *bi) {
+                best_fit = Some((probe_idx, out));
+            }
+            if probe_idx >= hi {
+                break;
+            }
+            lo = probe_idx + 1;
+        } else {
+            // Over budget: step down to stronger near-lossless quantization.
+            if probe_idx == 0 || probe_idx <= lo {
+                break;
+            }
+            hi = probe_idx - 1;
+        }
+        probe_idx = lo + (hi - lo) / 2;
+    }
+
+    let (chosen_idx, cached_out) = best_fit.or(smallest).expect("at least one VP8L band ran");
+    if !use_fast_probe {
+        writer.extend_from_slice(&cached_out);
+        return Ok(());
+    }
+
+    // Re-encode the chosen band at the caller's exact `final_method`.
+    // When `chosen_idx == 0`, no step-down fallback is possible, so move `argb`
+    // directly with zero extra clone.
+    let sub = ScaledProgress::for_pass(progress, pass, est_passes.max(pass + 1));
+    pass += 1;
+    let cfg = make_cfg(final_method, bands[chosen_idx]);
+    if chosen_idx == 0 {
+        let final_out = super::vp8l::encode_vp8l_argb_with_progress(
+            argb, width, height, has_alpha, &cfg, stop, &sub,
+        )?;
+        writer.extend_from_slice(&final_out);
+        return Ok(());
+    }
+    let final_out = super::vp8l::encode_vp8l_argb_with_progress(
+        argb.clone(),
+        width,
+        height,
+        has_alpha,
+        &cfg,
+        stop,
+        &sub,
+    )?;
+
+    // If full-method output stayed under budget, ship it directly.
+    if final_out.len() <= target_bytes {
+        writer.extend_from_slice(&final_out);
+        return Ok(());
+    }
+
+    // Rare boundary case: m2 fit right at the edge while full method slightly
+    // exceeded target; step down one band once at exact final_method.
+    let fallback_cfg = make_cfg(final_method, bands[chosen_idx - 1]);
+    let sub2 = ScaledProgress::for_pass(progress, pass, est_passes.max(pass + 1));
+    let fallback_out = super::vp8l::encode_vp8l_argb_with_progress(
+        argb,
+        width,
+        height,
+        has_alpha,
+        &fallback_cfg,
+        stop,
+        &sub2,
+    )?;
+    if fallback_out.len() <= target_bytes || fallback_out.len() < final_out.len() {
+        writer.extend_from_slice(&fallback_out);
+    } else {
+        writer.extend_from_slice(&final_out);
+    }
     Ok(())
 }
 
@@ -2288,6 +2646,88 @@ pub(crate) fn write_chunk(w: &mut Vec<u8>, name: &[u8], data: &[u8]) {
     }
 }
 
+/// Assemble a simple or VP8X RIFF/WEBP container directly into `writer`.
+/// Returns the number of bytes written.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_webp_container(
+    writer: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    frame_chunk: &[u8; 4],
+    frame: &[u8],
+    alpha_chunk_data: Option<&[u8]>,
+    vp8x_has_alpha: bool,
+    icc_profile: &[u8],
+    exif_metadata: &[u8],
+    xmp_metadata: &[u8],
+) -> u32 {
+    let start_len = writer.len();
+    let use_simple_container = icc_profile.is_empty()
+        && exif_metadata.is_empty()
+        && xmp_metadata.is_empty()
+        && alpha_chunk_data.is_none();
+
+    if use_simple_container {
+        writer.write_all(b"RIFF");
+        writer.write_u32_le(chunk_size(frame.len()) + 4);
+        writer.write_all(b"WEBP");
+        write_chunk(writer, frame_chunk, frame);
+    } else {
+        let mut total_bytes = 22 + chunk_size(frame.len());
+        if !icc_profile.is_empty() {
+            total_bytes += chunk_size(icc_profile.len());
+        }
+        if !exif_metadata.is_empty() {
+            total_bytes += chunk_size(exif_metadata.len());
+        }
+        if !xmp_metadata.is_empty() {
+            total_bytes += chunk_size(xmp_metadata.len());
+        }
+        if let Some(alpha_chunk) = alpha_chunk_data {
+            total_bytes += chunk_size(alpha_chunk.len());
+        }
+
+        let mut flags = 0u8;
+        if !xmp_metadata.is_empty() {
+            flags |= 1 << 2;
+        }
+        if !exif_metadata.is_empty() {
+            flags |= 1 << 3;
+        }
+        if vp8x_has_alpha {
+            flags |= 1 << 4;
+        }
+        if !icc_profile.is_empty() {
+            flags |= 1 << 5;
+        }
+
+        writer.write_all(b"RIFF");
+        writer.write_u32_le(total_bytes);
+        writer.write_all(b"WEBP");
+
+        let mut vp8x = [0u8; 10];
+        vp8x[0] = flags;
+        vp8x[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
+        vp8x[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
+        write_chunk(writer, b"VP8X", &vp8x);
+
+        if !icc_profile.is_empty() {
+            write_chunk(writer, b"ICCP", icc_profile);
+        }
+        if let Some(alpha_chunk) = alpha_chunk_data {
+            write_chunk(writer, b"ALPH", alpha_chunk);
+        }
+        write_chunk(writer, frame_chunk, frame);
+        if !exif_metadata.is_empty() {
+            write_chunk(writer, b"EXIF", exif_metadata);
+        }
+        if !xmp_metadata.is_empty() {
+            write_chunk(writer, b"XMP ", xmp_metadata);
+        }
+    }
+    (writer.len() - start_len) as u32
+}
+
 /// Internal WebP encoder (not public API — use [`EncodeRequest`] instead).
 pub(crate) struct WebPEncoder<'a> {
     writer: &'a mut Vec<u8>,
@@ -2345,6 +2785,35 @@ impl<'a> WebPEncoder<'a> {
         self.progress = progress;
     }
 
+    /// Exact byte overhead of the RIFF/WEBP container + metadata + optional ALPH
+    /// chunk (everything except the VP8/VP8L frame payload bytes themselves).
+    fn container_overhead_bytes(&self, alpha_chunk_len: Option<usize>) -> u32 {
+        let use_simple_container = self.icc_profile.is_empty()
+            && self.exif_metadata.is_empty()
+            && self.xmp_metadata.is_empty()
+            && alpha_chunk_len.is_none();
+        if use_simple_container {
+            // RIFF (4) + size (4) + WEBP (4) + frame chunk hdr (8) = 20
+            20
+        } else {
+            // RIFF+size+WEBP (12) + VP8X chunk (18) + frame chunk hdr (8) = 38
+            let mut overhead = 38u32;
+            if !self.icc_profile.is_empty() {
+                overhead = overhead.saturating_add(chunk_size(self.icc_profile.len()));
+            }
+            if !self.exif_metadata.is_empty() {
+                overhead = overhead.saturating_add(chunk_size(self.exif_metadata.len()));
+            }
+            if !self.xmp_metadata.is_empty() {
+                overhead = overhead.saturating_add(chunk_size(self.xmp_metadata.len()));
+            }
+            if let Some(a_len) = alpha_chunk_len {
+                overhead = overhead.saturating_add(chunk_size(a_len));
+            }
+            overhead
+        }
+    }
+
     /// Assemble the RIFF/WEBP container (simple or VP8X) directly into `self.writer`.
     /// Returns the number of bytes written to `self.writer`.
     fn write_container(
@@ -2356,71 +2825,18 @@ impl<'a> WebPEncoder<'a> {
         alpha_chunk_data: Option<Vec<u8>>,
         vp8x_has_alpha: bool,
     ) -> u32 {
-        let start_len = self.writer.len();
-        let use_simple_container = self.icc_profile.is_empty()
-            && self.exif_metadata.is_empty()
-            && self.xmp_metadata.is_empty()
-            && alpha_chunk_data.is_none();
-
-        if use_simple_container {
-            self.writer.write_all(b"RIFF");
-            self.writer.write_u32_le(chunk_size(frame.len()) + 4);
-            self.writer.write_all(b"WEBP");
-            write_chunk(self.writer, frame_chunk, frame);
-        } else {
-            let mut total_bytes = 22 + chunk_size(frame.len());
-            if !self.icc_profile.is_empty() {
-                total_bytes += chunk_size(self.icc_profile.len());
-            }
-            if !self.exif_metadata.is_empty() {
-                total_bytes += chunk_size(self.exif_metadata.len());
-            }
-            if !self.xmp_metadata.is_empty() {
-                total_bytes += chunk_size(self.xmp_metadata.len());
-            }
-            if let Some(ref alpha_chunk) = alpha_chunk_data {
-                total_bytes += chunk_size(alpha_chunk.len());
-            }
-
-            let mut flags = 0u8;
-            if !self.xmp_metadata.is_empty() {
-                flags |= 1 << 2;
-            }
-            if !self.exif_metadata.is_empty() {
-                flags |= 1 << 3;
-            }
-            if vp8x_has_alpha {
-                flags |= 1 << 4;
-            }
-            if !self.icc_profile.is_empty() {
-                flags |= 1 << 5;
-            }
-
-            self.writer.write_all(b"RIFF");
-            self.writer.write_u32_le(total_bytes);
-            self.writer.write_all(b"WEBP");
-
-            let mut vp8x = [0u8; 10];
-            vp8x[0] = flags;
-            vp8x[4..7].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
-            vp8x[7..10].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
-            write_chunk(self.writer, b"VP8X", &vp8x);
-
-            if !self.icc_profile.is_empty() {
-                write_chunk(self.writer, b"ICCP", &self.icc_profile);
-            }
-            if let Some(ref alpha_chunk) = alpha_chunk_data {
-                write_chunk(self.writer, b"ALPH", alpha_chunk);
-            }
-            write_chunk(self.writer, frame_chunk, frame);
-            if !self.exif_metadata.is_empty() {
-                write_chunk(self.writer, b"EXIF", &self.exif_metadata);
-            }
-            if !self.xmp_metadata.is_empty() {
-                write_chunk(self.writer, b"XMP ", &self.xmp_metadata);
-            }
-        }
-        (self.writer.len() - start_len) as u32
+        write_webp_container(
+            self.writer,
+            width,
+            height,
+            frame_chunk,
+            frame,
+            alpha_chunk_data.as_deref(),
+            vp8x_has_alpha,
+            &self.icc_profile,
+            &self.exif_metadata,
+            &self.xmp_metadata,
+        )
     }
 
     /// Encode image data with the indicated color type and byte stride.
@@ -2462,7 +2878,42 @@ impl<'a> WebPEncoder<'a> {
 
         let mut stats = EncodeStats::default();
 
+        // When target_size is active on a lossy RGBA image, encode the ALPH chunk
+        // first so we can subtract the exact RIFF/VP8X + ALPH + metadata overhead
+        // from the VP8 frame byte budget. On the default path (target_size == 0),
+        // keep the original VP8-then-ALPH order for zero peak-RAM impact.
+        let mut pre_encoded_alpha: Option<Vec<u8>> = None;
+        if self.params.use_lossy && self.params.target_size > 0 && lossy_with_alpha {
+            let mut alpha_chunk = Vec::new();
+            encode_alpha_lossless(
+                &mut alpha_chunk,
+                data,
+                width,
+                height,
+                stride_bytes,
+                color,
+                alpha_quality,
+                alpha_effort,
+                alpha_cost_model,
+                alloc_pref,
+                self.stop,
+            )
+            .at_named("encode ALPH payload")?;
+            pre_encoded_alpha = Some(alpha_chunk);
+        }
+
         let frame_chunk = if self.params.use_lossy {
+            let mut adjusted_params;
+            let params_ref = if self.params.target_size > 0 {
+                let overhead =
+                    self.container_overhead_bytes(pre_encoded_alpha.as_ref().map(Vec::len));
+                adjusted_params = self.params.clone();
+                adjusted_params.target_size =
+                    self.params.target_size.saturating_sub(overhead).max(1);
+                &adjusted_params
+            } else {
+                &self.params
+            };
             stats = encode_frame_lossy_with_opaque(
                 &mut frame,
                 data,
@@ -2471,14 +2922,19 @@ impl<'a> WebPEncoder<'a> {
                 stride_bytes,
                 color,
                 force_opaque,
-                &self.params,
+                params_ref,
                 self.stop,
                 self.progress,
             )
             .at_named("encode VP8 payload")?;
             b"VP8 "
         } else {
-            encode_frame_lossless_with_opaque(
+            let mut vp8l_params = self.params.clone();
+            if vp8l_params.target_size > 0 {
+                let overhead = self.container_overhead_bytes(None);
+                vp8l_params.target_size = vp8l_params.target_size.saturating_sub(overhead).max(1);
+            }
+            encode_frame_lossless_with_opaque_progress(
                 &mut frame,
                 data,
                 width,
@@ -2486,18 +2942,20 @@ impl<'a> WebPEncoder<'a> {
                 stride_bytes,
                 color,
                 force_opaque,
-                self.params.clone(),
+                vp8l_params,
                 self.stop,
+                self.progress,
             )
             .at_named("encode VP8L payload")?;
-            // VP8L has no intermediate progress points; report completion.
             self.progress
                 .on_progress(100)
                 .map_err(|e| at!(EncodeError::from(e)))?;
             b"VP8L"
         };
 
-        let alpha_chunk_data = if lossy_with_alpha {
+        let alpha_chunk_data = if let Some(chunk) = pre_encoded_alpha {
+            Some(chunk)
+        } else if lossy_with_alpha {
             let mut alpha_chunk = Vec::new();
             encode_alpha_lossless(
                 &mut alpha_chunk,
@@ -2552,25 +3010,59 @@ impl<'a> WebPEncoder<'a> {
         let alpha_cost_model = self.params.cost_model;
         let alloc_pref = self.params.alloc_pref;
 
+        let mut pre_encoded_alpha: Option<Vec<u8>> = None;
+        let alpha_for_cleanup = if self.params.target_size > 0 && lossy_with_alpha {
+            let plane = alpha_plane.expect("alpha_plane present when lossy_with_alpha");
+            let mut alpha_chunk = Vec::new();
+            encode_alpha_plane_lossless(
+                &mut alpha_chunk,
+                plane.clone(),
+                width,
+                height,
+                alpha_quality,
+                alpha_effort,
+                alpha_cost_model,
+                alloc_pref,
+                self.stop,
+            )
+            .at_named("encode ALPH payload")?;
+            pre_encoded_alpha = Some(alpha_chunk);
+            Some(plane)
+        } else {
+            alpha_plane
+        };
+
+        let mut adjusted_params;
+        let params_ref = if self.params.target_size > 0 {
+            let overhead = self.container_overhead_bytes(pre_encoded_alpha.as_ref().map(Vec::len));
+            adjusted_params = self.params.clone();
+            adjusted_params.target_size = self.params.target_size.saturating_sub(overhead).max(1);
+            &adjusted_params
+        } else {
+            &self.params
+        };
+
         let mut stats = encode_frame_lossy_yuv(
             &mut frame,
             y_bytes,
             u_bytes,
             v_bytes,
-            alpha_plane.as_deref(),
+            alpha_for_cleanup.as_deref(),
             width,
             height,
-            &self.params,
+            params_ref,
             self.stop,
             self.progress,
         )
         .at_named("encode VP8 payload")?;
 
-        let alpha_chunk_data = if lossy_with_alpha {
+        let alpha_chunk_data = if let Some(chunk) = pre_encoded_alpha {
+            Some(chunk)
+        } else if lossy_with_alpha {
             let mut alpha_chunk = Vec::new();
             encode_alpha_plane_lossless(
                 &mut alpha_chunk,
-                alpha_plane.expect("alpha_plane present when lossy_with_alpha"),
+                alpha_for_cleanup.expect("alpha_plane present when lossy_with_alpha"),
                 width,
                 height,
                 alpha_quality,
@@ -2607,14 +3099,20 @@ impl<'a> WebPEncoder<'a> {
     ) -> EncodeResult<EncodeStats> {
         validate_frame_dimensions(width, height, false).at()?;
         let mut frame = Vec::new();
-        encode_frame_lossless_argb(
+        let mut vp8l_params = self.params.clone();
+        if vp8l_params.target_size > 0 {
+            let overhead = self.container_overhead_bytes(None);
+            vp8l_params.target_size = vp8l_params.target_size.saturating_sub(overhead).max(1);
+        }
+        encode_frame_lossless_argb_with_progress(
             &mut frame,
             argb,
             width,
             height,
             has_alpha,
-            self.params.clone(),
+            vp8l_params,
             self.stop,
+            self.progress,
         )
         .at_named("encode VP8L payload")?;
         self.progress

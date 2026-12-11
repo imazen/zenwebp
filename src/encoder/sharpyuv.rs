@@ -490,6 +490,9 @@ fn convert_wrgb_to_yuv(
 //------------------------------------------------------------------------------
 // Main loop (`DoSharpArgbToYuv`)
 
+/// Owned `(Y, U, V)` 4:2:0 plane buffers returned by SharpYUV conversion.
+pub(crate) type YuvPlanes = (Vec<u8>, Vec<u8>, Vec<u8>);
+
 /// libwebp `SharpYuvConvert` for 8-bit interleaved RGB/RGBA/BGR/BGRA input,
 /// returning tightly-packed Y (width×height) and U/V (⌈w/2⌉×⌈h/2⌉) planes.
 /// Byte-identical to libwebp at the WebP-encoder operating point.
@@ -502,8 +505,12 @@ pub(crate) fn sharp_yuv_convert(
     width: usize,
     height: usize,
     stride: usize,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    stop: Option<&dyn enough::Stop>,
+) -> Result<YuvPlanes, enough::StopReason> {
     assert!(width > 0 && height > 0);
+    if let Some(s) = stop {
+        s.check()?;
+    }
     // We expand the right/bottom border if needed.
     let w = (width + 1) & !1;
     let h = (height + 1) & !1;
@@ -524,6 +531,11 @@ pub(crate) fn sharp_yuv_convert(
 
     // Import RGB samples to W/RGB representation.
     for j in (0..height).step_by(2) {
+        if let Some(s) = stop
+            && (j & 31) == 0
+        {
+            s.check()?;
+        }
         let is_last_row = j == height - 1;
         let (src1, src2) = tmp_buffer.split_at_mut(3 * w);
         import_one_row(&rgb[j * stride..], step, r_off, g_off, b_off, width, src1);
@@ -565,6 +577,11 @@ pub(crate) fn sharp_yuv_convert(
 
         let mut j = 0usize;
         while j < h {
+            if let Some(s) = stop
+                && (j & 31) == 0
+            {
+                s.check()?;
+            }
             let next_off = cur_off + if j < h - 2 { 3 * uv_w } else { 0 };
             {
                 let (src1, src2) = tmp_buffer.split_at_mut(3 * w);
@@ -615,8 +632,12 @@ pub(crate) fn sharp_yuv_convert(
         prev_diff_y_sum = diff_y_sum;
     }
 
+    if let Some(s) = stop {
+        s.check()?;
+    }
+
     // Final reconstruction.
-    convert_wrgb_to_yuv(&best_y, &best_uv, width, height)
+    Ok(convert_wrgb_to_yuv(&best_y, &best_uv, width, height))
 }
 
 /// Layout-aware wrapper matching `convert_image_yuv_fast`'s interface:
@@ -629,7 +650,8 @@ pub(crate) fn convert_image_sharp_libwebp_strided_bytes(
     width: u16,
     height: u16,
     stride_bytes: usize,
-) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    stop: Option<&dyn enough::Stop>,
+) -> Result<YuvPlanes, enough::StopReason> {
     use crate::encoder::PixelLayout;
     let (step, r_off, g_off, b_off) = match color {
         PixelLayout::Rgb8 => (3, 0, 1, 2),
@@ -641,7 +663,17 @@ pub(crate) fn convert_image_sharp_libwebp_strided_bytes(
         }
     };
     let (w, h) = (usize::from(width), usize::from(height));
-    let (y, u, v) = sharp_yuv_convert(image_data, step, r_off, g_off, b_off, w, h, stride_bytes);
+    let (y, u, v) = sharp_yuv_convert(
+        image_data,
+        step,
+        r_off,
+        g_off,
+        b_off,
+        w,
+        h,
+        stride_bytes,
+        stop,
+    )?;
 
     let mb_w = w.div_ceil(16);
     let mb_h = h.div_ceil(16);
@@ -654,5 +686,5 @@ pub(crate) fn convert_image_sharp_libwebp_strided_bytes(
     crate::decoder::yuv::pad_plane(&y, &mut y_out, w, h, luma_w, luma_h);
     crate::decoder::yuv::pad_plane(&u, &mut u_out, cw, ch, chroma_w, chroma_h);
     crate::decoder::yuv::pad_plane(&v, &mut v_out, cw, ch, chroma_w, chroma_h);
-    (y_out, u_out, v_out)
+    Ok((y_out, u_out, v_out))
 }

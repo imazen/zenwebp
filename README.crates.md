@@ -249,10 +249,16 @@ let encoded = EncodeRequest::lossy(&cfg, &rgb_pixels, PixelLayout::Rgb8, w, h)
 ```
 
 A cancelled operation returns `DecodeError::Cancelled(StopReason)` /
-`EncodeError::Cancelled(StopReason)`. The token is checked periodically inside the
-hot loops, so cancellation latency is bounded by a chunk of work, not the whole
-image. The default (`Unstoppable`, used when you don't call `.stop(...)`) is
-zero-cost. For a ready-made, thread-safe cancel/deadline token see
+`EncodeError::Cancelled(StopReason)`. The token is checked across every major
+stage — RGB→YUV (including SharpYUV), DCT segment analysis, VP8 macroblock rows,
+VP8L transforms/entropy/multi-config search, and decode — bounding cancellation
+latency (audited with `how-far-really` for ≤ 20 ms response on large inputs).
+The default (`Unstoppable`, used when you don't call `.stop(...)`) is zero-cost.
+When you also want approximate progress reporting alongside cancellation, pass a
+[`how_far::Pulse`](https://crates.io/crates/how-far) via
+`EncodeRequest::with_pulse` / `DecodeRequest::pulse` (`Pulse`, `NoPulse`, and
+`StopOnly` are re-exported at the crate root). For a ready-made, thread-safe
+cancel/deadline token see
 [`almost_enough::Stopper`](https://crates.io/crates/almost-enough).
 
 ## Features
@@ -267,7 +273,8 @@ zero-cost. For a ready-made, thread-safe cancel/deadline token see
   XMP in encoded WebP bytes without decoding pixels
 - **Server-safe** — memory/pixel limits and cooperative cancellation for untrusted input
 - **zencodec integration** — always-available unified codec traits (no feature flag),
-  streaming decode, color/metadata policy, resource estimation, and unified
+  streaming/push decode, decode-time `crop_hint`, color/metadata policy, resource
+  estimation, calibrated `Effort::Work` budgets, `Fidelity::zensim_a`, and
   `EncodeParams` / `OperatingPoint` / `WebpCustomParams` selection
   ([guide & roadmap](https://github.com/imazen/zenwebp/blob/main/docs/zencodec-params.md))
 
@@ -291,14 +298,21 @@ RGBA/BGRA/ARGB. Chroma dithering matches libwebp pixel-for-pixel.
 ### Encoder
 
 Supports lossy and lossless encoding with configurable quality (0–100) and a
-speed/quality tradeoff (method 0–6). Lossy adds content-aware presets, target file
-size / target PSNR search, SNS, trellis quantization, and near-lossless; lossless
-adds the full predictor / cross-color / palette / meta-Huffman transform pipeline.
+speed/quality tradeoff (method 0–6). Lossy adds content-aware presets, fast
+target file size (hoisted YUV + segment analysis, coarse-to-fine bracketed
+secant search with exact container/ALPH/metadata overhead accounting), target
+PSNR, SNS, and trellis quantization; lossless adds the full predictor /
+cross-color / palette / meta-Huffman transform pipeline plus `target_size`
+(6-band `near_lossless` bpp heuristic + binary search). Both lossy and lossless
+also support pluggable perceptual targeting via [`zenpsy-api`](https://crates.io/crates/zenpsy-api)
+(`PsyTarget` + `EncodeRequest::encode_to_metric` / `encode_to_preparable_metric` /
+`encode_to_prepared_metric`) for any higher- or lower-is-better metric
+(SSIMULACRA2, Butteraugli, zensim, PSNR, etc.).
 
 ```rust
-use zenwebp::{LossyConfig, LosslessConfig, EncodeRequest, PixelLayout};
+use zenwebp::{LossyConfig, LosslessConfig, EncodeRequest, PixelLayout, PsyTarget};
 
-// Lossless encoding
+// Lossless encoding (or add `.with_target_size(bytes)` to auto-pick near_lossless)
 let config = LosslessConfig::new().with_quality(100.0);
 let webp = EncodeRequest::lossless(&config, pixels, PixelLayout::Rgba8, w, h).encode()?;
 
@@ -306,9 +320,13 @@ let webp = EncodeRequest::lossless(&config, pixels, PixelLayout::Rgba8, w, h).en
 let config = LossyConfig::new().with_quality(75.0).with_method(0);
 let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode()?;
 
-// High quality lossy (slower, smaller files)
-let config = LossyConfig::new().with_quality(75.0).with_method(6);
+// High quality lossy (slower, smaller files) or target byte budget
+let config = LossyConfig::new().with_method(6).with_target_size(40_000);
 let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode()?;
+
+// Pluggable perceptual targeting with any `zenpsy_api::Metric` / `PrepareReference`:
+// let res = EncodeRequest::lossy(&LossyConfig::new(), pixels, PixelLayout::Rgb8, w, h)
+//     .encode_to_preparable_metric(&my_ssim2_metric, &PsyTarget::new(82.0))?;
 ```
 
 
@@ -319,9 +337,10 @@ and metadata; API is stabilizing toward `1.0` (`cargo semver-checks` gated on
 releases).
 
 **Not supported** (use `webpx` if you require these):
-- Incremental partial-byte decoding (streaming `push_decoder` emits 16-row strips
-  from a complete input buffer, not chunked network reads)
-- Decode-time crop or scale (compose with `zenresize` after decode)
+- Incremental partial-byte decoding (streaming `push_decoder` and `StreamingDecoder`
+  emit 16-row strips from a complete input slice, not chunked network reads)
+- Decode-time scaling (compose with `zenresize`; decode-time crop is supported via
+  `zencodec` `crop_hint` with early macroblock-row termination on static VP8)
 - Multi-partition VP8 token streams (`>1` partition) or multi-threaded encode
 - MIPS DSP intrinsics
 
@@ -339,13 +358,13 @@ encoder writes to `Vec<u8>`. Only `EncodeRequest::encode_to` (writing to a
 ## Production Supply Chain
 
 Default non-dev builds (`[dependencies]`, excluding dev/test/bench crates) resolve
-**33 crates** (19 direct, 14 transitive; `+1` `winarm-cpufeatures` on Windows ARM64):
+**34 crates** (20 direct, 14 transitive; `+1` `winarm-cpufeatures` on Windows ARM64):
 
-- **Imazen-maintained (15):** `archmage`, `archmage-macros`, `enough`, `garb`,
+- **Imazen-maintained (16):** `archmage`, `archmage-macros`, `enough`, `garb`,
   `how-far`, `linear-srgb` (`0.7.1` direct, `0.6.15` via `zenyuv`), `magemath`,
   `magetypes`, `whereat`, `zencodec`, `zenmeta`, `zenpixels`, `zenpixels-convert`,
-  `zenyuv` (plus `winarm-cpufeatures` on Windows ARM64) — maintained in-house under
-  the same security, semver, and `#![forbid(unsafe_code)]` standards.
+  `zenpsy-api`, `zenyuv` (plus `winarm-cpufeatures` on Windows ARM64) — maintained
+  in-house under the same security, semver, and `#![forbid(unsafe_code)]` standards.
 - **Widely audited external (13):** `bytemuck` + `bytemuck_derive` (POD casting and
   fallible zeroed heap allocations), `hashbrown` (Rust `std` SwissTable), `libm`
   (`no_std` math), `num-traits`, `rgb` (`pixel-types` default feature),
@@ -432,7 +451,7 @@ Apache-2.0.
 | **Codecs** ¹ | [zenjpeg] · [zenpng] · **zenwebp** · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] · [ultrahdr] |
 | Internals & compression | [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] · [zenav1-svt] · [zenflate] · [zenzstd] · [zenhash] |
 | Processing & color | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] · [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] · [lcms] |
-| Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
+| Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zenpsy-api] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
 | Rust foundations | [archmage] · [magetypes] · [magemath] · [enough] · [how-far] · [how-far-really] · [whereat] · [zenbench] · [winarm-cpufeatures] · [cargo-copter] · [cargo-read] |
 | Products & catalog | [Imageflow] ([.NET][imageflow-dotnet] · [Node][imageflow-node] · [Go][imageflow-go]) · [Imageflow Server] · [ImageResizer] (C#) · [All 80+ crates & support tiers](https://www.imazen.io/open-source) · [All Products Pack](https://www.imazen.io/pricing) |
 
@@ -475,6 +494,7 @@ Apache-2.0.
 [zenlayout]: https://github.com/imazen/zenpipe
 [zennode]: https://github.com/imazen/zennode
 [zenwasm]: https://github.com/imazen/zenwasm
+[zenpsy-api]: https://github.com/imazen/zenpixels
 [zensim]: https://github.com/imazen/zensim
 [zensim-regress]: https://github.com/imazen/zensim
 [fast-ssim2]: https://github.com/imazen/fast-ssim2

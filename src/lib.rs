@@ -190,8 +190,8 @@ mod packed_pixels;
 // Re-export core encoder types
 pub use encoder::{
     CostModel, EncodeError, EncodeRequest, EncodeResult, EncoderConfig, ImageMetadata,
-    LosslessConfig, LossyConfig, PixelLayout, Preset, ValidationError, ZensimEncodeMetrics,
-    ZensimTarget,
+    LosslessConfig, LossyConfig, PixelLayout, Preset, PsyEncodeResult, PsyTarget, ValidationError,
+    ZensimEncodeMetrics, ZensimTarget,
 };
 
 /// Advanced encoder tuning knobs surface (`partition_limit`,
@@ -226,6 +226,11 @@ pub use enough::{Stop, StopReason, Unstoppable};
 // `set_pulse` / `*_with_pulse` entry points; `StopOnly` adapts a bare `Stop`,
 // `NoPulse` reports nothing.
 pub use how_far::{NoPulse, Pulse, StopOnly};
+
+/// Pluggable perceptual quality metric traits (`Metric`, `PrepareReference`,
+/// `PreparedReference`, `DynMetric`, `Direction`, `Score`, …) used by
+/// [`EncodeRequest::encode_to_metric`] and [`PsyTarget`].
+pub use zenpsy_api;
 
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;
@@ -284,7 +289,9 @@ pub mod __expert {
             usize::from(width),
             usize::from(height),
             usize::from(width) * 3,
+            None,
         )
+        .expect("infallible when stop is None")
     }
 }
 

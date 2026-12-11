@@ -6,27 +6,27 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1053 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 940 lines (1126 hidden + 260 excluded-feature)
+# files: zenwebp.txt 1101 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 940 lines (1126 hidden + 260 excluded-feature)
 
 ## summary
 #
 #   pub modules                                17
-#   pub types (struct/enum/trait/alias)        86
-#   pub consts/statics                         32
+#   pub types (struct/enum/trait/alias)        90
+#   pub consts/statics                         70
 #   free functions                             78
-#   inherent methods                          317
+#   inherent methods                          339
 #   struct fields                             280
-#   enum variants                             197
-#   re-exports                                 18
-#   trait roster entries (type × trait)       191
-#   auto-trait-complete types                  43
+#   enum variants                             199
+#   re-exports                                 19
+#   trait roster entries (type × trait)       195
+#   auto-trait-complete types                  45
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          351
+#   (root)                          415
 #   decoder                          97
 #   detect                           25
-#   encoder                         290
+#   encoder                         293
 #   heuristics                       14
 #   metadata                         10
 #   mux                             154
@@ -34,7 +34,7 @@
 #   pixel                            11
 #   zencodec                         57
 
-## items (978 lines)
+## items (1024 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -50,6 +50,7 @@ pub use StopReason
 pub use Unstoppable
 pub use ZensimEncodeMetrics
 pub use ZensimTarget
+pub use zenpsy_api
 pub mod decoder
 #[non_exhaustive] pub enum decoder::BitstreamFormat
 pub decoder::BitstreamFormat::Lossless
@@ -403,6 +404,7 @@ pub encoder::EncodeError::InvalidBufferSize(alloc::string::String)
 pub encoder::EncodeError::InvalidDimensions
 pub encoder::EncodeError::IoError(std::io::error::Error)
 pub encoder::EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
+pub encoder::EncodeError::Metric(alloc::string::String)
 pub encoder::EncodeError::Partition0Overflow
 pub encoder::EncodeError::Partition0Overflow::max: u32
 pub encoder::EncodeError::Partition0Overflow::size: u32
@@ -478,6 +480,9 @@ pub encoder::ClassifierDiag::uniformity: f32
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to_metric<M: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_preparable_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -521,6 +526,33 @@ pub fn ImageMetadata<'a>::with_exif(self, &'a [u8]) -> Self
 pub fn ImageMetadata<'a>::with_icc_profile(self, &'a [u8]) -> Self
 pub fn ImageMetadata<'a>::with_xmp(self, &'a [u8]) -> Self
 pub struct encoder::NoProgress
+pub fn PsyEncodeResult::bytes(&self) -> &[u8]
+pub const fn PsyEncodeResult::direction(&self) -> zenpsy_api::eval::Direction [also: (root)]
+pub fn PsyEncodeResult::into_bytes(self) -> alloc::vec::Vec<u8>
+pub const fn PsyEncodeResult::near_lossless(&self) -> core::option::Option<u8> [also: (root)]
+pub const fn PsyEncodeResult::passes(&self) -> u8 [also: (root)]
+pub const fn PsyEncodeResult::quality(&self) -> f32 [also: (root)]
+pub const fn PsyEncodeResult::score(&self) -> f64 [also: (root)]
+pub fn PsyEncodeResult::score_key(&self) -> &str
+pub const fn PsyEncodeResult::stats(&self) -> &encoder::EncodeStats [also: (root)]
+pub const fn PsyEncodeResult::target_met(&self) -> bool [also: (root)]
+pub const fn PsyTarget::coarse_warm_start(&self) -> bool [also: (root)]
+pub const fn PsyTarget::max_bytes(&self) -> core::option::Option<u32> [also: (root)]
+pub const fn PsyTarget::max_passes(&self) -> u8 [also: (root)]
+pub const fn PsyTarget::max_quality(&self) -> f32 [also: (root)]
+pub const fn PsyTarget::min_quality(&self) -> f32 [also: (root)]
+pub const fn PsyTarget::new(f64) -> Self [also: (root)]
+pub fn PsyTarget::score_key(&self) -> core::option::Option<&str>
+pub const fn PsyTarget::strict(&self) -> bool [also: (root)]
+pub const fn PsyTarget::target_score(&self) -> f64 [also: (root)]
+pub const fn PsyTarget::tolerance(&self) -> core::option::Option<f64> [also: (root)]
+pub const fn PsyTarget::with_coarse_warm_start(self, bool) -> Self [also: (root)]
+pub const fn PsyTarget::with_max_bytes(self, u32) -> Self [also: (root)]
+pub fn PsyTarget::with_max_passes(self, u8) -> Self
+pub fn PsyTarget::with_quality_range(self, f32, f32) -> Self
+pub fn PsyTarget::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
+pub const fn PsyTarget::with_strict(self, bool) -> Self [also: (root)]
+pub fn PsyTarget::with_tolerance(self, f64) -> Self
 pub trait encoder::EncodeProgress: core::marker::Send + core::marker::Sync
 pub fn encoder::EncodeProgress::on_progress(&self, u8) -> core::result::Result<(), enough::reason::StopReason>
 pub mod heuristics
@@ -829,6 +861,7 @@ pub EncodeError::InvalidBufferSize(alloc::string::String)
 pub EncodeError::InvalidDimensions
 pub EncodeError::IoError(std::io::error::Error)
 pub EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
+pub EncodeError::Metric(alloc::string::String)
 pub EncodeError::Partition0Overflow
 pub EncodeError::Partition0Overflow::max: u32
 pub EncodeError::Partition0Overflow::size: u32
@@ -918,6 +951,9 @@ pub struct EncodeRequest<'a> [also: encoder]
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to_metric<M: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_preparable_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -974,6 +1010,16 @@ pub fn Limits::max_frame_count(self, u64) -> Self
 pub fn Limits::max_memory(self, u64) -> Self
 pub fn Limits::max_total_pixels(self, u64) -> Self
 pub fn Limits::none() -> Self
+#[non_exhaustive] pub struct PsyEncodeResult [also: encoder]
+pub fn PsyEncodeResult::bytes(&self) -> &[u8]
+pub fn PsyEncodeResult::into_bytes(self) -> alloc::vec::Vec<u8>
+pub fn PsyEncodeResult::score_key(&self) -> &str
+#[non_exhaustive] pub struct PsyTarget [also: encoder]
+pub fn PsyTarget::score_key(&self) -> core::option::Option<&str>
+pub fn PsyTarget::with_max_passes(self, u8) -> Self
+pub fn PsyTarget::with_quality_range(self, f32, f32) -> Self
+pub fn PsyTarget::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
+pub fn PsyTarget::with_tolerance(self, f64) -> Self
 pub struct StreamingDecoder [also: decoder]
 pub fn StreamingDecoder::append(&mut self, &[u8]) -> core::result::Result<decoder::StreamStatus, whereat::at::At<DecodeError>>
 pub fn StreamingDecoder::bytes_buffered(&self) -> usize
@@ -1015,7 +1061,7 @@ pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Op
 pub type DecodeResult<T> = core::result::Result<T, whereat::at::At<DecodeError>> [also: decoder]
 pub type EncodeResult<T> = core::result::Result<T, whereat::at::At<EncodeError>> [also: encoder]
 
-## trait impls (59 types)
+## trait impls (61 types)
 
 CostModel: Clone, Copy, Debug, Default, Eq, PartialEq
 DecodeConfig: Clone, Debug, Default, PartialEq
@@ -1026,6 +1072,8 @@ ImageMetadata<'a>: Clone, Copy, Debug, Default
 Limits: Clone, Debug, Default, PartialEq
 PixelLayout: Clone, Copy, Debug, Display, Eq, PartialEq
 Preset: Clone, Copy, Debug, Default, Display, Eq, PartialEq
+PsyEncodeResult: Clone, Debug
+PsyTarget: Clone, Debug
 StreamingDecoder: Default
 decoder::BitstreamFormat: Clone, Copy, Debug, Default, Display, Eq, PartialEq
 decoder::LoopCount: Clone, Copy, Debug, Display, Eq, From<u16>, PartialEq
@@ -1079,7 +1127,7 @@ zencodec::WebpStreamingDecoder: zencodec::traits::decoder::StreamingDecode
 
 ## auto traits
 
-43 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+45 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 DecodeError: !RefUnwindSafe !UnwindSafe
 DecodeRequest<'a>: !RefUnwindSafe !UnwindSafe
 EncodeError: !RefUnwindSafe !UnwindSafe

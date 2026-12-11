@@ -54,7 +54,7 @@ impl WebpDecoderConfig {
         self
     }
 
-    /// Set chroma dithering strength (0=off, 100=max). Default: 50.
+    /// Set chroma dithering strength (0=off, 100=max). Default: 0.
     #[must_use]
     pub fn with_dithering_strength(mut self, strength: u8) -> Self {
         self.inner = self.inner.with_dithering_strength(strength);
