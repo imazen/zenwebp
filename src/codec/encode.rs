@@ -447,20 +447,20 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
     /// Honor a [`Fidelity`](zencodec::encode::Fidelity) target as natively as
     /// WebP allows.
     ///
-    /// - `Lossless` → VP8L lossless.
-    /// - `Lossy(CodecSpecificQuality(q))` → the VP8 quality dial.
+    /// - `Lossless` → VP8L lossless (with `near_lossless = 100`).
+    /// - `Lossy(CodecSpecificQuality(q))` → WebP's native VP8 quality dial
+    ///   (`0.0..=100.0`, no cross-codec remap).
     /// - `Lossy(ApproxSsim2(s))` → the VP8 quality that *measured* SSIM2 `s` on
     ///   the omni fleet sweep (WebP has no native SSIM2 loop; reported as
     ///   `codec_quality`).
     /// - `Lossy(ApproxButteraugli(d))` → the VP8 quality that measured
     ///   butteraugli max-norm `d`.
-    ///
-    /// The two metric arms interpolate a measured inverse table (median over
-    /// 600 images × 3 knobs × 15 q from the cvvdp-v15rc / multi-codec omni
-    /// fleet sweep, 2026-06-23) rather than a linear guess — `100 − 12·d` put
-    /// `d = 2.41` at quality 71, but it measures quality 95; the old SSIM2
-    /// pass-through over-shot (quality 70 lands near SSIM2 81, not 70). See
-    /// `benchmarks/codec_metric_to_q_2026-06-23.md`.
+    /// - `Lossy(ApproxZensimA(s))` → the VP8 quality that measured
+    ///   `ZensimProfile::A` score `s` (51-image CID22-512 + gb82-sc m4 sweep,
+    ///   2026-12-10; reported as `codec_quality`).
+    /// - Other / future targets (including `ApproxZensimB`, which has no
+    ///   published model yet) fall back to the active lossy quality dial so
+    ///   `try_with_fidelity` honestly reports `Substituted`.
     ///
     /// The lossy arms switch to VP8 first (`with_lossless_mode(false)`, which
     /// preserves quality/method) so the request is honored and
@@ -471,8 +471,8 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
 
         // Measured metric → VP8-quality inverse tables, sorted ascending by the
         // metric. `BUTTER_MAX_TO_Q` is keyed on butteraugli max-norm distance
-        // (lower = better, so quality descends); `SSIM2_TO_Q` on SSIM2 (higher =
-        // better, quality ascends). Provenance above.
+        // (lower = better, so quality descends); `SSIM2_TO_Q` and `ZENSIM_A_TO_Q`
+        // are keyed on higher-is-better perceptual scores (quality ascends).
         const BUTTER_MAX_TO_Q: &[(f32, f32)] = &[
             (2.41, 95.0),
             (2.57, 90.0),
@@ -506,11 +506,29 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
             (86.8, 90.0),
             (87.8, 95.0),
         ];
+        // Measured 2026-12-10 on zenwebp 0.5.0 VP8 m4 across 51 images
+        // (41 CID22-512 validation photos + 10 gb82-sc graphics) using
+        // ZensimProfile::A (median score per q).
+        const ZENSIM_A_TO_Q: &[(f32, f32)] = &[
+            (31.04, 5.0),
+            (38.59, 10.0),
+            (43.81, 15.0),
+            (52.96, 25.0),
+            (58.81, 35.0),
+            (65.45, 50.0),
+            (68.88, 60.0),
+            (70.33, 65.0),
+            (72.82, 75.0),
+            (76.44, 80.0),
+            (79.35, 85.0),
+            (82.98, 90.0),
+            (86.23, 95.0),
+        ];
 
         match fidelity {
-            Fidelity::Lossless => self.with_lossless_mode(true),
+            Fidelity::Lossless => self.with_lossless_mode(true).with_near_lossless(100),
             Fidelity::Lossy(LossyTarget::CodecSpecificQuality(q)) => {
-                self.with_lossless_mode(false).with_calibrated_quality(q)
+                set_native_quality(self.with_lossless_mode(false), q)
             }
             Fidelity::Lossy(LossyTarget::ApproxSsim2(s)) => {
                 let q = interp_quality(SSIM2_TO_Q, s).clamp(0.0, 100.0);
@@ -518,6 +536,10 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
             }
             Fidelity::Lossy(LossyTarget::ApproxButteraugli(d)) => {
                 let q = interp_quality(BUTTER_MAX_TO_Q, d).clamp(0.0, 100.0);
+                set_native_quality(self.with_lossless_mode(false), q)
+            }
+            Fidelity::Lossy(LossyTarget::ApproxZensimA(s)) => {
+                let q = interp_quality(ZENSIM_A_TO_Q, s).clamp(0.0, 100.0);
                 set_native_quality(self.with_lossless_mode(false), q)
             }
             // Unsupported metric targets keep the selected quality. Report
@@ -534,11 +556,18 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
 
     fn resolved_target_fidelity(&self) -> Option<zencodec::encode::Fidelity> {
         use zencodec::encode::Fidelity;
-        if matches!(self.inner, EncoderConfig::Lossless(_)) {
-            Some(Fidelity::Lossless)
-        } else {
-            self.calibrated_quality().map(Fidelity::codec_quality)
+        match &self.inner {
+            EncoderConfig::Lossless(vp8l) => {
+                (vp8l.near_lossless == 100).then_some(Fidelity::Lossless)
+            }
+            EncoderConfig::Lossy(vp8) => self
+                .trait_quality
+                .map(|_| Fidelity::codec_quality(vp8.quality)),
         }
+    }
+
+    fn prefers_streaming(&self) -> Option<bool> {
+        Some(false)
     }
 
     fn estimate_encode_resources(
@@ -791,7 +820,7 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
         // `do_encode` via `resolve_color_emit`, under this policy.
         Ok(WebpEncoder {
             inner_config,
-            adaptive_effort: self.config.adaptive_effort(),
+            deferred_effort: self.config.deferred_effort(),
             pulse: self.pulse,
             icc: self.icc,
             exif,
@@ -844,8 +873,11 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
         };
         Ok(WebpAnimationFrameEncoder {
             inner_config,
-            adaptive_effort: self.config.adaptive_effort(),
+            deferred_effort: self.config.deferred_effort(),
             anim_enc: None,
+            begun: false,
+            declared_frame_count: None,
+            declared_descriptor: None,
             cumulative_ms: 0,
             timing: zencodec::animation::TimingQuantizer::new(1000, 0x00ff_ffff)
                 .expect("valid WebP clock"),
@@ -910,7 +942,7 @@ pub(super) fn u8_layout_info(desc: &PixelFormat) -> Option<(PixelLayout, bool)> 
 /// Single-image WebP encoder.
 pub struct WebpEncoder {
     pub(super) inner_config: EncoderConfig,
-    pub(super) adaptive_effort: Option<f32>,
+    pub(super) deferred_effort: Option<operating_point::DeferredEffort>,
     /// The operation pulse (a legacy `with_stop` token arrives wrapped in one).
     pub(super) pulse: Option<how_far::SharedPulse>,
     icc: Option<Arc<[u8]>>,
@@ -970,9 +1002,9 @@ impl WebpEncoder {
         } else {
             layout.bytes_per_pixel() as u64
         };
-        let inner = operating_point::resolve_adaptive(
+        let (inner, _) = operating_point::resolve_effort(
             self.inner_config.clone(),
-            self.adaptive_effort,
+            self.deferred_effort,
             &ImageCharacteristics::new(w, h, spec.clone()),
         );
         self.check_encode_limits(w, h, bpp, &inner)?;
@@ -1037,11 +1069,12 @@ impl WebpEncoder {
         let has_alpha = alpha_plane.is_some();
         let bpp = if has_alpha { 4u64 } else { 3u64 };
         let inner = inner_override.unwrap_or_else(|| {
-            operating_point::resolve_adaptive(
+            operating_point::resolve_effort(
                 self.inner_config.clone(),
-                self.adaptive_effort,
+                self.deferred_effort,
                 &ImageCharacteristics::new(w, h, spec.clone()),
             )
+            .0
         });
         self.check_encode_limits(w, h, bpp, &inner)?;
         let params = inner.to_params();
@@ -1108,9 +1141,9 @@ impl WebpEncoder {
         output: &mut Vec<u8>,
     ) -> Result<usize, At<EncodeError>> {
         let bpp = if has_alpha { 4u64 } else { 3u64 };
-        let inner = operating_point::resolve_adaptive(
+        let (inner, _) = operating_point::resolve_effort(
             self.inner_config.clone(),
-            self.adaptive_effort,
+            self.deferred_effort,
             &ImageCharacteristics::new(w, h, spec.clone()),
         );
         self.check_encode_limits(w, h, bpp, &inner)?;
@@ -1185,9 +1218,9 @@ impl WebpEncoder {
         if pixels.as_strided().is_none()
             && let Some((layout, force_opaque)) = u8_layout_info(desc)
         {
-            let inner = operating_point::resolve_adaptive(
+            let (inner, _) = operating_point::resolve_effort(
                 self.inner_config.clone(),
-                self.adaptive_effort,
+                self.deferred_effort,
                 &ImageCharacteristics::new(w, h, desc.clone()),
             );
             if inner.is_lossless() {

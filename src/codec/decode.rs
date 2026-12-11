@@ -34,6 +34,7 @@ use crate::{DecodeConfig, DecodeError, DecodeRequest, PixelLayout};
 #[derive(Clone, Debug)]
 pub struct WebpDecoderConfig {
     inner: DecodeConfig,
+    prefer_streaming: bool,
 }
 
 impl WebpDecoderConfig {
@@ -42,6 +43,7 @@ impl WebpDecoderConfig {
     pub fn new() -> Self {
         Self {
             inner: DecodeConfig::default(),
+            prefer_streaming: true,
         }
     }
 
@@ -149,6 +151,15 @@ impl zencodec::decode::DecoderConfig for WebpDecoderConfig {
         &DECODE_CAPABILITIES
     }
 
+    fn with_prefer_streaming(mut self, prefer: bool) -> Self {
+        self.prefer_streaming = prefer;
+        self
+    }
+
+    fn prefers_streaming(&self) -> Option<bool> {
+        Some(self.prefer_streaming)
+    }
+
     fn estimate_decode_resources(
         &self,
         image: &zencodec::estimate::ImageCharacteristics,
@@ -177,8 +188,65 @@ impl zencodec::decode::DecoderConfig for WebpDecoderConfig {
             policy: None,
             preferred: Vec::new(),
             orientation: OrientationHint::Preserve,
+            crop_hint: None,
         }
     }
+}
+
+/// Clamp an optional source-coordinate crop hint to `[0..src_w, 0..src_h]`.
+/// Returns `None` when no hint is set, when the clamped region is empty, or
+/// when it covers the entire image (so no crop is needed).
+pub(super) fn resolve_crop_rect(
+    crop_hint: Option<zenpixels::PixelRect>,
+    src_w: u32,
+    src_h: u32,
+) -> Option<[u32; 4]> {
+    let rect = crop_hint?;
+    let x = rect.x.min(src_w);
+    let y = rect.y.min(src_h);
+    let w = rect.width.min(src_w.saturating_sub(x));
+    let h = rect.height.min(src_h.saturating_sub(y));
+    if w == 0 || h == 0 || (x == 0 && y == 0 && w == src_w && h == src_h) {
+        None
+    } else {
+        Some([x, y, w, h])
+    }
+}
+
+/// Crop a decoded [`DecodeOutput`] in source coordinates before orientation.
+fn crop_decode_output(
+    output: DecodeOutput,
+    crop_hint: Option<zenpixels::PixelRect>,
+    alloc_pref: crate::decoder::alloc_util::AllocPreference,
+) -> Result<(DecodeOutput, Option<[u32; 4]>), At<DecodeError>> {
+    let (pixels, mut details) = output.into_parts();
+    let view = pixels.as_view();
+    let (src_w, src_h) = (view.width(), view.height());
+    let Some(rect @ [cx, cy, cw, ch]) = resolve_crop_rect(crop_hint, src_w, src_h) else {
+        return Ok((DecodeOutput::from_parts(pixels, details), None));
+    };
+    let spec = view.format().clone();
+    let origin = pixels.origin().clone();
+    let bpp = spec.layout().bytes_per_pixel();
+    let row_bytes = (cw as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    let total_bytes = row_bytes
+        .checked_mul(ch as usize)
+        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    let mut dst = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, true, total_bytes)
+        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+    let x_off = cx as usize * bpp;
+    for r in 0..ch as usize {
+        let src_row = view.row(cy + r as u32);
+        dst[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(&src_row[x_off..x_off + row_bytes]);
+    }
+    let cropped = PixelBuf::from_bytes(dst, cw, ch, spec)
+        .map_err(decoded_pixel_count_error)?
+        .with_origin(origin);
+    details.info.width = cw;
+    details.info.height = ch;
+    Ok((DecodeOutput::from_parts(cropped, details), Some(rect)))
 }
 
 // ── Decode Job ──────────────────────────────────────────────────────────────
@@ -208,6 +276,8 @@ pub struct WebpDecodeJob {
     /// Set per-job via
     /// [`DecodeJob::with_orientation`](zencodec::decode::DecodeJob::with_orientation).
     orientation: OrientationHint,
+    /// Optional source-coordinate crop hint set via [`DecodeJob::with_crop_hint`].
+    crop_hint: Option<zenpixels::PixelRect>,
 }
 
 impl WebpDecodeJob {
@@ -427,6 +497,11 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         Ok(())
     }
 
+    fn with_crop_hint(mut self, crop: zenpixels::PixelRect) -> Self {
+        self.crop_hint = Some(crop);
+        self
+    }
+
     fn with_orientation(mut self, hint: OrientationHint) -> Self {
         self.orientation = hint;
         self
@@ -571,8 +646,15 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         } else {
             Orientation::Identity
         };
-        let (ow, oh) = resolved.output_dimensions(native.width, native.height);
-        Ok(OutputInfo::full_decode(ow, oh, desc).with_orientation_applied(resolved))
+        let crop = resolve_crop_rect(self.crop_hint, native.width, native.height);
+        let (base_w, base_h) =
+            crop.map_or((native.width, native.height), |[_, _, cw, ch]| (cw, ch));
+        let (ow, oh) = resolved.output_dimensions(base_w, base_h);
+        let mut out = OutputInfo::full_decode(ow, oh, desc).with_orientation_applied(resolved);
+        if let Some(rect) = crop {
+            out = out.with_crop_applied(rect);
+        }
+        Ok(out)
     }
 
     fn decoder(
@@ -590,6 +672,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             preferred: preferred.to_vec(),
             policy: self.policy,
             orientation: self.orientation,
+            crop_hint: self.crop_hint,
         })
     }
 
@@ -610,32 +693,39 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         })?;
         // Native macroblock-row strip decoding for static lossy VP8 images
         // (supports preferred RGB8/RGBA8/BGRA8, decode policy, pulse cancellation
-        // & row progress, memory limits, and upright OrientationHint::Correct).
-        let cfg = self.build_config();
-        if let Some((vp8_data, alpha_plane, out_fmt, descriptor, stream_info)) =
-            self.prepare_vp8_stream(&data, &cfg, preferred)?
-        {
-            match WebpStreamingDecoder::new(
-                vp8_data,
-                alpha_plane,
-                out_fmt,
-                descriptor,
-                stream_info,
-                cfg.dithering_strength,
-                &cfg.limits,
-                self.pulse.clone(),
-            ) {
-                Ok(stream) => return Ok(stream),
-                Err(err)
-                    if matches!(
-                        err.error(),
-                        DecodeError::Cancelled(_) | DecodeError::MemoryLimitExceeded
-                    ) =>
-                {
-                    return Err(zencodec::CodecError::of(err));
-                }
-                Err(_) => {
-                    // Structural fallback (e.g. filter-off extra_y_rows < 2).
+        // & row progress, memory limits, upright OrientationHint::Correct, and
+        // early-stop vertical crop_hint). Skipped when caller explicitly sets
+        // `prefer_streaming(false)`.
+        if self.config.prefer_streaming {
+            let cfg = self.build_config();
+            if let Some((vp8_data, alpha_plane, out_fmt, descriptor, stream_info)) =
+                self.prepare_vp8_stream(&data, &cfg, preferred)?
+            {
+                let crop_rect =
+                    resolve_crop_rect(self.crop_hint, stream_info.width, stream_info.height);
+                match WebpStreamingDecoder::new(
+                    vp8_data,
+                    alpha_plane,
+                    out_fmt,
+                    descriptor,
+                    stream_info,
+                    cfg.dithering_strength,
+                    &cfg.limits,
+                    self.pulse.clone(),
+                    crop_rect,
+                ) {
+                    Ok(stream) => return Ok(stream),
+                    Err(err)
+                        if matches!(
+                            err.error(),
+                            DecodeError::Cancelled(_) | DecodeError::MemoryLimitExceeded
+                        ) =>
+                    {
+                        return Err(zencodec::CodecError::of(err));
+                    }
+                    Err(_) => {
+                        // Structural fallback (e.g. filter-off extra_y_rows < 2).
+                    }
                 }
             }
         }
@@ -849,6 +939,14 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
 
 // ── Decoder ─────────────────────────────────────────────────────────────────
 
+type CroppedDecode = (DecodeOutput, Option<[u32; 4]>);
+
+pub(super) struct OrientedDecode {
+    pub(super) output: DecodeOutput,
+    pub(super) orientation: Orientation,
+    pub(super) crop_applied: Option<[u32; 4]>,
+}
+
 /// Single-image WebP decoder.
 pub struct WebpDecoder<'a> {
     pub(super) config: DecodeConfig,
@@ -862,6 +960,8 @@ pub struct WebpDecoder<'a> {
     /// How to handle the image's stored EXIF orientation. Inherited from the
     /// [`WebpDecodeJob`]. Default [`OrientationHint::Preserve`].
     pub(super) orientation: OrientationHint,
+    /// Optional source-coordinate crop hint inherited from [`WebpDecodeJob`].
+    pub(super) crop_hint: Option<zenpixels::PixelRect>,
 }
 
 impl WebpDecoder<'_> {
@@ -914,7 +1014,10 @@ impl WebpDecoder<'_> {
         Ok(output)
     }
 
-    pub(super) fn do_decode(&self, data: &[u8]) -> Result<DecodeOutput, At<DecodeError>> {
+    pub(super) fn do_decode(
+        &self,
+        data: &[u8],
+    ) -> Result<(DecodeOutput, Option<[u32; 4]>), At<DecodeError>> {
         // Honor cancellation before any work, and never swallow a
         // cancellation from the lossy fast path by retrying the general
         // path — a pre-stopped token must fail the decode.
@@ -929,17 +1032,210 @@ impl WebpDecoder<'_> {
                 .map_err(|e| at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))?;
         }
 
+        // Try early-stop cropped VP8 strip decode when a partial source crop
+        // is requested (skips all VP8 macroblock rows below `cy + ch` and
+        // avoids allocating a full-frame output buffer).
+        if self.crop_hint.is_some()
+            && let Some(cropped) = self.try_decode_vp8_cropped(data)?
+        {
+            return Ok(cropped);
+        }
+
         // Try lossy VP8 direct path first (single-pass RGB / RGBA / BGRA, preserves
         // unified first-chunk & simple-VP8 truncation semantics).
         match self.do_decode_lossy(data) {
-            Ok(result) => return Ok(result),
+            Ok(result) => return Ok((result, None)),
             // Preserve the cancellation trace — don't retry the general path.
             Err(e) if matches!(e.error(), DecodeError::Cancelled(_)) => return Err(e),
             Err(_) => {}
         }
 
         // General path (lossless VP8L, animation, etc) — single-pass RGB / RGBA / BGRA.
-        self.do_decode_general(data)
+        self.do_decode_general(data).map(|out| (out, None))
+    }
+
+    /// Fast early-stop VP8 strip decode for partial `crop_hint` requests:
+    /// decodes only macroblock rows up to `cy + ch` and writes `[cx..cx+cw]`
+    /// directly into the `cw × ch` output buffer without allocating full-frame
+    /// output pixels.
+    fn try_decode_vp8_cropped(
+        &self,
+        data: &[u8],
+    ) -> Result<Option<CroppedDecode>, At<DecodeError>> {
+        if self.config.upsampling == crate::decoder::UpsamplingMethod::Simple {
+            return Ok(None);
+        }
+        let Ok(hdr) = crate::container::parse_riff_header(data) else {
+            return Ok(None);
+        };
+        let (vp8_data, alpha_data_opt): (&[u8], Option<&[u8]>) = match &hdr.first_fourcc {
+            b"VP8 " => (hdr.first_payload_clamped(data), None),
+            b"VP8X" => {
+                let Ok(demuxer) = crate::mux::WebPDemuxer::new(data) else {
+                    return Ok(None);
+                };
+                if demuxer.is_animated() {
+                    return Ok(None);
+                }
+                let Some(frame) = demuxer.frame(1) else {
+                    return Ok(None);
+                };
+                if !frame.is_lossy {
+                    return Ok(None);
+                }
+                (frame.bitstream, frame.alpha_data)
+            }
+            _ => return Ok(None),
+        };
+        let Ok(ni) = crate::ImageInfo::from_webp(data) else {
+            return Ok(None);
+        };
+        if ni.has_animation || !ni.is_lossy || ni.has_alpha != alpha_data_opt.is_some() {
+            return Ok(None);
+        }
+        let Some(rect @ [cx, cy, cw, ch]) = resolve_crop_rect(self.crop_hint, ni.width, ni.height)
+        else {
+            return Ok(None);
+        };
+
+        let raw_info = to_image_info(&ni, None);
+        let (out_fmt, target_spec, mut info) = resolve_decode_target(
+            ni.has_alpha,
+            raw_info,
+            self.policy.as_ref(),
+            &self.preferred,
+        )?;
+
+        let mut ctx = crate::decoder::vp8v2::DecoderContext::new()
+            .with_dithering_strength(self.config.dithering_strength);
+        ctx.set_alloc_pref(self.config.limits.alloc_pref);
+        if ctx.read_frame_header(vp8_data).is_err() {
+            return Ok(None);
+        }
+        let width = u32::from(ctx.width());
+        let height = u32::from(ctx.height());
+        if width != ni.width || height != ni.height {
+            return Ok(None);
+        }
+        let mbheight = usize::from(ctx.mbheight());
+        let extra_y_rows = ctx.extra_y_rows();
+        if extra_y_rows < 2 {
+            return Ok(None);
+        }
+
+        let bpp = out_fmt.bpp();
+        let full_row_bytes = width as usize * bpp;
+        let max_strip_rows = if mbheight == 1 { 16 } else { extra_y_rows + 16 };
+        let strip_buf_size = full_row_bytes
+            .checked_mul(max_strip_rows)
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        let out_row_bytes = cw as usize * bpp;
+        let out_total = out_row_bytes
+            .checked_mul(ch as usize)
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        let row_cache_bytes = (width as usize).div_ceil(16) * 16 * (extra_y_rows + 16) * 3 / 2;
+        let alpha_plane = if let Some(alpha_data) = alpha_data_opt {
+            let w = u16::try_from(width).map_err(|_| at!(DecodeError::ImageTooLarge))?;
+            let h = u16::try_from(height).map_err(|_| at!(DecodeError::ImageTooLarge))?;
+            let mut alpha_chunk =
+                crate::decoder::extended::read_alpha_chunk(alpha_data, w, h, &self.config.limits)?;
+            crate::decoder::extended::unfilter_alpha_chunk_inplace(
+                &mut alpha_chunk,
+                usize::from(w),
+                usize::from(h),
+            );
+            Some(alpha_chunk.data)
+        } else {
+            None
+        };
+        let alpha_bytes = alpha_plane.as_ref().map_or(0, Vec::len);
+        self.config
+            .limits
+            .check_memory(
+                out_total
+                    .saturating_add(strip_buf_size)
+                    .saturating_add(alpha_bytes)
+                    .saturating_add(row_cache_bytes),
+            )
+            .at()?;
+
+        ctx.init_streaming_uv_buffers();
+        let mut strip_buf = crate::decoder::alloc_util::alloc_zeroed(
+            self.config.limits.alloc_pref,
+            true,
+            strip_buf_size,
+        )
+        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        let mut out_pixels = crate::decoder::alloc_util::alloc_zeroed(
+            self.config.limits.alloc_pref,
+            true,
+            out_total,
+        )
+        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+
+        if let Some(ref p) = self.pulse
+            && how_far::Report::may_report(p)
+        {
+            crate::pulse::declare_total(p, u64::from(ch));
+        }
+
+        let crop_y0 = cy as usize;
+        let crop_y1 = (cy + ch) as usize;
+        let x_off = cx as usize * bpp;
+        let fw = width as usize;
+        let alpha_offset = out_fmt.alpha_offset();
+
+        for mby in 0..mbheight {
+            if let Some(ref p) = self.pulse {
+                enough::Stop::check(p).map_err(|e| at!(DecodeError::Cancelled(e)))?;
+            }
+            let (y_start, num_rows) = ctx
+                .decode_strip_mb_row(mby, &mut strip_buf, full_row_bytes, out_fmt)
+                .map_err(|e| at!(DecodeError::from(e)))?;
+            if num_rows == 0 {
+                break;
+            }
+            let y_lo = y_start.max(crop_y0);
+            let y_hi = (y_start + num_rows).min(crop_y1);
+            if y_hi > y_lo {
+                let src_base = y_lo - y_start;
+                let count = y_hi - y_lo;
+                for r in 0..count {
+                    let img_y = y_lo + r;
+                    let src_row = &mut strip_buf
+                        [(src_base + r) * full_row_bytes..(src_base + r + 1) * full_row_bytes];
+                    if let (Some(alpha), Some(a_off)) = (alpha_plane.as_deref(), alpha_offset) {
+                        let a_row = &alpha[img_y * fw..img_y * fw + fw];
+                        for (px, &a) in src_row.as_chunks_mut::<4>().0.iter_mut().zip(a_row.iter())
+                        {
+                            px[a_off] = a;
+                        }
+                    }
+                    let dst_row_idx = img_y - crop_y0;
+                    out_pixels[dst_row_idx * out_row_bytes..(dst_row_idx + 1) * out_row_bytes]
+                        .copy_from_slice(&src_row[x_off..x_off + out_row_bytes]);
+                }
+                if let Some(ref p) = self.pulse
+                    && how_far::Report::may_report(p)
+                {
+                    how_far::Report::advance(p, count as u64);
+                }
+            }
+            if y_start + num_rows >= crop_y1 {
+                break;
+            }
+        }
+
+        info.width = cw;
+        info.height = ch;
+        let buf = PixelBuf::from_bytes(out_pixels, cw, ch, target_spec)
+            .map_err(decoded_pixel_count_error)?
+            .with_origin(info.source_color.color_origin());
+        let mut output = DecodeOutput::new(buf, info);
+        if let Ok(probe) = crate::detect::probe(data) {
+            output = output.with_source_encoding_details(probe);
+        }
+        Ok(Some((output, Some(rect))))
     }
 
     /// Decode lossy VP8 direct path (single-pass RGB8, RGBA8, or BGRA8 — including
@@ -1151,11 +1447,18 @@ pub(super) fn negotiate_format(
 impl WebpDecoder<'_> {
     pub(super) fn decode_with_orientation(
         self,
-    ) -> Result<(DecodeOutput, Orientation), At<zencodec::CodecError>> {
-        let output = self
+    ) -> Result<OrientedDecode, At<zencodec::CodecError>> {
+        let (output, already_cropped) = self
             .do_decode(&self.data)
             .at()
             .map_err(zencodec::CodecError::of)?;
+        let (output, crop_applied) = if already_cropped.is_some() {
+            (output, already_cropped)
+        } else {
+            crop_decode_output(output, self.crop_hint, self.config.limits.alloc_pref)
+                .at()
+                .map_err(zencodec::CodecError::of)?
+        };
         let output = if self.preferred.is_empty() {
             output
         } else {
@@ -1170,9 +1473,14 @@ impl WebpDecoder<'_> {
         // info keeps the intrinsic EXIF tag. On `Correct`/`ExactTransform`/
         // `CorrectAndTransform` the resolved orientation is baked into the
         // pixels and the info reports display dims + `Identity`.
-        apply_orientation_to_output(output, self.orientation)
+        let (output, orientation) = apply_orientation_to_output(output, self.orientation)
             .at()
-            .map_err(zencodec::CodecError::of)
+            .map_err(zencodec::CodecError::of)?;
+        Ok(OrientedDecode {
+            output,
+            orientation,
+            crop_applied,
+        })
     }
 }
 
@@ -1180,7 +1488,7 @@ impl zencodec::decode::Decode for WebpDecoder<'_> {
     type Error = At<zencodec::CodecError>;
 
     fn decode(self) -> Result<DecodeOutput, Self::Error> {
-        self.decode_with_orientation().map(|(output, _)| output)
+        self.decode_with_orientation().map(|d| d.output)
     }
 }
 
@@ -1194,7 +1502,11 @@ pub(super) fn push_full_image_to_sink<'a>(
 
     // DecodeRequest can recover a VP8 still when the strict metadata probe
     // rejects the container. Treat the completed decode as authoritative.
-    let (output, orientation) = job.decoder(data, preferred)?.decode_with_orientation()?;
+    let OrientedDecode {
+        output,
+        orientation,
+        crop_applied,
+    } = job.decoder(data, preferred)?.decode_with_orientation()?;
     let view = output.pixels();
     let (width, height, spec) = (view.width(), view.height(), view.format().clone());
     sink.begin(width, height, spec.clone())
@@ -1202,7 +1514,12 @@ pub(super) fn push_full_image_to_sink<'a>(
     zencodec::helpers::copy_rows_to_sink(sink, zencodec::decode::BatchMeta::final_rows(0), &view)
         .map_err(wrap_sink_to_codec)?;
     sink.finish().map_err(wrap_sink_to_codec)?;
-    Ok(OutputInfo::full_decode(width, height, spec).with_orientation_applied(orientation))
+    let mut out =
+        OutputInfo::full_decode(width, height, spec).with_orientation_applied(orientation);
+    if let Some(rect) = crop_applied {
+        out = out.with_crop_applied(rect);
+    }
+    Ok(out)
 }
 
 // ── push_decoder direct-to-sink paths (VP8 & VP8L) ────────────────────────
@@ -1254,6 +1571,134 @@ fn push_vp8_direct_to_sink(
 
     if extra_y_rows < 2 {
         return Ok(DirectPushOutcome::Fallback);
+    }
+
+    let crop = resolve_crop_rect(job.crop_hint, width, height);
+
+    if let Some(rect @ [cx, cy, cw, ch]) = crop {
+        let bpp = out_fmt.bpp();
+        let full_row_bytes = width as usize * bpp;
+        let max_strip_rows = if mbheight == 1 { 16 } else { extra_y_rows + 16 };
+        let strip_buf_size = full_row_bytes
+            .checked_mul(max_strip_rows)
+            .ok_or_else(|| zencodec::CodecError::of(at!(DecodeError::ImageTooLarge)))?;
+        let alpha_bytes = alpha_plane.as_ref().map_or(0, Vec::len);
+        let row_cache_bytes = (width as usize).div_ceil(16) * 16 * (extra_y_rows + 16) * 3 / 2;
+        cfg.limits
+            .check_memory(
+                strip_buf_size
+                    .saturating_add(alpha_bytes)
+                    .saturating_add(row_cache_bytes),
+            )
+            .map_err(zencodec::CodecError::of)?;
+
+        ctx.init_streaming_uv_buffers();
+        let mut strip_buf =
+            crate::decoder::alloc_util::alloc_zeroed(cfg.limits.alloc_pref, true, strip_buf_size)
+                .map_err(|_| zencodec::CodecError::of(at!(DecodeError::MemoryLimitExceeded)))?;
+
+        if let Some(ref p) = job.pulse
+            && how_far::Report::may_report(p)
+        {
+            crate::pulse::declare_total(p, u64::from(ch));
+        }
+
+        sink.begin(cw, ch, descriptor.clone())
+            .map_err(wrap_sink_to_codec)?;
+
+        let max_rows = sink.max_buffer_rows().get() as usize;
+        let row_meta = row_metadata_for_info(&info);
+        let fw = width as usize;
+        let alpha_offset = out_fmt.alpha_offset();
+        let crop_y0 = cy as usize;
+        let crop_y1 = (cy + ch) as usize;
+        let x_off = cx as usize * bpp;
+        let out_row_bytes = cw as usize * bpp;
+
+        for mby in 0..mbheight {
+            if let Some(ref p) = job.pulse {
+                enough::Stop::check(p)
+                    .map_err(|e| zencodec::CodecError::of(at!(DecodeError::Cancelled(e))))?;
+            }
+            let (y_start, num_rows) = ctx
+                .decode_strip_mb_row(mby, &mut strip_buf, full_row_bytes, out_fmt)
+                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::from(e))))?;
+            if num_rows == 0 {
+                break;
+            }
+            let y_lo = y_start.max(crop_y0);
+            let y_hi = (y_start + num_rows).min(crop_y1);
+            if y_hi > y_lo {
+                let src_base = y_lo - y_start;
+                let count = y_hi - y_lo;
+                if let (Some(alpha), Some(a_off)) = (alpha_plane.as_deref(), alpha_offset) {
+                    for r in 0..count {
+                        let img_y = y_lo + r;
+                        let a_row = &alpha[img_y * fw..img_y * fw + fw];
+                        let row_slice = &mut strip_buf
+                            [(src_base + r) * full_row_bytes..(src_base + r + 1) * full_row_bytes];
+                        for (px, &a) in row_slice
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(a_row.iter())
+                        {
+                            px[a_off] = a;
+                        }
+                    }
+                }
+                let mut offset = 0usize;
+                while offset < count {
+                    let chunk_rows = max_rows.min(count - offset);
+                    let mut dst = sink
+                        .provide_buffer_with_metadata(
+                            zencodec::decode::BatchMeta::final_rows(
+                                (y_lo - crop_y0 + offset) as u32,
+                            ),
+                            zencodec::decode::StripDimensions::new(cw, chunk_rows as u32),
+                            &descriptor,
+                            &row_meta,
+                        )
+                        .map_err(wrap_sink_to_codec)?;
+                    if dst.width() != cw
+                        || dst.height() != chunk_rows as u32
+                        || dst.format() != &descriptor
+                    {
+                        return Err(wrap_sink_to_codec(
+                            "sink returned a buffer with a different geometry or descriptor".into(),
+                        ));
+                    }
+                    for mut band in dst.bands_mut() {
+                        let band_rel_y = band.start_y() as usize;
+                        let band_h = band.height() as usize;
+                        let band_stride = band.stride_bytes();
+                        let band_bytes = band.as_bytes_mut();
+                        for r in 0..band_h {
+                            let src_row_idx = src_base + offset + band_rel_y + r;
+                            let src_start = src_row_idx * full_row_bytes + x_off;
+                            band_bytes[r * band_stride..r * band_stride + out_row_bytes]
+                                .copy_from_slice(&strip_buf[src_start..src_start + out_row_bytes]);
+                        }
+                    }
+                    offset += chunk_rows;
+                }
+                if let Some(ref p) = job.pulse
+                    && how_far::Report::may_report(p)
+                {
+                    how_far::Report::advance(p, count as u64);
+                }
+            }
+            if y_start + num_rows >= crop_y1 {
+                break;
+            }
+        }
+
+        sink.finish().map_err(wrap_sink_to_codec)?;
+        return Ok(DirectPushOutcome::Done(
+            OutputInfo::full_decode(cw, ch, descriptor)
+                .with_orientation_applied(Orientation::Identity)
+                .with_crop_applied(rect),
+        ));
     }
 
     let alpha_bytes = alpha_plane.as_ref().map_or(0, Vec::len);
@@ -1403,6 +1848,9 @@ fn push_vp8l_direct_to_sink(
     }
 
     let (width, height) = decoder.dimensions();
+    if resolve_crop_rect(job.crop_hint, width, height).is_some() {
+        return Ok(DirectPushOutcome::Fallback);
+    }
     job.limits.check_dimensions(width, height).map_err(|e| {
         zencodec::CodecError::of(at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
     })?;
@@ -1508,7 +1956,8 @@ fn push_decoder_impl<'a>(
     sink: &mut dyn zencodec::decode::DecodeRowSink,
     preferred: &[PixelFormat],
 ) -> Result<OutputInfo, At<zencodec::CodecError>> {
-    if let Ok(probe) = crate::detect::probe(&data)
+    if job.config.prefer_streaming
+        && let Ok(probe) = crate::detect::probe(&data)
         && !probe.has_animation
     {
         match probe.bitstream {

@@ -24,8 +24,11 @@ use crate::{EncodeError, PixelLayout};
 /// (to determine canvas dimensions).
 pub struct WebpAnimationFrameEncoder {
     pub(super) inner_config: EncoderConfig,
-    pub(super) adaptive_effort: Option<f32>,
+    pub(super) deferred_effort: Option<operating_point::DeferredEffort>,
     pub(super) anim_enc: Option<AnimationEncoder>,
+    pub(super) begun: bool,
+    pub(super) declared_frame_count: Option<u32>,
+    pub(super) declared_descriptor: Option<zenpixels::PixelFormat>,
     pub(super) cumulative_ms: u32,
     pub(super) timing: zencodec::animation::TimingQuantizer,
     pub(super) last_frame_duration_ms: u32,
@@ -128,6 +131,15 @@ impl WebpAnimationFrameEncoder {
             .frames
             .checked_add(1)
             .ok_or_else(|| Self::reject(UnsupportedOperation::AnimationTiming))?;
+        if let Some(declared) = self.declared_frame_count
+            && frames > declared
+        {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize(alloc::format!(
+                    "frame {frames} exceeds declared frame_count {declared}"
+                ))
+            )));
+        }
         self.limits
             .check_frames(frames)
             .and_then(|_| {
@@ -149,6 +161,15 @@ impl WebpAnimationFrameEncoder {
             )));
         }
         let desc = pixels.format();
+        if let Some(ref declared) = self.declared_descriptor
+            && desc != declared
+        {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize(
+                    "animation frame pixel format does not match begin() declaration".into()
+                )
+            )));
+        }
         if desc.layout().sample() != SampleType::U8
             || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
             || matches!(
@@ -182,10 +203,14 @@ impl WebpAnimationFrameEncoder {
             .anim_enc
             .as_ref()
             .map_or(0, AnimationEncoder::retained_bytes);
-        let inner = operating_point::resolve_adaptive(
+        let mut chars = ImageCharacteristics::new(w, h, desc.clone());
+        if let Some(fc) = self.declared_frame_count {
+            chars = chars.with_frame_count(fc);
+        }
+        let (inner, _) = operating_point::resolve_effort(
             self.inner_config.clone(),
-            self.adaptive_effort,
-            &ImageCharacteristics::new(w, h, desc.clone()),
+            self.deferred_effort,
+            &chars,
         );
         let estimate =
             crate::heuristics::estimate_encode(w, h, layout.bytes_per_pixel() as u8, &inner);
@@ -268,6 +293,71 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
         EncodeError::from(op).into()
     }
 
+    fn begin(
+        &mut self,
+        width: u32,
+        height: u32,
+        descriptor: zenpixels::PixelFormat,
+        frame_count: Option<u32>,
+    ) -> Result<zencodec::encode::AnimationOutputTiming, Self::Error> {
+        if self.failed || self.begun || self.frames > 0 {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize("animation encoder has already started".into())
+            )));
+        }
+        crate::encoder::validate_frame_dimensions(width, height, !self.inner_config.is_lossless())
+            .map_err(zencodec::CodecError::of)?;
+        if let Some(canvas) = self.canvas_size
+            && canvas != (width, height)
+        {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidDimensions
+            )));
+        }
+        self.limits.check_dimensions(width, height).map_err(|e| {
+            zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                e.kind(),
+                alloc::format!("{e}")
+            )))
+        })?;
+        if let Some(fc) = frame_count {
+            if fc == 0 {
+                return Err(zencodec::CodecError::of(at!(
+                    EncodeError::InvalidBufferSize("declared frame_count must be >= 1".into())
+                )));
+            }
+            self.limits.check_frames(fc).map_err(|e| {
+                zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
+                    e.kind(),
+                    alloc::format!("{e}")
+                )))
+            })?;
+        }
+        if descriptor.layout().sample() != SampleType::U8
+            || descriptor.range().unwrap_or(zenpixels::SignalRange::Full)
+                != zenpixels::SignalRange::Full
+            || matches!(
+                descriptor.color().alpha(),
+                AlphaMode::Premultiplied | AlphaMode::Undefined
+            )
+            || !matches!(
+                descriptor.layout().order(),
+                ChannelOrder::Rgb
+                    | ChannelOrder::Rgba
+                    | ChannelOrder::Bgra
+                    | ChannelOrder::Gray
+                    | ChannelOrder::GrayAlpha
+            )
+        {
+            return Err(Self::reject(UnsupportedOperation::PixelFormat));
+        }
+        self.begun = true;
+        self.canvas_size = Some((width, height));
+        self.declared_frame_count = frame_count;
+        self.declared_descriptor = Some(descriptor);
+        Ok(zencodec::encode::AnimationOutputTiming::AT_FINISH)
+    }
+
     fn push_frame(
         &mut self,
         pixels: PixelView<'_>,
@@ -304,6 +394,16 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
         if self.failed {
             return Err(zencodec::CodecError::of(at!(
                 EncodeError::InvalidBufferSize("animation encoder has failed".into())
+            )));
+        }
+        if let Some(declared) = self.declared_frame_count
+            && self.frames != declared
+        {
+            return Err(zencodec::CodecError::of(at!(
+                EncodeError::InvalidBufferSize(alloc::format!(
+                    "pushed {} frames, but begin() declared {declared}",
+                    self.frames
+                ))
             )));
         }
         let job = self.pulse.clone();

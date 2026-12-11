@@ -42,6 +42,7 @@ impl WebpStreamingDecoder {
         dither_strength: u8,
         limits: &crate::Limits,
         pulse: Option<how_far::SharedPulse>,
+        crop_rect: Option<[u32; 4]>,
     ) -> Result<Self, At<DecodeError>> {
         Vp8StreamingDecoder::new(
             vp8_data,
@@ -52,6 +53,7 @@ impl WebpStreamingDecoder {
             dither_strength,
             limits,
             pulse,
+            crop_rect,
         )
         .map(|native| Self {
             inner: WebpStreamingInner::Native(alloc::boxed::Box::new(native)),
@@ -118,6 +120,9 @@ pub(super) struct Vp8StreamingDecoder {
     alpha_plane: Option<Vec<u8>>,
     /// Cooperative cancellation and row progress reporting.
     pulse: Option<how_far::SharedPulse>,
+    /// Optional source-coordinate crop `[x, y, w, h]`. Enables vertical
+    /// early-stop once `y + h` has been decoded.
+    crop_rect: Option<[u32; 4]>,
 }
 
 impl Vp8StreamingDecoder {
@@ -131,10 +136,11 @@ impl Vp8StreamingDecoder {
         alpha_plane: Option<Vec<u8>>,
         output_format: OutputFormat,
         descriptor: PixelFormat,
-        info: ImageInfo,
+        mut info: ImageInfo,
         dither_strength: u8,
         limits: &crate::Limits,
         pulse: Option<how_far::SharedPulse>,
+        crop_rect: Option<[u32; 4]>,
     ) -> Result<Self, At<DecodeError>> {
         let mut ctx =
             crate::decoder::vp8v2::DecoderContext::new().with_dithering_strength(dither_strength);
@@ -185,10 +191,16 @@ impl Vp8StreamingDecoder {
             crate::decoder::alloc_util::alloc_zeroed(limits.alloc_pref, true, strip_buf_size)
                 .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
 
+        let report_rows = crop_rect.map_or(u32::from(height), |[_, _, _, ch]| ch);
+        if let Some([_, _, cw, ch]) = crop_rect {
+            info.width = cw;
+            info.height = ch;
+        }
+
         if let Some(ref p) = pulse
             && how_far::Report::may_report(p)
         {
-            crate::pulse::declare_total(p, u64::from(height));
+            crate::pulse::declare_total(p, u64::from(report_rows));
         }
 
         Ok(Self {
@@ -204,6 +216,7 @@ impl Vp8StreamingDecoder {
             info: Arc::new(info),
             alpha_plane,
             pulse,
+            crop_rect,
         })
     }
 }
@@ -212,74 +225,121 @@ impl zencodec::decode::StreamingDecode for Vp8StreamingDecoder {
     type Error = At<zencodec::CodecError>;
 
     fn next_batch(&mut self) -> Result<Option<(u32, PixelView<'_>)>, At<zencodec::CodecError>> {
-        if self.current_mby >= self.mbheight {
-            return Ok(None);
-        }
-
-        if let Some(ref p) = self.pulse {
-            enough::Stop::check(p)
-                .map_err(|r| zencodec::CodecError::of(at!(DecodeError::Cancelled(r))))?;
-        }
-
         let width = self.width as usize;
         let bpp = self.output_format.bpp();
         let row_bytes = width * bpp;
 
-        let mby = self.current_mby;
-        let (y_start, num_rows) = self
-            .ctx
-            .decode_strip_mb_row(mby, &mut self.strip_buf, row_bytes, self.output_format)
-            .map_err(|e| zencodec::CodecError::of(at!(DecodeError::from(e))))?;
+        while self.current_mby < self.mbheight {
+            if let Some(ref p) = self.pulse {
+                enough::Stop::check(p)
+                    .map_err(|r| zencodec::CodecError::of(at!(DecodeError::Cancelled(r))))?;
+            }
 
-        self.current_mby += 1;
+            let mby = self.current_mby;
+            let (y_start, num_rows) = self
+                .ctx
+                .decode_strip_mb_row(mby, &mut self.strip_buf, row_bytes, self.output_format)
+                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::from(e))))?;
 
-        if num_rows == 0 {
-            return Ok(None);
-        }
+            self.current_mby += 1;
 
-        let strip_bytes = num_rows * row_bytes;
+            if num_rows == 0 {
+                return Ok(None);
+            }
 
-        // Apply alpha plane directly into target alpha byte (3 for RGBA/BGRA, 0 for ARGB).
-        if let Some(ref alpha) = self.alpha_plane
-            && let Some(a_off) = self.output_format.alpha_offset()
-        {
-            let fw = width;
-            for row in 0..num_rows {
-                let img_y = y_start + row;
-                if img_y >= self.height as usize {
-                    break;
-                }
-                let a_row = &alpha[img_y * fw..img_y * fw + fw];
-                let dst_row = &mut self.strip_buf[row * row_bytes..(row + 1) * row_bytes];
-                for (px, &a) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(a_row.iter()) {
-                    px[a_off] = a;
+            // Apply alpha plane directly into target alpha byte (3 for RGBA/BGRA, 0 for ARGB).
+            if let Some(ref alpha) = self.alpha_plane
+                && let Some(a_off) = self.output_format.alpha_offset()
+            {
+                let fw = width;
+                for row in 0..num_rows {
+                    let img_y = y_start + row;
+                    if img_y >= self.height as usize {
+                        break;
+                    }
+                    let a_row = &alpha[img_y * fw..img_y * fw + fw];
+                    let dst_row = &mut self.strip_buf[row * row_bytes..(row + 1) * row_bytes];
+                    for (px, &a) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(a_row.iter()) {
+                        px[a_off] = a;
+                    }
                 }
             }
+
+            if let Some([cx, cy, cw, ch]) = self.crop_rect {
+                let crop_y0 = cy as usize;
+                let crop_y1 = (cy + ch) as usize;
+                let y_lo = y_start.max(crop_y0);
+                let y_hi = (y_start + num_rows).min(crop_y1);
+                if y_hi <= y_lo {
+                    if y_start + num_rows >= crop_y1 {
+                        self.current_mby = self.mbheight;
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let out_rows = y_hi - y_lo;
+                let out_y = (y_lo - crop_y0) as u32;
+                let out_row_bytes = cw as usize * bpp;
+                let x_byte_off = cx as usize * bpp;
+                let src_row_base = y_lo - y_start;
+                for r in 0..out_rows {
+                    let src_start = (src_row_base + r) * row_bytes + x_byte_off;
+                    let dst_start = r * out_row_bytes;
+                    if src_start != dst_start {
+                        self.strip_buf
+                            .copy_within(src_start..src_start + out_row_bytes, dst_start);
+                    }
+                }
+                if y_hi >= crop_y1 {
+                    // Early-stop: skip all remaining VP8 macroblock rows below crop bottom.
+                    self.current_mby = self.mbheight;
+                }
+                if let Some(ref p) = self.pulse
+                    && how_far::Report::may_report(p)
+                {
+                    how_far::Report::advance(p, out_rows as u64);
+                }
+                let strip_bytes = out_rows * out_row_bytes;
+                let slice = PixelView::new(
+                    &self.strip_buf[..strip_bytes],
+                    cw,
+                    out_rows as u32,
+                    out_row_bytes,
+                    &self.descriptor,
+                )
+                .map_err(|error| {
+                    zencodec::CodecError::of(error.at().at_crate(crate::at_crate_info()).map_error(
+                        |_| DecodeError::InvalidParameter("strip slice mismatch".into()),
+                    ))
+                })?;
+                return Ok(Some((out_y, slice.with_origin(&self.origin))));
+            }
+
+            if let Some(ref p) = self.pulse
+                && how_far::Report::may_report(p)
+            {
+                how_far::Report::advance(p, num_rows as u64);
+            }
+
+            let strip_bytes = num_rows * row_bytes;
+            let slice =
+                PixelView::new(
+                    &self.strip_buf[..strip_bytes],
+                    self.width,
+                    num_rows as u32,
+                    row_bytes,
+                    &self.descriptor,
+                )
+                .map_err(|error| {
+                    zencodec::CodecError::of(error.at().at_crate(crate::at_crate_info()).map_error(
+                        |_| DecodeError::InvalidParameter("strip slice mismatch".into()),
+                    ))
+                })?;
+
+            return Ok(Some((y_start as u32, slice.with_origin(&self.origin))));
         }
 
-        if let Some(ref p) = self.pulse
-            && how_far::Report::may_report(p)
-        {
-            how_far::Report::advance(p, num_rows as u64);
-        }
-
-        let slice = PixelView::new(
-            &self.strip_buf[..strip_bytes],
-            self.width,
-            num_rows as u32,
-            row_bytes,
-            &self.descriptor,
-        )
-        .map_err(|error| {
-            zencodec::CodecError::of(
-                error
-                    .at()
-                    .at_crate(crate::at_crate_info())
-                    .map_error(|_| DecodeError::InvalidParameter("strip slice mismatch".into())),
-            )
-        })?;
-
-        Ok(Some((y_start as u32, slice.with_origin(&self.origin))))
+        Ok(None)
     }
 
     fn info(&self) -> &ImageInfo {

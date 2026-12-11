@@ -77,7 +77,7 @@ fn mode_discovery_and_enumeration_agree_through_erasure() {
         assert_eq!(effort.steps().len(), stops);
         assert_eq!(effort.native_range(), Some([0, 6]));
         assert!(effort.supports_adaptive());
-        assert!(!effort.supports_work_budget());
+        assert!(effort.supports_work_budget());
         assert_eq!(effort.steps().last().unwrap().is_archival(), stops == 8);
         let decode = erased
             .dyn_supported_decode_complexities_with(&base)
@@ -141,7 +141,7 @@ fn effort_snaps_adapts_and_selects_a_real_vp8l_exhaustive_search() {
     }
     for effort in [
         Effort::ARCHIVAL,
-        Effort::work(100),
+        Effort::CodecSpecific(-1),
         Effort::CodecSpecific(7),
     ] {
         assert!(matches!(
@@ -615,7 +615,7 @@ fn alpha_and_near_lossless_knobs_change_the_expected_pixels() {
 #[test]
 fn concrete_and_erased_selection_replay_through_codec_set() {
     let config = WebpEncoderConfig::lossy();
-    let rejected = EncodeParams::new().with_effort(Effort::work_per_megapixel(30));
+    let rejected = EncodeParams::new().with_effort(Effort::ARCHIVAL);
     let selected = EncodeParams::new()
         .with_fidelity(Fidelity::codec_quality(63.0))
         .with_effort(Effort::Adaptive(0.1))
@@ -724,13 +724,14 @@ fn adaptive_animation_uses_the_resolved_method_and_decode_tools() {
     let point = config
         .try_resolve_operating_point_with(&params, &image().with_frame_count(2))
         .unwrap();
-    assert_eq!(point.effective_native_effort(), Some(6));
+    assert_eq!(point.effective_native_effort(), Some(5));
     let mut animation = params
         .apply(config)
         .unwrap()
         .job()
         .animation_frame_encoder()
         .unwrap();
+    animation.begin(W, H, RGB.clone(), Some(2)).unwrap();
     let raw = fixture();
     let second: Vec<_> = raw.iter().map(|p| !p).collect();
     for source in [&raw, &second] {
@@ -743,7 +744,7 @@ fn adaptive_animation_uses_the_resolved_method_and_decode_tools() {
     assert!(demuxer.is_animated());
     assert_eq!(demuxer.frame_count(), 2);
     let native = LossyConfig::new()
-        .with_method(6)
+        .with_method(5)
         .with_quality(51.0)
         .with_filter_strength(0)
         .with_segments(1);
@@ -803,4 +804,736 @@ fn quality_search_targets_have_distinct_fingerprints() {
         assert_ne!(single_pass, higher);
         assert_ne!(checked_pixels(&single_pass), checked_pixels(&higher));
     }
+}
+
+#[test]
+fn codec_quality_sets_native_dial_directly_and_reconciles_with_custom() {
+    let config = WebpEncoderConfig::lossy();
+    let raw = fixture();
+
+    // Fidelity::codec_quality(75.0) must set native WebP quality = 75 directly
+    // (no double remapping through calibrated_webp_quality).
+    let params = EncodeParams::new().with_fidelity(Fidelity::codec_quality(75.0));
+    let point = config
+        .try_resolve_operating_point_with(&params, &image())
+        .unwrap();
+    assert!(point.is_exact());
+    assert_eq!(
+        point.effective_fidelity(),
+        Some(Fidelity::codec_quality(75.0))
+    );
+    assert_eq!(
+        point
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .native_quality(),
+        Some(75)
+    );
+    let actual = config
+        .dyn_job_with(&params)
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    let expected = EncodeRequest::lossy(
+        &LossyConfig::new().with_quality(75.0),
+        &raw,
+        PixelLayout::Rgb8,
+        W,
+        H,
+    )
+    .encode()
+    .unwrap();
+    assert_eq!(actual, expected);
+
+    // Matching native_quality in WebpCustomParams must NOT conflict under Strict.
+    let matching = params
+        .clone()
+        .with_custom(WebpCustomParams::new().with_native_quality(75));
+    let point_match = config
+        .try_resolve_operating_point_with(&matching, &image())
+        .unwrap();
+    assert!(point_match.is_exact());
+
+    // Divergent native_quality conflicts under Strict.
+    let divergent = params.with_custom(WebpCustomParams::new().with_native_quality(60));
+    assert!(matches!(
+        config.clone().try_with_params(&divergent),
+        Err(EncodeParamsError::Custom(CustomParamsError::Conflict {
+            axis: ResolutionAxis::Fidelity,
+            ..
+        }))
+    ));
+
+    // Explicit calibrated quality helper remains distinct from raw quality 75.
+    let calibrated = WebpEncoderConfig::lossy()
+        .with_calibrated_quality(75.0)
+        .job()
+        .encoder()
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    assert_ne!(calibrated, expected);
+}
+
+#[test]
+fn zensim_a_target_is_calibrated_and_monotonic() {
+    use zencodec::encode::FidelityTargetError;
+
+    let config = WebpEncoderConfig::lossy();
+    let raw = fixture();
+    let mut prev_q = 0u8;
+    for score in [32.0f32, 48.0, 62.0, 72.0, 80.0, 86.0] {
+        // Under Strict, calibrated open-loop perceptual targets honestly report Substituted.
+        let strict = EncodeParams::new().with_fidelity(Fidelity::zensim_a(score));
+        assert!(matches!(
+            config.clone().try_with_params(&strict),
+            Err(EncodeParamsError::Fidelity(
+                FidelityTargetError::Substituted { .. }
+            ))
+        ));
+
+        // Under SnapToSupported, ZENSIM_A_TO_Q maps monotonically to native VP8 quality.
+        let snapped = strict.with_conflict_policy(ConflictPolicy::SnapToSupported);
+        let point = config
+            .try_resolve_operating_point_with(&snapped, &image())
+            .unwrap();
+        let q = point
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .native_quality()
+            .unwrap();
+        assert!(
+            q >= prev_q,
+            "non-monotonic q at score {score}: {q} < {prev_q}"
+        );
+        prev_q = q;
+        assert!(point.adjustments().iter().any(|a| matches!(
+            a,
+            ResolutionAdjustment::Snapped {
+                axis: ResolutionAxis::Fidelity,
+                ..
+            }
+        )));
+    }
+    assert!(prev_q >= 90);
+
+    let snapped = EncodeParams::new()
+        .with_fidelity(Fidelity::zensim_a(75.0))
+        .with_conflict_policy(ConflictPolicy::SnapToSupported);
+    let encoded = config
+        .dyn_job_with(&snapped)
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    checked_pixels(&encoded);
+
+    // zensim_b remains honestly uncalibrated: falls back to the active lossy quality
+    // rather than inventing a curve before ZensimProfile::B exists.
+    let b_low = config
+        .try_resolve_operating_point_with(
+            &EncodeParams::new()
+                .with_fidelity(Fidelity::zensim_b(35.0))
+                .with_conflict_policy(ConflictPolicy::SnapToSupported),
+            &image(),
+        )
+        .unwrap();
+    let b_high = config
+        .try_resolve_operating_point_with(
+            &EncodeParams::new()
+                .with_fidelity(Fidelity::zensim_b(90.0))
+                .with_conflict_policy(ConflictPolicy::SnapToSupported),
+            &image(),
+        )
+        .unwrap();
+    assert_eq!(
+        b_low
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .native_quality(),
+        b_high
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .native_quality()
+    );
+}
+
+#[test]
+fn prefer_streaming_false_is_exact_and_true_is_advisory() {
+    let config = WebpEncoderConfig::lossy();
+    assert_eq!(config.prefers_streaming(), Some(false));
+
+    let no_stream = EncodeParams::new().with_prefer_streaming(false);
+    let exact = config
+        .try_resolve_operating_point_with(&no_stream, &image())
+        .unwrap();
+    assert!(exact.is_exact());
+    assert!(exact.adjustments().is_empty());
+
+    let want_stream = EncodeParams::new().with_prefer_streaming(true);
+    let advisory = config
+        .try_resolve_operating_point_with(&want_stream, &image())
+        .unwrap();
+    assert!(matches!(
+        advisory.adjustments(),
+        [ResolutionAdjustment::IgnoredUnsupported {
+            axis: ResolutionAxis::Streaming,
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn decode_cost_and_relative_file_size_cover_all_vp8_and_vp8l_stops() {
+    let lossy = WebpEncoderConfig::lossy();
+    let lossless = WebpEncoderConfig::lossless();
+
+    for class in [
+        ContentClass::Photo,
+        ContentClass::Graphic,
+        ContentClass::Mixed,
+    ] {
+        let img = image().with_content_class(class);
+
+        // VP8 methods m0..=6: populated and monotonically non-increasing file size.
+        let mut sizes = Vec::new();
+        for m in 0..=6 {
+            let p = lossy
+                .try_resolve_operating_point_with(
+                    &EncodeParams::new().with_effort(Effort::CodecSpecific(m)),
+                    &img,
+                )
+                .unwrap();
+            let rel = p
+                .relative_file_size()
+                .expect("VP8 relative_file_size should be populated for all methods");
+            let cost = p
+                .decode_cost()
+                .expect("VP8 decode_cost should be populated");
+            assert!(rel > 0.5 && rel < 2.0);
+            assert!(cost > 1.0 && cost < 6.0);
+            sizes.push(rel);
+        }
+        assert!(sizes[0] > sizes[4]);
+        assert!(sizes[4] > sizes[6]);
+
+        // VP8 decode complexity tiers: Fast/Fastest cheaper to decode than Normal,
+        // and Fastest >= Fast >= Normal relative file size.
+        let normal = lossy
+            .try_resolve_operating_point_with(
+                &EncodeParams::new().with_decode_complexity(DecodeComplexity::Normal),
+                &img,
+            )
+            .unwrap();
+        let fast = lossy
+            .try_resolve_operating_point_with(
+                &EncodeParams::new().with_decode_complexity(DecodeComplexity::Fast),
+                &img,
+            )
+            .unwrap();
+        let fastest = lossy
+            .try_resolve_operating_point_with(
+                &EncodeParams::new().with_decode_complexity(DecodeComplexity::Fastest),
+                &img,
+            )
+            .unwrap();
+        assert!(fast.decode_cost().unwrap() < normal.decode_cost().unwrap());
+        assert!(fastest.decode_cost().unwrap() <= normal.decode_cost().unwrap());
+        assert!(fastest.relative_file_size().unwrap() >= fast.relative_file_size().unwrap());
+
+        // VP8L methods m0..=6 + ARCHIVAL: populated and monotonic.
+        let mut vp8l_sizes = Vec::new();
+        for m in 0..=6 {
+            let p = lossless
+                .try_resolve_operating_point_with(
+                    &EncodeParams::new().with_effort(Effort::CodecSpecific(m)),
+                    &img,
+                )
+                .unwrap();
+            let rel = p
+                .relative_file_size()
+                .expect("VP8L relative_file_size should be populated");
+            assert!(p.decode_cost().is_some());
+            vp8l_sizes.push(rel);
+        }
+        let archival = lossless
+            .try_resolve_operating_point_with(
+                &EncodeParams::new().with_effort(Effort::ARCHIVAL),
+                &img,
+            )
+            .unwrap();
+        let archival_rel = archival
+            .relative_file_size()
+            .expect("VP8L ARCHIVAL relative_file_size should be populated");
+        assert!(vp8l_sizes[0] > vp8l_sizes[4]);
+        assert!(vp8l_sizes[4] >= vp8l_sizes[6]);
+        assert!(archival_rel < vp8l_sizes[6]);
+    }
+}
+
+#[test]
+fn work_budget_effort_is_deterministic_monotonic_and_matches_all_encode_paths() {
+    use zencodec::animation::FrameDuration;
+    use zencodec::encode::AnimationFrameEncoder;
+
+    let lossy = WebpEncoderConfig::lossy();
+    let lossless = WebpEncoderConfig::lossless();
+
+    // Monotonic VP8 WorkBudget::PerMegapixel across budgets.
+    let mut prev = 0i32;
+    for units in [1u64, 36, 40, 45, 90, 100, 110, 250, 10_000] {
+        let p = lossy
+            .try_resolve_operating_point_with(
+                &EncodeParams::new().with_effort(Effort::work_per_megapixel(units)),
+                &image(),
+            )
+            .unwrap();
+        let m = p.effective_native_effort().unwrap();
+        assert!(
+            m >= prev,
+            "non-monotonic VP8 work budget {units}: {m} < {prev}"
+        );
+        prev = m;
+    }
+    assert_eq!(prev, 6);
+
+    // VP8L reaches ARCHIVAL only when budget >= archival cost.
+    let mid_vp8l = lossless
+        .try_resolve_operating_point_with(
+            &EncodeParams::new().with_effort(Effort::work_per_megapixel(3_000)),
+            &image(),
+        )
+        .unwrap();
+    assert_eq!(mid_vp8l.effective_native_effort(), Some(6));
+    assert_ne!(mid_vp8l.effective_effort(), Some(Effort::ARCHIVAL));
+
+    let archival_vp8l = lossless
+        .try_resolve_operating_point_with(
+            &EncodeParams::new().with_effort(Effort::work_per_megapixel(30_000)),
+            &image(),
+        )
+        .unwrap();
+    assert_eq!(archival_vp8l.effective_effort(), Some(Effort::ARCHIVAL));
+    assert_eq!(archival_vp8l.effective_native_effort(), Some(6));
+
+    // PerImage budget scales cleanly with image size & frame count.
+    let megapixel = ImageCharacteristics::new(1000, 1000, PixelFormat::RGB8_SRGB);
+    let per_image = EncodeParams::new().with_effort(Effort::work(100));
+    let mp_point = lossy
+        .try_resolve_operating_point_with(&per_image, &megapixel)
+        .unwrap();
+    let two_frame = lossy
+        .try_resolve_operating_point_with(&per_image, &megapixel.clone().with_frame_count(2))
+        .unwrap();
+    assert_eq!(mp_point.effective_native_effort(), Some(4));
+    assert_eq!(two_frame.effective_native_effort(), Some(2));
+
+    // Work budget conflicts with explicit custom method under Strict.
+    let conflict = EncodeParams::new()
+        .with_effort(Effort::work_per_megapixel(100))
+        .with_custom(WebpCustomParams::new().with_method(6));
+    assert!(matches!(
+        lossy.clone().try_with_params(&conflict),
+        Err(EncodeParamsError::Custom(CustomParamsError::Conflict {
+            axis: ResolutionAxis::Effort,
+            ..
+        }))
+    ));
+
+    // Byte-exact agreement across one-shot, RowEncoder, and AnimationFrameEncoder with begin().
+    let raw = fixture();
+    let work_params = EncodeParams::new().with_effort(Effort::work_per_megapixel(90));
+    let op = lossy
+        .try_resolve_operating_point_with(&work_params, &image())
+        .unwrap();
+    let chosen_method = op.effective_native_effort().unwrap() as u8;
+    assert_eq!(chosen_method, 3);
+
+    let expected = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(chosen_method),
+        &raw,
+        PixelLayout::Rgb8,
+        W,
+        H,
+    )
+    .encode()
+    .unwrap();
+
+    let oneshot = lossy
+        .dyn_job_with(&work_params)
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    assert_eq!(oneshot, expected);
+
+    let mut rows = lossy
+        .dyn_job_with(&work_params)
+        .unwrap()
+        .into_row_encoder(&EncodeDeclaration::new(W, H, PixelFormat::RGB8_SRGB))
+        .unwrap();
+    rows.push_rows(view(&raw)).unwrap();
+    assert_eq!(rows.finish().unwrap().into_vec(), expected);
+
+    // PerImage budget on a 4-frame animation matches OperatingPoint when begin() declares 4 frames.
+    // 4 frames * 153 * 131 = 80,172 pixels (~0.0802 MP).
+    // Budget = 8 units => m4 costs ceil(0.0802 * 96) = 8, m5 costs ceil(0.0802 * 106) = 9 -> picks m4.
+    let anim_work = EncodeParams::new().with_effort(Effort::work(8));
+    let anim_op = lossy
+        .try_resolve_operating_point_with(&anim_work, &image().with_frame_count(4))
+        .unwrap();
+    let anim_method = anim_op.effective_native_effort().unwrap() as u8;
+    assert_eq!(anim_method, 4);
+
+    let mut anim = anim_work
+        .apply(lossy.clone())
+        .unwrap()
+        .job()
+        .animation_frame_encoder()
+        .unwrap();
+    anim.begin(W, H, RGB.clone(), Some(4)).unwrap();
+    for _ in 0..4 {
+        anim.push_frame(view(&raw), FrameDuration::from_millis(50), None)
+            .unwrap();
+    }
+    let anim_bytes = anim.finish(None).unwrap().into_vec();
+    let demux = WebPDemuxer::new(&anim_bytes).unwrap();
+    assert_eq!(demux.frame_count(), 4);
+    let expected_frame = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(anim_method),
+        &raw,
+        PixelLayout::Rgb8,
+        W,
+        H,
+    )
+    .encode()
+    .unwrap();
+    assert_eq!(
+        demux.frame(1).unwrap().bitstream,
+        WebPDemuxer::new(&expected_frame)
+            .unwrap()
+            .frame(1)
+            .unwrap()
+            .bitstream
+    );
+}
+
+#[test]
+fn webp_custom_params_extended_knobs_and_validation() {
+    let lossy = WebpEncoderConfig::lossy();
+    let lossless = WebpEncoderConfig::lossless();
+    let raw = fixture();
+    let rgba: Vec<_> = raw
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| [p[0], p[1], p[2], ((i * 5 + 13) % 255) as u8])
+        .collect();
+    let rgba_view = || PixelView::new(&rgba, W, H, W as usize * 4, &RGBA).unwrap();
+
+    // 1. with_lossless(true) + with_near_lossless(60) from a lossy template!
+    let nl_from_lossy = EncodeParams::new().with_custom(
+        WebpCustomParams::new()
+            .with_lossless(true)
+            .with_near_lossless(60),
+    );
+    let pt = lossy
+        .try_resolve_operating_point_with(&nl_from_lossy, &image())
+        .unwrap();
+    assert!(pt.is_exact());
+    let resolved = pt.resolved_custom_as::<WebpCustomParams>().unwrap();
+    assert_eq!(resolved.lossless(), Some(true));
+    assert_eq!(resolved.near_lossless(), Some(60));
+    let nl_bytes = lossy
+        .dyn_job_with(&nl_from_lossy)
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    let nl_replay = lossy
+        .dyn_job_with(&pt.apply_to_params(&nl_from_lossy))
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    assert_eq!(nl_bytes, nl_replay);
+    assert!(
+        !WebPDemuxer::new(&nl_bytes)
+            .unwrap()
+            .frame(1)
+            .unwrap()
+            .is_lossy
+    );
+
+    // with_lossless(true) conflicts with Fidelity::codec_quality(75.0) under Strict.
+    let mode_conflict = EncodeParams::new()
+        .with_fidelity(Fidelity::codec_quality(75.0))
+        .with_custom(WebpCustomParams::new().with_lossless(true));
+    assert!(matches!(
+        lossy.clone().try_with_params(&mode_conflict),
+        Err(EncodeParamsError::Custom(CustomParamsError::Conflict {
+            axis: ResolutionAxis::Fidelity,
+            ..
+        }))
+    ));
+    let prefer_custom = lossy
+        .try_resolve_operating_point_with(
+            &mode_conflict
+                .clone()
+                .with_conflict_policy(ConflictPolicy::PreferCustom),
+            &image(),
+        )
+        .unwrap();
+    assert_eq!(
+        prefer_custom
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .lossless(),
+        Some(true)
+    );
+
+    // 2. with_target_size on VP8 and VP8L.
+    let ts_params = EncodeParams::new().with_custom(WebpCustomParams::new().with_target_size(2500));
+    let ts_point = lossy
+        .try_resolve_operating_point_with(&ts_params, &image())
+        .unwrap();
+    assert_eq!(
+        ts_point
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .target_size(),
+        Some(2500)
+    );
+    let ts_out = lossy
+        .dyn_job_with(&ts_params)
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    let ts_replay = lossy
+        .dyn_job_with(&ts_point.apply_to_params(&ts_params))
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    assert_eq!(ts_out, ts_replay);
+    checked_pixels(&ts_out);
+
+    // 3. with_target_psnr on VP8 + validation + VP8L rejection.
+    let psnr_params =
+        EncodeParams::new().with_custom(WebpCustomParams::new().with_target_psnr(38.0));
+    let psnr_point = lossy
+        .try_resolve_operating_point_with(&psnr_params, &image())
+        .unwrap();
+    assert_eq!(
+        psnr_point
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .target_psnr(),
+        Some(38.0)
+    );
+    let psnr_out = lossy
+        .dyn_job_with(&psnr_params)
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    let psnr_replay = lossy
+        .dyn_job_with(&psnr_point.apply_to_params(&psnr_params))
+        .unwrap()
+        .encode(view(&raw))
+        .unwrap()
+        .into_vec();
+    assert_eq!(psnr_out, psnr_replay);
+    for bad in [f32::NAN, f32::INFINITY, -1.0] {
+        assert!(matches!(
+            lossy.clone().try_with_params(
+                &EncodeParams::new().with_custom(WebpCustomParams::new().with_target_psnr(bad))
+            ),
+            Err(EncodeParamsError::InvalidValue {
+                axis: ResolutionAxis::Custom,
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        lossless.clone().try_with_params(&psnr_params),
+        Err(EncodeParamsError::UnsupportedKnob {
+            axis: ResolutionAxis::Custom,
+            ..
+        })
+    ));
+
+    // 4. with_alpha_effort on RGBA VP8 + range check + VP8L rejection.
+    let ae0 = EncodeParams::new().with_custom(WebpCustomParams::new().with_alpha_effort(0));
+    let ae6 = EncodeParams::new().with_custom(WebpCustomParams::new().with_alpha_effort(6));
+    let ae0_pt = lossy
+        .try_resolve_operating_point_with(&ae0, &image())
+        .unwrap();
+    assert_eq!(
+        ae0_pt
+            .resolved_custom_as::<WebpCustomParams>()
+            .unwrap()
+            .alpha_effort(),
+        Some(0)
+    );
+    let out0 = lossy
+        .dyn_job_with(&ae0)
+        .unwrap()
+        .encode(rgba_view())
+        .unwrap()
+        .into_vec();
+    let out0_replay = lossy
+        .dyn_job_with(&ae0_pt.apply_to_params(&ae0))
+        .unwrap()
+        .encode(rgba_view())
+        .unwrap()
+        .into_vec();
+    let out6 = lossy
+        .dyn_job_with(&ae6)
+        .unwrap()
+        .encode(rgba_view())
+        .unwrap()
+        .into_vec();
+    assert_eq!(out0, out0_replay);
+    assert_ne!(out0, out6);
+    assert!(matches!(
+        lossy.clone().try_with_params(
+            &EncodeParams::new().with_custom(WebpCustomParams::new().with_alpha_effort(7))
+        ),
+        Err(EncodeParamsError::InvalidValue {
+            axis: ResolutionAxis::Custom,
+            ..
+        })
+    ));
+    assert!(matches!(
+        lossless.clone().try_with_params(&ae0),
+        Err(EncodeParamsError::UnsupportedKnob {
+            axis: ResolutionAxis::Custom,
+            ..
+        })
+    ));
+
+    // 5. __expert SharpYuvSetting::Custom round-trip & replay fidelity.
+    #[cfg(feature = "__expert")]
+    {
+        use zenwebp::SharpYuvSetting;
+        let custom_cfg = zenyuv::SharpYuvConfig {
+            max_iterations: 2,
+            convergence_threshold: 0.25,
+            refine_y: false,
+        };
+        let sy_params = EncodeParams::new().with_custom(
+            WebpCustomParams::new().with_sharp_yuv_setting(SharpYuvSetting::Custom(custom_cfg)),
+        );
+        let sy_pt = lossy
+            .try_resolve_operating_point_with(&sy_params, &image())
+            .unwrap();
+        let sy_resolved = sy_pt.resolved_custom_as::<WebpCustomParams>().unwrap();
+        assert_eq!(sy_resolved.sharp_yuv(), Some(true));
+        match sy_resolved.sharp_yuv_setting() {
+            Some(SharpYuvSetting::Custom(c)) => {
+                assert_eq!(c.max_iterations, 2);
+                assert_eq!(c.convergence_threshold, 0.25);
+                assert!(!c.refine_y);
+            }
+            other => panic!("expected SharpYuvSetting::Custom, got {other:?}"),
+        }
+        let direct = lossy
+            .dyn_job_with(&sy_params)
+            .unwrap()
+            .encode(view(&raw))
+            .unwrap()
+            .into_vec();
+        let replay = lossy
+            .dyn_job_with(&sy_pt.apply_to_params(&sy_params))
+            .unwrap()
+            .encode(view(&raw))
+            .unwrap()
+            .into_vec();
+        assert_eq!(direct, replay);
+    }
+}
+
+#[test]
+fn animation_begin_validates_declaration_and_undeclared_falls_back_to_single_frame() {
+    use zencodec::animation::FrameDuration;
+    use zencodec::encode::AnimationFrameEncoder;
+
+    let config = WebpEncoderConfig::lossy().with_quality(60.0);
+    let raw = fixture();
+
+    // Undeclared streaming animation (no begin()) falls back to frame_count = 1.
+    let params = EncodeParams::new().with_effort(Effort::Adaptive(0.25));
+    let mut undeclared = params
+        .apply(config.clone())
+        .unwrap()
+        .job()
+        .animation_frame_encoder()
+        .unwrap();
+    undeclared
+        .push_frame(view(&raw), FrameDuration::from_millis(50), None)
+        .unwrap();
+    undeclared
+        .push_frame(view(&raw), FrameDuration::from_millis(50), None)
+        .unwrap();
+    let undeclared_bytes = undeclared.finish(None).unwrap().into_vec();
+    let expected_m6 = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(6).with_quality(60.0),
+        &raw,
+        PixelLayout::Rgb8,
+        W,
+        H,
+    )
+    .encode()
+    .unwrap();
+    assert_eq!(
+        WebPDemuxer::new(&undeclared_bytes)
+            .unwrap()
+            .frame(1)
+            .unwrap()
+            .bitstream,
+        WebPDemuxer::new(&expected_m6)
+            .unwrap()
+            .frame(1)
+            .unwrap()
+            .bitstream
+    );
+
+    // Double begin() fails.
+    let mut anim = config.clone().job().animation_frame_encoder().unwrap();
+    anim.begin(W, H, RGB.clone(), Some(2)).unwrap();
+    assert!(anim.begin(W, H, RGB.clone(), Some(2)).is_err());
+
+    // Declared frame_count == 0 fails.
+    let mut anim = config.clone().job().animation_frame_encoder().unwrap();
+    assert!(anim.begin(W, H, RGB.clone(), Some(0)).is_err());
+
+    // Pushing more frames than declared fails.
+    let mut anim = config.clone().job().animation_frame_encoder().unwrap();
+    anim.begin(W, H, RGB.clone(), Some(1)).unwrap();
+    anim.push_frame(view(&raw), FrameDuration::from_millis(40), None)
+        .unwrap();
+    assert!(
+        anim.push_frame(view(&raw), FrameDuration::from_millis(40), None)
+            .is_err()
+    );
+
+    // Finishing with fewer frames than declared fails.
+    let mut anim = config.clone().job().animation_frame_encoder().unwrap();
+    anim.begin(W, H, RGB.clone(), Some(2)).unwrap();
+    anim.push_frame(view(&raw), FrameDuration::from_millis(40), None)
+        .unwrap();
+    assert!(anim.finish(None).is_err());
+
+    // Pushing mismatched pixel format fails.
+    let mut anim = config.clone().job().animation_frame_encoder().unwrap();
+    anim.begin(W, H, RGBA.clone(), Some(1)).unwrap();
+    assert!(
+        anim.push_frame(view(&raw), FrameDuration::from_millis(40), None)
+            .is_err()
+    );
 }
