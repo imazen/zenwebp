@@ -7,21 +7,88 @@ use zencodec::encode::{
     ConflictPolicy, ConflictResolution, CustomCodecParams, CustomParamsError, DecodeComplexity,
     DecodeComplexityError, DecodeComplexityOption, Effort, EffortError, EffortStep, EffortSupport,
     EncodeParams, EncodeParamsError, EncoderConfig as _, Fidelity, FidelityTargetError,
-    OperatingPoint, ResolutionAdjustment, ResolutionAxis, custom_params_eq,
+    OperatingPoint, ResolutionAdjustment, ResolutionAxis, WorkBudget, custom_params_eq,
 };
 use zencodec::estimate::{ContentClass, ImageCharacteristics};
 
 use super::WebpEncoderConfig;
 use crate::{EncoderConfig, Preset};
 
+#[cfg(feature = "__expert")]
+use crate::SharpYuvSetting;
+
+/// Canonical bit representation for `f32` so [`WebpCustomParams`] keeps `Eq`.
+#[inline]
+const fn canon_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0
+    } else if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// `Eq`-preserving internal representation of `__expert` SharpYUV overrides.
+#[cfg(feature = "__expert")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomSharpYuv {
+    Off,
+    On,
+    Custom {
+        max_iterations: u32,
+        convergence_threshold_bits: u32,
+        refine_y: bool,
+    },
+}
+
+#[cfg(feature = "__expert")]
+impl CustomSharpYuv {
+    const fn from_setting(setting: SharpYuvSetting) -> Self {
+        match setting {
+            SharpYuvSetting::Off => Self::Off,
+            SharpYuvSetting::On => Self::On,
+            SharpYuvSetting::Custom(cfg) => Self::Custom {
+                max_iterations: cfg.max_iterations,
+                convergence_threshold_bits: canon_f32_bits(cfg.convergence_threshold),
+                refine_y: cfg.refine_y,
+            },
+        }
+    }
+
+    const fn to_setting(self) -> SharpYuvSetting {
+        match self {
+            Self::Off => SharpYuvSetting::Off,
+            Self::On => SharpYuvSetting::On,
+            Self::Custom {
+                max_iterations,
+                convergence_threshold_bits,
+                refine_y,
+            } => SharpYuvSetting::Custom(zenyuv::SharpYuvConfig {
+                max_iterations,
+                convergence_threshold: f32::from_bits(convergence_threshold_bits),
+                refine_y,
+            }),
+        }
+    }
+
+    const fn as_bool(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// WebP-native overrides for [`EncodeParams`].
 ///
-/// An unset field inherits the registered encoder config. Preset, SNS, filter,
-/// segments, and SharpYUV apply to VP8. Near-lossless preprocessing and hidden
-/// RGB preservation apply to VP8L.
+/// An unset field inherits the registered encoder config. `lossless` selects
+/// VP8L vs VP8 directly (allowing VP8L `near_lossless < 100` from a lossy
+/// template without conflicting with [`Fidelity::Lossless`]). Preset, SNS,
+/// filter, segments, `target_psnr`, `alpha_effort`, and SharpYUV apply to VP8.
+/// Near-lossless preprocessing and hidden RGB preservation (`exact`) apply to
+/// VP8L. `method`, `native_quality`, and `target_size` apply to both.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WebpCustomParams {
+    lossless: Option<bool>,
     method: Option<u8>,
     native_quality: Option<u8>,
     preset: Option<Preset>,
@@ -29,13 +96,13 @@ pub struct WebpCustomParams {
     filter_strength: Option<u8>,
     filter_sharpness: Option<u8>,
     segments: Option<u8>,
+    target_size: Option<u32>,
+    target_psnr_bits: Option<u32>,
+    alpha_effort: Option<u8>,
     #[cfg(feature = "__expert")]
-    sharp_yuv: Option<bool>,
+    sharp_yuv: Option<CustomSharpYuv>,
     near_lossless: Option<u8>,
     exact: Option<bool>,
-    // A resolved point reports the native dial. The existing shared fidelity
-    // setter accepts calibrated quality, so avoid calibrating it again on replay.
-    replay: bool,
 }
 
 macro_rules! custom_field {
@@ -62,6 +129,12 @@ impl WebpCustomParams {
         Self::default()
     }
 
+    custom_field!(
+        lossless,
+        with_lossless,
+        bool,
+        "Explicitly select VP8L lossless (`true`) or VP8 lossy (`false`) coding mode."
+    );
     custom_field!(method, with_method, u8, "Pin the native WebP method (0–6).");
     custom_field!(
         native_quality,
@@ -94,12 +167,17 @@ impl WebpCustomParams {
         u8,
         "Set the VP8 segment count (1–4)."
     );
-    #[cfg(feature = "__expert")]
     custom_field!(
-        sharp_yuv,
-        with_sharp_yuv,
-        bool,
-        "Enable or disable VP8 SharpYUV conversion."
+        target_size,
+        with_target_size,
+        u32,
+        "Set target output size in bytes (0 disables rate control)."
+    );
+    custom_field!(
+        alpha_effort,
+        with_alpha_effort,
+        u8,
+        "Set VP8 alpha compression effort (0–6)."
     );
     custom_field!(
         near_lossless,
@@ -113,6 +191,62 @@ impl WebpCustomParams {
         bool,
         "Preserve VP8L RGB values under fully transparent pixels."
     );
+
+    /// Set VP8 target PSNR in dB (0.0 disables PSNR search).
+    #[must_use]
+    pub fn with_target_psnr(mut self, psnr: f32) -> Self {
+        self.target_psnr_bits = Some(canon_f32_bits(psnr));
+        self
+    }
+
+    /// Return the explicit `target_psnr` override.
+    #[must_use]
+    pub const fn target_psnr(&self) -> Option<f32> {
+        match self.target_psnr_bits {
+            Some(bits) => Some(f32::from_bits(bits)),
+            None => None,
+        }
+    }
+
+    /// Enable or disable VP8 SharpYUV conversion (default SharpYUV parameters).
+    #[cfg(feature = "__expert")]
+    #[must_use]
+    pub fn with_sharp_yuv(mut self, enable: bool) -> Self {
+        self.sharp_yuv = Some(if enable {
+            CustomSharpYuv::On
+        } else {
+            CustomSharpYuv::Off
+        });
+        self
+    }
+
+    /// Return the explicit boolean `sharp_yuv` override (`true` for both `On` and `Custom`).
+    #[cfg(feature = "__expert")]
+    #[must_use]
+    pub const fn sharp_yuv(&self) -> Option<bool> {
+        match self.sharp_yuv {
+            Some(s) => Some(s.as_bool()),
+            None => None,
+        }
+    }
+
+    /// Set an explicit [`SharpYuvSetting`] (including custom `zenyuv::SharpYuvConfig`).
+    #[cfg(feature = "__expert")]
+    #[must_use]
+    pub fn with_sharp_yuv_setting(mut self, setting: SharpYuvSetting) -> Self {
+        self.sharp_yuv = Some(CustomSharpYuv::from_setting(setting));
+        self
+    }
+
+    /// Return the explicit [`SharpYuvSetting`] override.
+    #[cfg(feature = "__expert")]
+    #[must_use]
+    pub const fn sharp_yuv_setting(&self) -> Option<SharpYuvSetting> {
+        match self.sharp_yuv {
+            Some(s) => Some(s.to_setting()),
+            None => None,
+        }
+    }
 }
 
 impl CustomCodecParams for WebpCustomParams {
@@ -125,14 +259,28 @@ impl CustomCodecParams for WebpCustomParams {
     }
 }
 
+/// Geometry-dependent effort request resolved once image dimensions (and
+/// optional animation frame count) are known.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DeferredEffort {
+    Adaptive(f32),
+    Work(WorkBudget),
+}
+
 const METHOD_RANGE: [i32; 2] = [0, 6];
 const ARCHIVAL_LEVEL: f32 = 1.5;
-// Single-core RGB8 decode estimates relative to baseline 4:2:0 JPEG.
-// Discovery has no image class. These mix the photo and graphic anchors.
+
+// Single-core RGB8 decode cost estimates relative to baseline 4:2:0 JPEG (1.0).
+// Measured 2026-12-10 via interleaved zenbench on zenwebp 0.5.0 vs zenjpeg
+// baseline 4:2:0 across 5 CID22-512 photos and 5 gb82-sc graphics (q75, m4):
+//   Photo:   VP8 normal 3.00x, Fast(f=0) 2.70x, Fastest(f=0,s=1) 2.74x, VP8L m4 4.65x (m0 4.71x)
+//   Graphic: VP8 normal 1.93x, Fast(f=0) 1.75x, Fastest(f=0,s=1) 1.79x, VP8L m4 1.77x (m0 2.77x)
+// VP8L m0 emits more raw literals and decodes slower than m4, so VP8L has a
+// single decode-complexity tier. Discovery averages photo and graphic anchors.
 const VP8L_DECODE: [DecodeComplexityOption; 1] =
-    [DecodeComplexityOption::default_combined("VP8L").with_decode_cost(1.2)];
+    [DecodeComplexityOption::default_combined("VP8L").with_decode_cost(3.2)];
 const VP8_DEFAULT: DecodeComplexityOption =
-    DecodeComplexityOption::default_combined("VP8 default tools").with_decode_cost(2.4);
+    DecodeComplexityOption::default_combined("VP8 default tools").with_decode_cost(2.5);
 const VP8_FAST: DecodeComplexityOption =
     DecodeComplexityOption::new(DecodeComplexity::Fast, "VP8 without loop filter")
         .with_decode_cost(2.2);
@@ -140,7 +288,38 @@ const VP8_FASTEST: DecodeComplexityOption = DecodeComplexityOption::new(
     DecodeComplexity::Fastest,
     "VP8 without loop filter or segmentation",
 )
-.with_decode_cost(2.3);
+.with_decode_cost(2.2);
+
+// Deterministic cross-machine work units per megapixel for `Effort::Work`
+// (1 unit ≈ 1 ms on `ComputeEnvironment::conservative()`). Calibrated
+// 2026-12-10 from interleaved zenbench encode speeds across 5 CID22-512 photos
+// (1.311 MP) scaled by ~1.5x to conservative single-core baseline, enforced
+// strictly monotonic so a larger budget never picks a lower effort stop.
+const VP8_WORK_UNITS_PER_MP: [u64; 7] = [36, 38, 42, 88, 96, 106, 230];
+const VP8L_WORK_UNITS_PER_MP: [u64; 7] = [120, 510, 720, 800, 820, 2_790, 2_800];
+const VP8L_ARCHIVAL_WORK_UNITS_PER_MP: u64 = 23_880;
+
+/// Whether a stop costing `units_per_mp` fits inside `budget` for `total_pixels`.
+///
+/// Compares directly in exact `u128` arithmetic so `WorkBudget::PerMegapixel`
+/// is truly resolution-independent (no integer-truncation penalty on small
+/// images) and `WorkBudget::PerImage` never overflows.
+#[inline]
+fn fits_work_budget(budget: WorkBudget, total_pixels: u64, units_per_mp: u64) -> bool {
+    match budget {
+        WorkBudget::PerMegapixel(allowed_per_mp) => units_per_mp <= allowed_per_mp,
+        WorkBudget::PerImage(allowed_units) => {
+            let cost_scaled =
+                u128::from(total_pixels.max(1)).saturating_mul(u128::from(units_per_mp));
+            let budget_scaled = u128::from(allowed_units).saturating_mul(1_000_000);
+            cost_scaled <= budget_scaled
+        }
+        _ => {
+            // Future WorkBudget variant: fall back to zencodec's generic total-unit projection.
+            false
+        }
+    }
+}
 
 const fn effort_steps(labels: [&'static str; 7]) -> [EffortStep; 7] {
     let mut steps = [EffortStep::new(Effort::Fixed(0.0), ""); 7];
@@ -240,26 +419,75 @@ fn checked_value(
     }
 }
 
-/// Adaptive effort is per raster. Streaming animation does not know the
-/// final frame count when it has to encode its first frame.
-pub(super) fn resolve_adaptive(
-    inner: EncoderConfig,
-    base: Option<f32>,
+/// Resolve a deferred (`Adaptive` or `Work`) effort request once image
+/// geometry (and any declared animation frame count) is known.
+///
+/// Accounts for `image.frame_count()` (`width * height * frame_count`) so
+/// `OperatingPoint` resolution and `AnimationFrameEncoder::begin(..., Some(n))`
+/// match identically; undeclared streaming animations pass `frame_count = 1`.
+pub(super) fn resolve_effort(
+    mut inner: EncoderConfig,
+    deferred: Option<DeferredEffort>,
     image: &ImageCharacteristics,
-) -> EncoderConfig {
-    let Some(base) = base else { return inner };
-    let level = if image.frame_count() > 1 {
-        Effort::adaptive_level_for_pixels(base, image.pixels())
-    } else {
-        Effort::adaptive_level_for_image(base, image)
-    };
-    inner.with_method(Effort::map_level_to_range(level, METHOD_RANGE) as u8)
+) -> (EncoderConfig, bool) {
+    match deferred {
+        None => {
+            let archival = inner.is_lossless()
+                && inner.get_method() == 6
+                && inner.to_params().lossy_quality == 100;
+            (inner, archival)
+        }
+        Some(DeferredEffort::Adaptive(base)) => {
+            let level = Effort::adaptive_level_for_image(base, image);
+            inner = inner.with_method(Effort::map_level_to_range(level, METHOD_RANGE) as u8);
+            (inner, false)
+        }
+        Some(DeferredEffort::Work(budget)) => {
+            let total_pixels = image
+                .pixels()
+                .saturating_mul(u64::from(image.frame_count().max(1)));
+            let fits = |units_per_mp: u64| match budget {
+                WorkBudget::PerMegapixel(_) | WorkBudget::PerImage(_) => {
+                    fits_work_budget(budget, total_pixels, units_per_mp)
+                }
+                _ => {
+                    let allowed = budget.budget_for_image(image);
+                    fits_work_budget(WorkBudget::PerImage(allowed), total_pixels, units_per_mp)
+                }
+            };
+            if inner.is_lossless() {
+                if fits(VP8L_ARCHIVAL_WORK_UNITS_PER_MP) {
+                    if let EncoderConfig::Lossless(vp8l) = &mut inner {
+                        vp8l.method = 6;
+                        vp8l.quality = 100.0;
+                    }
+                    return (inner, true);
+                }
+                let mut chosen = 0u8;
+                for (method, &units_per_mp) in VP8L_WORK_UNITS_PER_MP.iter().enumerate() {
+                    if fits(units_per_mp) {
+                        chosen = method as u8;
+                    }
+                }
+                (inner.with_method(chosen), false)
+            } else {
+                let mut chosen = 0u8;
+                for (method, &units_per_mp) in VP8_WORK_UNITS_PER_MP.iter().enumerate() {
+                    if fits(units_per_mp) {
+                        chosen = method as u8;
+                    }
+                }
+                (inner.with_method(chosen), false)
+            }
+        }
+    }
 }
 
 impl WebpEncoderConfig {
-    pub(super) fn adaptive_effort(&self) -> Option<f32> {
+    pub(super) fn deferred_effort(&self) -> Option<DeferredEffort> {
         match self.effort_request {
-            Some(Effort::Adaptive(base)) => Some(base),
+            Some(Effort::Adaptive(base)) => Some(DeferredEffort::Adaptive(base)),
+            Some(Effort::Work(budget)) => Some(DeferredEffort::Work(budget)),
             _ => None,
         }
     }
@@ -273,6 +501,7 @@ impl WebpEncoderConfig {
         EffortSupport::new(Cow::Borrowed(steps))
             .with_max_fixed(Some(max))
             .with_adaptive(true)
+            .with_work_budget(true)
             .with_native_range(METHOD_RANGE)
     }
 
@@ -282,6 +511,7 @@ impl WebpEncoderConfig {
             Effort::Fixed(level) if level <= 1.0 => Effort::map_level_to_range(level, METHOD_RANGE),
             Effort::Fixed(level) if self.inner.is_lossless() && level <= ARCHIVAL_LEVEL => 6,
             Effort::Adaptive(base) if base <= 1.0 => Effort::map_level_to_range(base, METHOD_RANGE),
+            Effort::Work(_) => i32::from(self.inner.get_method()),
             Effort::CodecSpecific(native) if (0..=6).contains(&native) => native,
             _ => return Err(EffortError::Unsupported),
         };
@@ -356,7 +586,7 @@ impl WebpEncoderConfig {
     }
 
     pub(super) fn resolve_inner(&self, image: &ImageCharacteristics) -> EncoderConfig {
-        resolve_adaptive(self.decode_config(), self.adaptive_effort(), image)
+        resolve_effort(self.decode_config(), self.deferred_effort(), image).0
     }
 
     pub(super) fn configure_params(
@@ -369,30 +599,36 @@ impl WebpEncoderConfig {
         adjustments.extend(foreign);
         let mut custom = custom.cloned().unwrap_or_default();
         let requested_fidelity = params.fidelity();
-        let replay_quality = custom.replay
-            && custom
-                .native_quality
-                .is_some_and(|q| requested_fidelity == Some(Fidelity::codec_quality(f32::from(q))));
 
         if let Some(fidelity) = requested_fidelity {
-            // A replay's native quality also fixes the VP8 mode.
-            self = if replay_quality {
-                self.with_lossless_mode(false)
-            } else {
-                match self.clone().try_with_fidelity(fidelity) {
-                    Ok(config) => config,
-                    Err(FidelityTargetError::Substituted { .. })
-                        if policy == ConflictPolicy::SnapToSupported =>
-                    {
-                        adjustments.push(ResolutionAdjustment::Snapped {
-                            axis: ResolutionAxis::Fidelity,
-                            detail: "target mapped to the available WebP quality dial",
-                        });
-                        self.with_fidelity(fidelity)
-                    }
-                    Err(error) => return Err(error.into()),
+            self = match self.clone().try_with_fidelity(fidelity) {
+                Ok(config) => config,
+                Err(FidelityTargetError::Substituted { .. })
+                    if policy == ConflictPolicy::SnapToSupported =>
+                {
+                    adjustments.push(ResolutionAdjustment::Snapped {
+                        axis: ResolutionAxis::Fidelity,
+                        detail: "target mapped to the available WebP quality dial",
+                    });
+                    self.with_fidelity(fidelity)
                 }
+                Err(error) => return Err(error.into()),
             };
+        }
+
+        if let Some(want_lossless) = custom.lossless
+            && (requested_fidelity.is_none()
+                || !merge_pin(
+                    &mut custom.lossless,
+                    self.inner.is_lossless(),
+                    ResolutionAxis::Fidelity,
+                    "lossless",
+                    "fidelity and lossless custom override select different WebP modes",
+                    policy,
+                    &mut adjustments,
+                )?)
+        {
+            self = self.with_lossless_mode(want_lossless);
         }
 
         if let Some(quality) = custom.native_quality {
@@ -405,7 +641,6 @@ impl WebpEncoderConfig {
             )?;
             custom.native_quality = Some(quality);
             if requested_fidelity.is_none_or(Fidelity::is_lossless)
-                || replay_quality
                 || !merge_pin(
                     &mut custom.native_quality,
                     self.inner.to_params().lossy_quality,
@@ -468,7 +703,7 @@ impl WebpEncoderConfig {
                 }
             }
         }
-        if params.prefer_streaming().is_some() {
+        if params.prefer_streaming() == Some(true) {
             adjustments.push(ResolutionAdjustment::IgnoredUnsupported {
                 axis: ResolutionAxis::Streaming,
                 detail: "WebP row input buffers a full raster before emitting bytes",
@@ -531,8 +766,8 @@ impl WebpEncoderConfig {
                 "method must be in 0..=6",
             )?;
             custom.method = Some(native);
-            // A fixed method cannot satisfy a shape-adaptive request.
-            let expected = if self.adaptive_effort().is_some() {
+            // A fixed method cannot satisfy a shape- or budget-deferred request.
+            let expected = if self.deferred_effort().is_some() {
                 u8::MAX
             } else {
                 self.inner.get_method()
@@ -568,9 +803,20 @@ impl WebpEncoderConfig {
             }
             #[cfg(not(feature = "__expert"))]
             {
-                None::<bool>
+                None::<()>
             }
         };
+        if let Some(psnr) = custom.target_psnr()
+            && (!psnr.is_finite() || psnr < 0.0)
+        {
+            return Err(EncodeParamsError::InvalidValue {
+                axis: ResolutionAxis::Custom,
+                detail: "target_psnr must be finite and >= 0.0",
+            });
+        }
+        if let Some(bytes) = custom.target_size {
+            self.inner = self.inner.clone().with_target_size(bytes);
+        }
         match &mut self.inner {
             EncoderConfig::Lossy(vp8) => {
                 if custom.near_lossless.is_some() || custom.exact.is_some() {
@@ -604,14 +850,27 @@ impl WebpEncoderConfig {
                         1..=4,
                         "segments must be in 1..=4",
                     ),
+                    (
+                        custom.alpha_effort,
+                        &mut vp8.alpha_effort,
+                        0..=6,
+                        "alpha_effort must be in 0..=6",
+                    ),
                 ] {
                     if let Some(value) = pin {
                         *field = Some(checked_value(value, range, policy, adjustments, detail)?);
                     }
                 }
+                if let Some(psnr) = custom.target_psnr() {
+                    vp8.target_psnr = psnr;
+                }
                 #[cfg(feature = "__expert")]
                 if let Some(sharp) = sharp_yuv {
-                    vp8.sharp_yuv = sharp.then(Default::default);
+                    vp8.sharp_yuv = match sharp.to_setting() {
+                        SharpYuvSetting::Off => None,
+                        SharpYuvSetting::On => Some(zenyuv::SharpYuvConfig::default()),
+                        SharpYuvSetting::Custom(cfg) => Some(cfg),
+                    };
                 }
             }
             EncoderConfig::Lossless(vp8l) => {
@@ -620,12 +879,14 @@ impl WebpEncoderConfig {
                     || custom.filter_strength.is_some()
                     || custom.filter_sharpness.is_some()
                     || custom.segments.is_some()
+                    || custom.target_psnr().is_some()
+                    || custom.alpha_effort.is_some()
                     || sharp_yuv.is_some()
                 {
                     inapplicable(
                         policy,
                         adjustments,
-                        "preset, SNS, loop filter, segments and SharpYUV require VP8",
+                        "preset, SNS, loop filter, segments, target_psnr, alpha_effort and SharpYUV require VP8",
                     )?;
                 }
                 if let Some(value) = custom.near_lossless {
@@ -736,7 +997,8 @@ impl WebpEncoderConfig {
         requested: Option<&EncodeParams>,
         mut adjustments: Vec<ResolutionAdjustment>,
     ) -> OperatingPoint {
-        let mut inner = self.resolve_inner(image);
+        let (mut inner, resolved_archival) =
+            resolve_effort(self.decode_config(), self.deferred_effort(), image);
         let tier = self
             .decode_request
             .unwrap_or(DecodeComplexity::Unconstrained);
@@ -748,7 +1010,8 @@ impl WebpEncoderConfig {
         let method = i32::from(inner.get_method());
         let effective_effort = match self.effort_request {
             Some(Effort::Fixed(level)) if level > 1.0 => Effort::ARCHIVAL,
-            Some(Effort::Fixed(_) | Effort::Adaptive(_)) => {
+            Some(Effort::Work(_)) if resolved_archival => Effort::ARCHIVAL,
+            Some(Effort::Fixed(_) | Effort::Adaptive(_) | Effort::Work(_)) => {
                 Effort::Fixed(Effort::normalize_from_range(method, METHOD_RANGE))
             }
             _ => Effort::CodecSpecific(method),
@@ -848,9 +1111,12 @@ fn inapplicable(
 fn resolved_custom(inner: &EncoderConfig) -> WebpCustomParams {
     let params = inner.to_params();
     let mut custom = WebpCustomParams::new()
+        .with_lossless(!params.use_lossy)
         .with_method(params.method)
         .with_native_quality(params.lossy_quality);
-    custom.replay = true;
+    if params.target_size > 0 {
+        custom.target_size = Some(params.target_size);
+    }
     match inner {
         EncoderConfig::Lossy(vp8) => {
             custom.preset = vp8.preset;
@@ -858,13 +1124,19 @@ fn resolved_custom(inner: &EncoderConfig) -> WebpCustomParams {
             custom.filter_strength = vp8.filter_strength;
             custom.filter_sharpness = vp8.filter_sharpness;
             custom.segments = vp8.segments;
+            custom.alpha_effort = vp8.alpha_effort;
+            if vp8.target_psnr > 0.0 {
+                custom.target_psnr_bits = Some(canon_f32_bits(vp8.target_psnr));
+            }
             #[cfg(feature = "__expert")]
             {
-                custom.sharp_yuv = match vp8.sharp_yuv {
-                    None => Some(false),
-                    Some(config) if config == Default::default() => Some(true),
-                    Some(_) => None,
-                };
+                custom.sharp_yuv = Some(match vp8.sharp_yuv {
+                    None => CustomSharpYuv::Off,
+                    Some(config) if config == zenyuv::SharpYuvConfig::default() => {
+                        CustomSharpYuv::On
+                    }
+                    Some(config) => CustomSharpYuv::from_setting(SharpYuvSetting::Custom(config)),
+                });
             }
         }
         EncoderConfig::Lossless(_) => {
@@ -914,15 +1186,14 @@ fn resolve_offered_preset(inner: &mut EncoderConfig, image: &ImageCharacteristic
 #[cfg(not(feature = "analyzer"))]
 fn resolve_offered_preset(_: &mut EncoderConfig, _: &ImageCharacteristics) {}
 
-// Reference: five CID22 photos and five synthetic graphics at 512²,
-// native method 4, qualities 50/75/90, using baseline 4:2:0 JPEG as
-// the reference. Coarse CPU-cost hints, with segmentation-off's
-// extra entropy work included in the measurement.
+// Single-core RGB8 decode cost relative to baseline 4:2:0 JPEG (1.0).
+// Measured 2026-12-10 via interleaved zenbench on zenwebp 0.5.0 vs zenjpeg
+// baseline 4:2:0 across 5 CID22-512 photos and 5 gb82-sc graphics (q75 m4).
 fn decode_cost(params: &crate::encoder::EncoderParams, class: Option<ContentClass>) -> f32 {
     let (normal, fast, fastest, lossless) = match class {
-        Some(ContentClass::Photo) => (3.4, 3.2, 3.2, 3.5),
-        Some(ContentClass::Graphic | ContentClass::Text) => (1.7, 1.5, 1.6, 0.4),
-        _ => (2.4, 2.2, 2.3, 1.2),
+        Some(ContentClass::Photo) => (3.0, 2.7, 2.7, 4.6),
+        Some(ContentClass::Graphic | ContentClass::Text) => (1.9, 1.7, 1.8, 1.8),
+        _ => (2.5, 2.2, 2.2, 3.2),
     };
     if !params.use_lossy {
         lossless
@@ -935,16 +1206,37 @@ fn decode_cost(params: &crate::encoder::EncoderParams, class: Option<ContentClas
     }
 }
 
+// Relative file-size multiplier anchored at 1.0 = method 4 default tools in
+// the active coding mode (VP8 m4 default or VP8L m4 q75).
+// Measured 2026-12-10 across 15 CID22-512 photos and 10 gb82-sc graphics
+// (q50/75/90 for VP8, q75 + archival m6 q100 for VP8L).
 fn relative_file_size(
     params: &crate::encoder::EncoderParams,
     class: Option<ContentClass>,
 ) -> Option<f32> {
-    if params.method != 4 {
-        return None;
-    }
+    let m = usize::from(params.method.min(6));
     if !params.use_lossy {
-        return (params.lossy_quality == 75 && params.near_lossless == 100 && !params.exact)
-            .then_some(1.0);
+        if params.near_lossless != 100 || params.exact || params.target_size != 0 {
+            return None;
+        }
+        if params.method == 6 && params.lossy_quality == 100 {
+            return Some(match class {
+                Some(ContentClass::Photo) => 0.975,
+                Some(ContentClass::Graphic | ContentClass::Text) => 0.935,
+                _ => 0.96,
+            });
+        }
+        if params.lossy_quality != 75 {
+            return None;
+        }
+        const VP8L_PHOTO: [f32; 7] = [1.12, 1.04, 1.02, 1.00, 1.00, 0.99, 0.99];
+        const VP8L_GRAPHIC: [f32; 7] = [1.12, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00];
+        const VP8L_MIXED: [f32; 7] = [1.12, 1.03, 1.01, 1.00, 1.00, 0.99, 0.99];
+        return Some(match class {
+            Some(ContentClass::Photo) => VP8L_PHOTO[m],
+            Some(ContentClass::Graphic | ContentClass::Text) => VP8L_GRAPHIC[m],
+            _ => VP8L_MIXED[m],
+        });
     }
     if params.preset != Preset::Default
         || params.sns_strength != 50
@@ -959,17 +1251,25 @@ fn relative_file_size(
         || params.multi_pass_stats
         || params.cost_model != crate::CostModel::ZenwebpDefault
         || params.segment_quant_overrides.is_some()
-        || !(50..=90).contains(&params.lossy_quality)
     {
         return None;
     }
-    match (params.filter_strength, params.num_segments) {
-        (60 | 0, 4) => Some(1.0),
-        (0, 1) => Some(match class {
+    const VP8_PHOTO: [f32; 7] = [1.15, 1.15, 1.04, 1.00, 1.00, 0.98, 0.96];
+    const VP8_GRAPHIC: [f32; 7] = [1.14, 1.14, 1.04, 1.00, 1.00, 0.98, 0.97];
+    const VP8_MIXED: [f32; 7] = [1.15, 1.15, 1.04, 1.00, 1.00, 0.98, 0.965];
+    let method_mult = match class {
+        Some(ContentClass::Photo) => VP8_PHOTO[m],
+        Some(ContentClass::Graphic | ContentClass::Text) => VP8_GRAPHIC[m],
+        _ => VP8_MIXED[m],
+    };
+    let tool_mult = match (params.filter_strength, params.num_segments) {
+        (60 | 0, 4) => 1.0,
+        (0, 1) => match class {
             Some(ContentClass::Photo) => 1.03,
             Some(ContentClass::Graphic | ContentClass::Text) => 1.07,
             _ => 1.05,
-        }),
-        _ => None,
-    }
+        },
+        _ => return None,
+    };
+    Some(method_mult * tool_mult)
 }

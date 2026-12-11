@@ -11,9 +11,9 @@
 #
 #   pub modules                                33
 #   pub types (struct/enum/trait/alias)        77
-#   pub consts/statics                         75
+#   pub consts/statics                         77
 #   free functions                            171
-#   inherent methods                          243
+#   inherent methods                          245
 #   struct fields                             289
 #   enum variants                             100
 #   re-exports                                  5
@@ -21,7 +21,7 @@
 #   auto-trait-complete types                  32
 #
 # per-module pub lines:
-#   (root)                           70
+#   (root)                           72
 #   __expert                          5
 #   __test_helpers                   32
 #   common                           65
@@ -31,9 +31,9 @@
 #   heuristics                        2
 #   mux                               7
 #   sweep                           100
-#   zencodec                          5
+#   zencodec                          7
 
-## items (883 lines)
+## items (887 lines)
 
 #[non_exhaustive] pub enum SharpYuvSetting [also: encoder, encoder::config]
 #[non_exhaustive] pub enum encoder::cost::ImageContentType [also: encoder::cost::classifier]
@@ -52,6 +52,8 @@ pub const fn encoder::quantize::quantization_bias(u32) -> u32
 pub const fn encoder::vp8l::transforms::PredictorMode::all() -> [encoder::vp8l::transforms::PredictorMode; 14]
 pub const fn encoder::vp8l::transforms::PredictorMode::from_u8(u8) -> Self
 pub const fn zencodec::WebpCustomParams::sharp_yuv(&self) -> core::option::Option<bool>
+pub const fn zencodec::WebpCustomParams::sharp_yuv_setting(&self) -> core::option::Option<SharpYuvSetting>
+pub const fn zencodec::WebpCustomParams::sharp_yuv_setting(&self) -> core::option::Option<encoder::config::SharpYuvSetting>
 pub const __test_helpers::CHROMA_BLOCK_SIZE: usize
 pub const __test_helpers::CHROMA_STRIDE: usize
 pub const __test_helpers::LUMA_BLOCK_SIZE: usize
@@ -460,6 +462,8 @@ pub fn sweep::lossy_probe_by_label(&str) -> core::option::Option<sweep::NamedLos
 pub fn sweep::variant_from_cell_id(&str) -> core::result::Result<sweep::SweepVariant, alloc::string::String>
 pub fn zencodec::WebpCustomParams::assert_fields_are_eq(&self)
 pub fn zencodec::WebpCustomParams::with_sharp_yuv(self, bool) -> Self
+pub fn zencodec::WebpCustomParams::with_sharp_yuv_setting(self, SharpYuvSetting) -> Self
+pub fn zencodec::WebpCustomParams::with_sharp_yuv_setting(self, encoder::config::SharpYuvSetting) -> Self
 pub fn zencodec::WebpEncoderConfig::inner(&self) -> &encoder::config::EncoderConfig
 pub fn zencodec::WebpEncoderConfig::inner_mut(&mut self) -> &mut encoder::config::EncoderConfig
 pub fn zencodec::WebpEncoderConfig::with_sharp_yuv(self, bool) -> Self

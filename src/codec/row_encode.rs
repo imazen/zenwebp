@@ -670,9 +670,9 @@ impl zencodec::encode::RowEncoder for WebpRowEncoder {
                     descriptor: desc.clone(),
                 });
             } else {
-                let resolved_inner = operating_point::resolve_adaptive(
+                let (resolved_inner, _) = operating_point::resolve_effort(
                     self.encoder.inner_config.clone(),
-                    self.encoder.adaptive_effort,
+                    self.encoder.deferred_effort,
                     &ImageCharacteristics::new(w, h, desc.clone()),
                 );
                 if can_stream_lossy(&resolved_inner) {

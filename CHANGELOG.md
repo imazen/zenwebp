@@ -7,6 +7,47 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 
 ## [Unreleased]
 
+### Added
+
+- **`zencodec 0.2` calibrated `Effort::Work(WorkBudget)`:** Deterministic, cross-machine
+  `PerImage` and `PerMegapixel` work budgets (exact `u128` comparison) across VP8 `m0..=6`
+  and VP8L `m0..=6` + `Effort::ARCHIVAL`, wired through `OperatingPoint`, one-shot
+  `WebpEncoder`, `WebpRowEncoder`, and `WebpAnimationFrameEncoder` (`supports_work_budget() == true`).
+- **`Fidelity::zensim_a(s)` calibration:** Measured 51-image `ZENSIM_A_TO_Q` inverse curve
+  (`ZensimProfile::A`) mapping `LossyTarget::ApproxZensimA` monotonically onto VP8 quality.
+- **Extended `WebpCustomParams` controls:** Added `with_lossless(bool)` (enabling VP8L
+  `near_lossless < 100` from a lossy template without conflicting with `Fidelity::Lossless`),
+  `with_target_size(u32)`, `with_target_psnr(f32)` (canonicalized to preserve `Eq`),
+  `with_alpha_effort(u8)`, and `--features __expert` `with_sharp_yuv_setting(SharpYuvSetting)`
+  / `sharp_yuv_setting()` preserving custom `zenyuv::SharpYuvConfig` across replay.
+- **Full `DecodeParams` support (`prefer_streaming` & `crop_hint`):**
+  - `WebpDecoderConfig::with_prefer_streaming(bool)` / `prefers_streaming()` (default `Some(true)`),
+    controlling native strip streaming vs full-frame decode on `streaming_decoder()` and
+    `push_decoder()` with 0-bit identical output.
+  - `WebpDecodeJob::with_crop_hint(PixelRect)` honoring source-coordinate crops (applied
+    before EXIF orientation) across `output_info()` (`OutputInfo::crop_applied`), `decoder()`,
+    `push_decoder()`, and `streaming_decoder()`, with early macroblock-row termination on
+    static lossy VP8 decodes.
+- **`AnimationFrameEncoder::begin(...)` declaration & frame-count effort scaling:** Validates
+  canvas dimensions, pixel format, and optional `frame_count` upfront and factors declared
+  `frame_count` into `Effort::Adaptive` and `Effort::Work` so `WebpAnimationFrameEncoder`
+  matches `OperatingPoint` resolved with `ImageCharacteristics::with_frame_count(n)`.
+- **Full `OperatingPoint::relative_file_size()` & refreshed `decode_cost()`:** Expanded
+  `relative_file_size()` across all VP8 `m0..=6` × decode complexity tiers and VP8L `m0..=6`
+  + `ARCHIVAL`, and updated `decode_cost()` constants from interleaved `zenbench` measurements
+  on `0.5.0` vs baseline 4:2:0 JPEG (`1.0`).
+
+### Fixed
+
+- **`Fidelity::codec_quality(q)` native dial mapping:** Now sets WebP's native VP8 quality
+  dial directly (`0..=100`, matching `zencodec`'s `CodecSpecificQuality` contract and
+  reconciling cleanly with `WebpCustomParams::with_native_quality`) instead of remapping
+  through `calibrated_webp_quality(q)`. Explicit callers can continue using
+  `WebpEncoderConfig::with_calibrated_quality(q)`.
+- **`EncodeParams::prefer_streaming(false)`:** Now accepted cleanly with zero adjustments
+  (`WebpEncoderConfig::prefers_streaming() == Some(false)`), while `Some(true)` continues to
+  record advisory `ResolutionAdjustment::IgnoredUnsupported`.
+
 ### QUEUED BREAKING CHANGES
 
 <!-- Not yet landed. Batch into a future 0.x minor once approved. -->
