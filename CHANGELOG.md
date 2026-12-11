@@ -9,6 +9,21 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 
 ### Added
 
+- **Pluggable `zenpsy-api` perceptual targeting:** Added [`PsyTarget`], [`PsyEncodeResult`],
+  [`EncodeError::Metric`], `pub use zenpsy_api`, and `EncodeRequest::{encode_to_metric,
+  encode_to_preparable_metric, encode_to_prepared_metric}`. Works with any full-reference
+  `zenpsy_api::Metric`, `PrepareReference`, `PreparedReference`, or type-erased `DynMetric`,
+  supporting both `Direction::Higher` and `Direction::Lower` metrics, both VP8 continuous
+  quality (with hoisted YUV/analysis/ALPH and single reused decode buffer) and VP8L 6-band
+  `near_lossless` binary search, `max_bytes`, `strict`, and `how-far` cancellation/progress.
+- **VP8L `target_size` via 6-band `near_lossless` heuristic + binary search:** Lossless
+  configs with `target_size > 0` now search the 6 discrete VP8L `near_lossless` bands
+  (`[0, 20, 40, 60, 80, 100]`, up to the configured ceiling) using a bits-per-pixel initial
+  estimate, fast `m2` probes on `m4+` followed by a single exact-method final emit, and exact
+  container + metadata byte overhead subtraction.
+- **`how-far-really` protocol & cancellation-latency audit:** Added integration tests proving
+  zero `how-far` protocol incidents across VP8, SharpYUV, VP8L, `target_size`, `target_psnr`,
+  `PsyTarget`, decode, and `zencodec` adapters, and ≤ 20 ms cancellation latency on 1K inputs.
 - **`zencodec 0.2` calibrated `Effort::Work(WorkBudget)`:** Deterministic, cross-machine
   `PerImage` and `PerMegapixel` work budgets (exact `u128` comparison) across VP8 `m0..=6`
   and VP8L `m0..=6` + `Effort::ARCHIVAL`, wired through `OperatingPoint`, one-shot
@@ -37,8 +52,27 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
   + `ARCHIVAL`, and updated `decode_cost()` constants from interleaved `zenbench` measurements
   on `0.5.0` vs baseline 4:2:0 JPEG (`1.0`).
 
+### Changed
+
+- **Faster, accurate VP8 `target_size` and `target_psnr`:** Replaced the naive re-encoding
+  loop with a hoisted `PreparedLossyFrame` (computing RGB→YUV / SharpYUV, transparent
+  cleanup, and DCT + k-means segmentation once with zero YUV clones), fast `m2` coarse
+  warm-start on `m4..=6`, Illinois-damped safeguarded secant/bisection (`BracketedSearch`),
+  automatic partition-0 overflow retry, and exact container + pre-encoded `ALPH` + metadata
+  overhead subtraction (1.6×–4.0× faster on `m4`/`m6`, zero change to default-path speed,
+  RAM, or bitstream bytes).
+- **Smooth multi-pass progress & VP8L phase progress:** Multi-pass target searches now scale
+  sub-pass progress monotonically via `ScaledProgress` instead of hitting 100% on pass 1, and
+  VP8L encodes emit coarse phase progress (`5/35/70/99/100%`).
+
 ### Fixed
 
+- **Swallowed cancellation in multi-config VP8L (`m5`/`m6`) & preprocessing coverage:** Fixed
+  `encode_argb_multi_config` silently discarding `EncodeError::Cancelled` in its crunch loop,
+  and threaded cooperative `Stop` checks (zero overhead when `Unstoppable`) through VP8
+  RGB→YUV, SharpYUV, and DCT segment analysis.
+- **Stale doc comment on `WebpDecoderConfig::with_dithering_strength`:** Corrected `Default: 50`
+  to `Default: 0` (matching `DecodeConfig::default()`).
 - **`Fidelity::codec_quality(q)` native dial mapping:** Now sets WebP's native VP8 quality
   dial directly (`0..=100`, matching `zencodec`'s `CodecSpecificQuality` contract and
   reconciling cleanly with `WebpCustomParams::with_native_quality`) instead of remapping
