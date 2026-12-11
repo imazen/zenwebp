@@ -24,7 +24,8 @@ use super::types::{
 };
 
 use super::entropy::vp8l_bits_entropy;
-use crate::encoder::api::{EncodeError, EncodeResult};
+use crate::encoder::api::{EncodeError, EncodeProgress, EncodeResult, NoProgress};
+use crate::encoder::search::ScaledProgress;
 use enough::Stop;
 #[allow(unused_imports)]
 use whereat::at;
@@ -126,12 +127,25 @@ pub(crate) fn encode_vp8l_with_alloc(
 /// on little-endian) directly through the full VP8L pipeline with zero
 /// intermediate RGB/RGBA staging copy.
 pub(crate) fn encode_vp8l_argb(
+    argb: Vec<u32>,
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    config: &Vp8lConfig,
+    stop: &dyn enough::Stop,
+) -> EncodeResult<Vec<u8>> {
+    encode_vp8l_argb_with_progress(argb, width, height, has_alpha, config, stop, &NoProgress)
+}
+
+/// [`encode_vp8l_argb`] with coarse phase progress reporting (`5%..99%`).
+pub(crate) fn encode_vp8l_argb_with_progress(
     mut argb: Vec<u32>,
     width: u32,
     height: u32,
     has_alpha: bool,
     config: &Vp8lConfig,
     stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
 ) -> EncodeResult<Vec<u8>> {
     let stop = stop.may_stop().then_some(stop);
     if width == 0 || width > 16384 || height == 0 || height > 16384 {
@@ -156,7 +170,7 @@ pub(crate) fn encode_vp8l_argb(
         cleanup_transparent_argb(&mut argb);
     }
 
-    encode_argb(&mut argb, w, h, has_alpha, config, &stop)
+    encode_argb(&mut argb, w, h, has_alpha, config, &stop, progress)
 }
 
 /// Convert strided source rows of any supported [`crate::encoder::PixelLayout`]
@@ -684,6 +698,7 @@ pub(crate) fn encode_argb(
     has_alpha: bool,
     config: &Vp8lConfig,
     stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
 ) -> EncodeResult<Vec<u8>> {
     // may_stop collapses Unstoppable: checks below are a None-test.
     let stop = stop.may_stop().then_some(stop);
@@ -774,7 +789,12 @@ pub(crate) fn encode_argb(
         (configs, analysis.red_and_blue_always_zero)
     };
 
+    progress
+        .on_progress(5)
+        .map_err(|e| at!(EncodeError::from(e)))?;
+
     let result = if configs.len() == 1 {
+        let sub = ScaledProgress::new(progress, 5, 99);
         // Single config: encode in place (no clone needed)
         encode_argb_single_config(
             argb,
@@ -785,15 +805,20 @@ pub(crate) fn encode_argb(
             &configs[0],
             red_and_blue_always_zero,
             &stop,
+            &sub,
         )
     } else {
         // Multi-config: clone original pixels, try each config, keep smallest
         let original = argb.to_vec();
         let mut best_output: Option<Vec<u8>> = None;
+        let total_configs = configs.len();
 
-        for crunch_config in &configs {
+        for (idx, crunch_config) in configs.iter().enumerate() {
             stop.check().map_err(|e| at!(EncodeError::from(e)))?;
             argb.copy_from_slice(&original);
+            let start = 5u8 + ((idx * 94) / total_configs) as u8;
+            let end = (5u8 + (((idx + 1) * 94) / total_configs) as u8).min(99);
+            let sub = ScaledProgress::new(progress, start, end);
             match encode_argb_single_config(
                 argb,
                 width,
@@ -803,6 +828,7 @@ pub(crate) fn encode_argb(
                 crunch_config,
                 red_and_blue_always_zero,
                 &stop,
+                &sub,
             ) {
                 Ok(output) => {
                     let keep = match &best_output {
@@ -813,6 +839,7 @@ pub(crate) fn encode_argb(
                         best_output = Some(output);
                     }
                 }
+                Err(e) if matches!(e.error(), EncodeError::Cancelled(_)) => return Err(e),
                 Err(_) => {
                     // Skip configs that fail (e.g., palette mode on non-palette image)
                 }
@@ -850,6 +877,7 @@ fn encode_argb_single_config(
     crunch: &CrunchConfig,
     red_and_blue_always_zero: bool,
     stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
 ) -> EncodeResult<Vec<u8>> {
     // may_stop collapses Unstoppable: checks below are a None-test.
     let stop = stop.may_stop().then_some(stop);
@@ -1042,6 +1070,9 @@ fn encode_argb_single_config(
 
     // No more transforms
     writer.write_bit(false);
+    progress
+        .on_progress(35)
+        .map_err(|e| at!(EncodeError::from(e)))?;
 
     // Use packed buffer if palette bundling was applied
     let enc_argb: &[u32] = if let Some(ref buf) = packed_buf {
@@ -1102,6 +1133,10 @@ fn encode_argb_single_config(
         )
     }
     .map_err(|e| at!(EncodeError::from(e)))?;
+
+    progress
+        .on_progress(70)
+        .map_err(|e| at!(EncodeError::from(e)))?;
 
     let is_palette = palette_transform.is_some();
 
@@ -2443,6 +2478,7 @@ mod tests {
             &crunch,
             false,
             &enough::Unstoppable,
+            &NoProgress,
         );
         assert!(result.is_ok(), "PaletteAndSpatial encoding failed");
         let data = result.unwrap();
@@ -2486,6 +2522,7 @@ mod tests {
             &crunch_md,
             false,
             &enough::Unstoppable,
+            &NoProgress,
         )
         .unwrap();
 
@@ -2503,6 +2540,7 @@ mod tests {
             &crunch_lex,
             false,
             &enough::Unstoppable,
+            &NoProgress,
         )
         .unwrap();
 

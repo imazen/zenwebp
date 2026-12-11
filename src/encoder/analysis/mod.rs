@@ -434,6 +434,45 @@ pub(crate) fn analyze_image_with_hint_gate(
     quality: i32,
     collect_mode_hints: bool,
 ) -> AnalysisResult {
+    analyze_image_cancellable(
+        y_src,
+        u_src,
+        v_src,
+        width,
+        height,
+        y_stride,
+        uv_stride,
+        method,
+        sns_strength,
+        cost_model,
+        quality,
+        collect_mode_hints,
+        None,
+    )
+    .expect("infallible when stop is None")
+}
+
+/// Cancellable variant of [`analyze_image_with_hint_gate`].
+///
+/// When `stop` is `None` (the default `Unstoppable` fast path), zero
+/// cancellation checks run in the macroblock loop. When `Some(stop)`, polls
+/// every 16 macroblocks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_image_cancellable(
+    y_src: &[u8],
+    u_src: &[u8],
+    v_src: &[u8],
+    width: usize,
+    height: usize,
+    y_stride: usize,
+    uv_stride: usize,
+    method: u8,
+    sns_strength: u8,
+    cost_model: crate::encoder::api::CostModel,
+    quality: i32,
+    collect_mode_hints: bool,
+    stop: Option<&dyn enough::Stop>,
+) -> Result<AnalysisResult, enough::StopReason> {
     let mut it = AnalysisIterator::new(width, height);
     it.reset();
 
@@ -453,7 +492,15 @@ pub(crate) fn analyze_image_with_hint_gate(
         Vec::new()
     };
 
+    let mut mb_idx = 0usize;
     loop {
+        if let Some(s) = stop
+            && (mb_idx & 15) == 0
+        {
+            s.check()?;
+        }
+        mb_idx += 1;
+
         it.import(y_src, u_src, v_src, y_stride, uv_stride);
 
         if collect_mode_hints {
@@ -482,7 +529,7 @@ pub(crate) fn analyze_image_with_hint_gate(
         64 // MID_ALPHA default
     };
 
-    AnalysisResult {
+    Ok(AnalysisResult {
         mb_alphas,
         alpha_histogram,
         uv_alpha_avg,
@@ -496,7 +543,7 @@ pub(crate) fn analyze_image_with_hint_gate(
         } else {
             None
         },
-    }
+    })
 }
 
 #[cfg(feature = "analyzer")]

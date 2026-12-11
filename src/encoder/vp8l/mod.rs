@@ -28,7 +28,9 @@ mod types;
 pub use encode::encode_vp8l;
 #[allow(unused_imports)]
 pub(crate) use encode::encode_vp8l_with_alloc;
-pub(crate) use encode::{encode_vp8l_argb, write_layout_to_argb_rows};
+pub(crate) use encode::{
+    encode_vp8l_argb, encode_vp8l_argb_with_progress, write_layout_to_argb_rows,
+};
 pub use entropy::print_entropy_stats;
 pub use meta_huffman::print_clustering_stats;
 pub use types::{Vp8lConfig, Vp8lQuality};

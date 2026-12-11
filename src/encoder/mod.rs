@@ -41,12 +41,16 @@ pub mod cost;
 pub(crate) mod fast_math;
 /// Perceptual distortion model (CSF tables, psy-rd, psy-trellis)
 pub(crate) mod psy;
+/// Pluggable perceptual quality targeting via `zenpsy-api`.
+mod psy_target;
 /// Quantization matrix and coefficient quantization.
 #[doc(hidden)]
 pub mod quantize;
 /// Residual cost estimation (SIMD-optimized)
 mod residual_cost;
 pub(crate) mod resolved_state;
+/// Unified bracketed search solvers and progress scaling for target-mode encoding.
+pub(crate) mod search;
 /// Exact port of libwebp's SharpYUV RGB→YUV420 converter (#38).
 pub(crate) mod sharpyuv;
 /// Codec lookup tables.
@@ -78,6 +82,7 @@ pub(crate) use api::{alloc_failed_error, alpha_is_opaque, validate_frame_dimensi
 pub use config::{EncoderConfig, LosslessConfig, LossyConfig};
 #[cfg(feature = "__expert")]
 pub use config::{InternalParams, SharpYuvSetting};
+pub use psy_target::{PsyEncodeResult, PsyTarget};
 pub use validation::ValidationError;
 #[doc(hidden)]
 pub use vp8l::{Vp8lConfig, Vp8lQuality, encode_vp8l};
