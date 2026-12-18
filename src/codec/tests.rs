@@ -1709,6 +1709,18 @@ fn prepared_exif_reconciles_orientation_across_all_shapes() {
             zencodec::errors::InvalidKind::Parameters
         ))
     );
+    assert!(
+        err.contexts()
+            .any(|context| context.as_text() == Some("reconcile WebP EXIF orientation")),
+        "{}",
+        err.full_trace()
+    );
+    assert!(
+        err.contexts()
+            .any(|context| context.downcast_ref::<u8>() == Some(&Orientation::Rotate180.to_exif())),
+        "{}",
+        err.full_trace()
+    );
 }
 
 #[cfg(test)]
