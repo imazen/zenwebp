@@ -438,17 +438,29 @@ pub(crate) fn tdisto_4x4_fused_sse2(
     stride: usize,
     w: &[u16; 16],
 ) -> i32 {
+    tdisto_4x4_fused_strided_sse2(_token, a, stride, b, stride, w)
+}
+
+#[rite]
+pub(crate) fn tdisto_4x4_fused_strided_sse2(
+    _token: X64V3Token,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
     let zero = _mm_setzero_si128();
 
     // Load and combine inputs (4 bytes per row per block)
     let a0 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&a[0..4]).unwrap());
-    let a1 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&a[stride..][..4]).unwrap());
-    let a2 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&a[stride * 2..][..4]).unwrap());
-    let a3 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&a[stride * 3..][..4]).unwrap());
+    let a1 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&a[a_stride..][..4]).unwrap());
+    let a2 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&a[a_stride * 2..][..4]).unwrap());
+    let a3 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&a[a_stride * 3..][..4]).unwrap());
     let b0 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&b[0..4]).unwrap());
-    let b1 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&b[stride..][..4]).unwrap());
-    let b2 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&b[stride * 2..][..4]).unwrap());
-    let b3 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&b[stride * 3..][..4]).unwrap());
+    let b1 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&b[b_stride..][..4]).unwrap());
+    let b2 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&b[b_stride * 2..][..4]).unwrap());
+    let b3 = simd_mem::_mm_loadu_si32(<&[u8; 4]>::try_from(&b[b_stride * 3..][..4]).unwrap());
 
     // Combine A and B: [a0,a1,a2,a3, b0,b1,b2,b3] for each row
     let ab0 = _mm_unpacklo_epi32(a0, b0);

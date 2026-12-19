@@ -222,24 +222,36 @@ pub(crate) fn tdisto_4x4_fused_wasm(
     stride: usize,
     w: &[u16; 16],
 ) -> i32 {
+    tdisto_4x4_fused_strided_wasm(_token, a, stride, b, stride, w)
+}
+
+#[rite]
+pub(crate) fn tdisto_4x4_fused_strided_wasm(
+    _token: Wasm128Token,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
     // Load 4 bytes per row for both blocks, combined as [a0..a3, b0..b3] per row
-    let load_row = |off: usize| -> v128 {
+    let load_row = |off_a: usize, off_b: usize| -> v128 {
         i16x8(
-            a[off] as i16,
-            a[off + 1] as i16,
-            a[off + 2] as i16,
-            a[off + 3] as i16,
-            b[off] as i16,
-            b[off + 1] as i16,
-            b[off + 2] as i16,
-            b[off + 3] as i16,
+            a[off_a] as i16,
+            a[off_a + 1] as i16,
+            a[off_a + 2] as i16,
+            a[off_a + 3] as i16,
+            b[off_b] as i16,
+            b[off_b + 1] as i16,
+            b[off_b + 2] as i16,
+            b[off_b + 3] as i16,
         )
     };
 
-    let mut tmp0 = load_row(0);
-    let mut tmp1 = load_row(stride);
-    let mut tmp2 = load_row(stride * 2);
-    let mut tmp3 = load_row(stride * 3);
+    let mut tmp0 = load_row(0, 0);
+    let mut tmp1 = load_row(a_stride, b_stride);
+    let mut tmp2 = load_row(a_stride * 2, b_stride * 2);
+    let mut tmp3 = load_row(a_stride * 3, b_stride * 3);
 
     // Vertical Hadamard
     {

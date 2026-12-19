@@ -406,6 +406,248 @@ fn tdisto_8x8_sse2(_token: X64V3Token, a: &[u8], b: &[u8], stride: usize, w: &[u
     d
 }
 
+/// Compute spectral distortion between two 16x16 blocks with independent strides.
+#[inline]
+pub fn tdisto_16x16_strided(
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    incant!(
+        tdisto_16x16_strided_dispatch(a, a_stride, b, b_stride, w),
+        [v3, neon, wasm128, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn tdisto_16x16_strided_dispatch_v3(
+    _token: X64V3Token,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..4 {
+        for x in 0..4 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            d += crate::common::simd_sse::tdisto_4x4_fused_strided_sse2(
+                _token,
+                &a[a_off..],
+                a_stride,
+                &b[b_off..],
+                b_stride,
+                w,
+            );
+        }
+    }
+    d
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn tdisto_16x16_strided_dispatch_neon(
+    _token: NeonToken,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..4 {
+        for x in 0..4 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            d += crate::common::simd_neon::tdisto_4x4_fused_strided_inner(
+                _token,
+                &a[a_off..],
+                a_stride,
+                &b[b_off..],
+                b_stride,
+                w,
+            );
+        }
+    }
+    d
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn tdisto_16x16_strided_dispatch_wasm128(
+    _token: Wasm128Token,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..4 {
+        for x in 0..4 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            d += crate::common::simd_wasm::tdisto_4x4_fused_strided_wasm(
+                _token,
+                &a[a_off..],
+                a_stride,
+                &b[b_off..],
+                b_stride,
+                w,
+            );
+        }
+    }
+    d
+}
+
+#[inline(always)]
+fn tdisto_16x16_strided_dispatch_scalar(
+    _token: ScalarToken,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..4 {
+        for x in 0..4 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            let sum1 = t_transform(&a[a_off..], a_stride, w);
+            let sum2 = t_transform(&b[b_off..], b_stride, w);
+            d += (sum2 - sum1).abs() >> 5;
+        }
+    }
+    d
+}
+
+/// Compute spectral distortion between two 8x8 blocks with independent strides.
+#[inline]
+pub fn tdisto_8x8_strided(
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    incant!(
+        tdisto_8x8_strided_dispatch(a, a_stride, b, b_stride, w),
+        [v3, neon, wasm128, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn tdisto_8x8_strided_dispatch_v3(
+    _token: X64V3Token,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..2 {
+        for x in 0..2 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            d += crate::common::simd_sse::tdisto_4x4_fused_strided_sse2(
+                _token,
+                &a[a_off..],
+                a_stride,
+                &b[b_off..],
+                b_stride,
+                w,
+            );
+        }
+    }
+    d
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn tdisto_8x8_strided_dispatch_neon(
+    _token: NeonToken,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..2 {
+        for x in 0..2 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            d += crate::common::simd_neon::tdisto_4x4_fused_strided_inner(
+                _token,
+                &a[a_off..],
+                a_stride,
+                &b[b_off..],
+                b_stride,
+                w,
+            );
+        }
+    }
+    d
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn tdisto_8x8_strided_dispatch_wasm128(
+    _token: Wasm128Token,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..2 {
+        for x in 0..2 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            d += crate::common::simd_wasm::tdisto_4x4_fused_strided_wasm(
+                _token,
+                &a[a_off..],
+                a_stride,
+                &b[b_off..],
+                b_stride,
+                w,
+            );
+        }
+    }
+    d
+}
+
+#[inline(always)]
+fn tdisto_8x8_strided_dispatch_scalar(
+    _token: ScalarToken,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
+    let mut d = 0i32;
+    for y in 0..2 {
+        for x in 0..2 {
+            let a_off = y * 4 * a_stride + x * 4;
+            let b_off = y * 4 * b_stride + x * 4;
+            let sum1 = t_transform(&a[a_off..], a_stride, w);
+            let sum2 = t_transform(&b[b_off..], b_stride, w);
+            d += (sum2 - sum1).abs() >> 5;
+        }
+    }
+    d
+}
+
 //------------------------------------------------------------------------------
 // Flat source detection
 //
@@ -715,6 +957,18 @@ mod wasm_parity {
                 simd!(tdisto_16x16_dispatch)(t, &a, &b, stride, &w),
                 tdisto_16x16_dispatch_scalar(ScalarToken, &a, &b, stride, &w),
                 "tdisto_16x16 case {case}"
+            );
+            let b_stride = 17 + (rng(&mut s) % 16) as usize;
+            let b2: Vec<u8> = (0..b_stride * 16).map(|_| px(&mut s)).collect();
+            assert_eq!(
+                simd!(tdisto_16x16_strided_dispatch)(t, &a, stride, &b2, b_stride, &w),
+                tdisto_16x16_strided_dispatch_scalar(ScalarToken, &a, stride, &b2, b_stride, &w),
+                "tdisto_16x16_strided case {case}"
+            );
+            assert_eq!(
+                simd!(tdisto_8x8_strided_dispatch)(t, &a, stride, &b2, b_stride, &w),
+                tdisto_8x8_strided_dispatch_scalar(ScalarToken, &a, stride, &b2, b_stride, &w),
+                "tdisto_8x8_strided case {case}"
             );
             assert_eq!(
                 simd!(is_flat_source_16_impl)(t, &a, stride),

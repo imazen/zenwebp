@@ -14,7 +14,8 @@ pub mod stats;
 // Re-export from submodules
 pub use distortion::{
     FLATNESS_LIMIT_I4, FLATNESS_LIMIT_I16, FLATNESS_LIMIT_UV, FLATNESS_PENALTY, is_flat_coeffs,
-    is_flat_source_16, t_transform, tdisto_4x4, tdisto_8x8, tdisto_16x16,
+    is_flat_source_16, t_transform, tdisto_4x4, tdisto_8x8, tdisto_8x8_strided, tdisto_16x16,
+    tdisto_16x16_strided,
 };
 pub use lambda::{
     DEFAULT_SNS_STRENGTH, LAMBDA_I4, LAMBDA_I16, LAMBDA_UV, calc_i4_penalty, calc_lambda_i4,

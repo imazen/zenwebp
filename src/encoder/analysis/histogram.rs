@@ -245,11 +245,10 @@ fn collect_histogram_with_offset_scalar(
     DctHistogram::from_distribution(&distribution)
 }
 
-/// SIMD histogram collection using ftransform2 for paired-block DCT.
-///
-/// Processes blocks in pairs (adjacent scan offsets differ by 4), using
-/// ftransform2_sse2 for double-block DCT. The DCT is the expensive part;
-/// histogram scatter is scalar since bin indices are data-dependent.
+/// SIMD histogram collection using ftransform2 for paired-block DCT and AVX2
+/// bin computation (`abs >> 3`, clamped to `MAX_COEFF_THRESH`, matching
+/// libwebp's `CollectHistogram_SSE41` without scalar abs/shift/clamp).
+#[cfg(target_arch = "x86_64")]
 #[archmage::arcane]
 fn collect_histogram_with_offset_sse2(
     _token: archmage::X64V3Token,
@@ -260,7 +259,11 @@ fn collect_histogram_with_offset_sse2(
     start_block: usize,
     end_block: usize,
 ) -> DctHistogram {
+    use archmage::intrinsics::x86_64 as simd_mem;
+    use core::arch::x86_64::*;
+
     let mut distribution = [0u32; MAX_COEFF_THRESH + 1];
+    let max_thresh = _mm256_set1_epi16(MAX_COEFF_THRESH as i16);
 
     // Process blocks in pairs using ftransform2
     let mut j = start_block;
@@ -280,10 +283,21 @@ fn collect_histogram_with_offset_sse2(
             &mut dct_out,
         );
 
-        // Scatter to histogram: abs >> 3, clamp to MAX_COEFF_THRESH
-        for &coeff in &dct_out {
-            let v = (coeff.unsigned_abs() >> 3) as usize;
-            distribution[v.min(MAX_COEFF_THRESH)] += 1;
+        // Compute all 32 clamped bin indices in 2 AVX2 vectors (6 instructions):
+        // bin = min(|coeff| >> 3, MAX_COEFF_THRESH). DCT coeffs are bounded by
+        // +-2040, so _mm256_abs_epi16 never overflows i16.
+        let (lo, hi) = dct_out.split_at(16);
+        let v0 = simd_mem::_mm256_loadu_si256(<&[i16; 16]>::try_from(lo).unwrap());
+        let v1 = simd_mem::_mm256_loadu_si256(<&[i16; 16]>::try_from(hi).unwrap());
+        let b0 = _mm256_min_epi16(_mm256_srai_epi16::<3>(_mm256_abs_epi16(v0)), max_thresh);
+        let b1 = _mm256_min_epi16(_mm256_srai_epi16::<3>(_mm256_abs_epi16(v1)), max_thresh);
+        let mut bins = [0i16; 32];
+        let (blo, bhi) = bins.split_at_mut(16);
+        simd_mem::_mm256_storeu_si256(<&mut [i16; 16]>::try_from(blo).unwrap(), b0);
+        simd_mem::_mm256_storeu_si256(<&mut [i16; 16]>::try_from(bhi).unwrap(), b1);
+
+        for &b in &bins {
+            distribution[(b as usize) & MAX_COEFF_THRESH] += 1;
         }
 
         j += 2;
@@ -306,7 +320,9 @@ fn collect_histogram_with_offset_sse2(
     DctHistogram::from_distribution(&distribution)
 }
 
-/// NEON histogram collection using ftransform2 for paired-block DCT.
+/// NEON histogram collection using ftransform2 for paired-block DCT and NEON
+/// bin computation (`abs >> 3`, clamped to `MAX_COEFF_THRESH`).
+#[cfg(target_arch = "aarch64")]
 #[archmage::arcane]
 fn collect_histogram_with_offset_neon(
     _token: archmage::NeonToken,
@@ -317,7 +333,11 @@ fn collect_histogram_with_offset_neon(
     start_block: usize,
     end_block: usize,
 ) -> DctHistogram {
+    use archmage::intrinsics::aarch64 as simd_mem;
+    use core::arch::aarch64::*;
+
     let mut distribution = [0u32; MAX_COEFF_THRESH + 1];
+    let max_thresh = vdupq_n_s32(MAX_COEFF_THRESH as i32);
 
     let mut j = start_block;
     while j + 1 < end_block {
@@ -335,10 +355,15 @@ fn collect_histogram_with_offset_neon(
             &mut dct_out,
         );
 
+        let mut bins = [0i32; 4];
         for blk in &dct_out {
-            for &coeff in blk {
-                let v = ((coeff.unsigned_abs() >> 3) as usize).min(MAX_COEFF_THRESH);
-                distribution[v] += 1;
+            for chunk in blk.chunks_exact(4) {
+                let v = simd_mem::vld1q_s32(<&[i32; 4]>::try_from(chunk).unwrap());
+                let b = vminq_s32(vshrq_n_s32::<3>(vabsq_s32(v)), max_thresh);
+                simd_mem::vst1q_s32(&mut bins, b);
+                for &idx in &bins {
+                    distribution[(idx as usize) & MAX_COEFF_THRESH] += 1;
+                }
             }
         }
 
@@ -359,4 +384,39 @@ fn collect_histogram_with_offset_neon(
     }
 
     DctHistogram::from_distribution(&distribution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_histogram_simd_matches_scalar() {
+        let mut s = 0x1357_9bdf_2468_ace0_u64;
+        let mut next = || -> u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut src = [0u8; 20 * BPS];
+        let mut pred = [0u8; 20 * BPS];
+        for case in 0..100 {
+            let spread = [1u64, 16, 64, 256][case % 4];
+            for p in &mut src {
+                *p = (next() % spread) as u8;
+            }
+            for p in &mut pred {
+                *p = (next() % spread) as u8;
+            }
+            let h_disp = collect_histogram_with_offset(&src, 0, &pred, 0, 0, 16);
+            let h_scal = collect_histogram_with_offset_scalar(&src, 0, &pred, 0, 0, 16);
+            assert_eq!(h_disp.max_value, h_scal.max_value, "max_value case {case}");
+            assert_eq!(
+                h_disp.last_non_zero, h_scal.last_non_zero,
+                "last_non_zero case {case}"
+            );
+            assert_eq!(h_disp.get_alpha(), h_scal.get_alpha(), "alpha case {case}");
+        }
+    }
 }
