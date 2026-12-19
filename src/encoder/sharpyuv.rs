@@ -24,6 +24,14 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use archmage::prelude::*;
+
+#[cfg(target_arch = "aarch64")]
+use archmage::intrinsics::aarch64 as simd_mem;
+#[cfg(target_arch = "x86")]
+use archmage::intrinsics::x86 as simd_mem;
+#[cfg(target_arch = "x86_64")]
+use archmage::intrinsics::x86_64 as simd_mem;
 
 /// libwebp `kNumIterations`.
 const K_NUM_ITERATIONS: usize = 4;
@@ -318,32 +326,331 @@ fn filter2(a: i32, b: i32, w0: i32) -> u16 {
 //------------------------------------------------------------------------------
 // DSP kernels (sharpyuv_dsp.c, C reference — bit-equal to the SSE2 build).
 
-/// `SharpYuvUpdateY_C`: move the current luma toward the target, returning
+/// `SharpYuvUpdateY`: move the current luma toward the target, returning
 /// the summed absolute luma error BEFORE the update.
 fn sharp_yuv_update_y(target: &[u16], cur: &[u16], dst: &mut [u16], len: usize) -> u64 {
-    let mut diff: u64 = 0;
-    for i in 0..len {
-        let diff_y = i32::from(target[i]) - i32::from(cur[i]);
-        let new_y = i32::from(dst[i]) + diff_y;
-        dst[i] = clip_bit_depth(new_y);
+    incant!(
+        sharp_yuv_update_y_impl(&target[..len], &cur[..len], &mut dst[..len]),
+        [v3, neon, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn sharp_yuv_update_y_impl_v3(
+    _token: X64V3Token,
+    target: &[u16],
+    cur: &[u16],
+    dst: &mut [u16],
+) -> u64 {
+    let zero = _mm256_setzero_si256();
+    let max_y = _mm256_set1_epi16(MAX_Y as i16);
+    let ones = _mm256_set1_epi16(1);
+    let mut sum32 = _mm256_setzero_si256();
+
+    let (t_chunks, t_rem) = target.as_chunks::<16>();
+    let (c_chunks, c_rem) = cur.as_chunks::<16>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<16>();
+
+    for ((tc, cc), dc) in t_chunks
+        .iter()
+        .zip(c_chunks.iter())
+        .zip(d_chunks.iter_mut())
+    {
+        let vt = simd_mem::_mm256_loadu_si256(tc);
+        let vc = simd_mem::_mm256_loadu_si256(cc);
+        let vd = simd_mem::_mm256_loadu_si256(dc);
+        let diff_y = _mm256_sub_epi16(vt, vc);
+        let new_y = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(vd, diff_y), zero), max_y);
+        simd_mem::_mm256_storeu_si256(dc, new_y);
+        let abs_diff = _mm256_abs_epi16(diff_y);
+        sum32 = _mm256_add_epi32(sum32, _mm256_madd_epi16(abs_diff, ones));
+    }
+
+    let sum_lo = _mm256_castsi256_si128(sum32);
+    let sum_hi = _mm256_extracti128_si256::<1>(sum32);
+    let s4 = _mm_add_epi32(sum_lo, sum_hi);
+    let s2 = _mm_add_epi32(s4, _mm_srli_si128::<8>(s4));
+    let s1 = _mm_add_epi32(s2, _mm_srli_si128::<4>(s2));
+    let mut diff = u64::from(_mm_cvtsi128_si32(s1) as u32);
+
+    for ((&t, &c), d) in t_rem.iter().zip(c_rem.iter()).zip(d_rem.iter_mut()) {
+        let diff_y = i32::from(t) - i32::from(c);
+        *d = clip_bit_depth(i32::from(*d) + diff_y);
         diff += u64::from(diff_y.unsigned_abs());
     }
     diff
 }
 
-/// `SharpYuvUpdateRGB_C`: move the chroma deltas toward the target.
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn sharp_yuv_update_y_impl_neon(
+    _token: NeonToken,
+    target: &[u16],
+    cur: &[u16],
+    dst: &mut [u16],
+) -> u64 {
+    let zero = vdupq_n_s16(0);
+    let max_y = vdupq_n_s16(MAX_Y as i16);
+    let mut sum32 = vdupq_n_u32(0);
+
+    let (t_chunks, t_rem) = target.as_chunks::<8>();
+    let (c_chunks, c_rem) = cur.as_chunks::<8>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+
+    for ((tc, cc), dc) in t_chunks
+        .iter()
+        .zip(c_chunks.iter())
+        .zip(d_chunks.iter_mut())
+    {
+        let vt = vreinterpretq_s16_u16(simd_mem::vld1q_u16(tc));
+        let vc = vreinterpretq_s16_u16(simd_mem::vld1q_u16(cc));
+        let vd = vreinterpretq_s16_u16(simd_mem::vld1q_u16(dc));
+        let diff_y = vsubq_s16(vt, vc);
+        let new_y = vminq_s16(vmaxq_s16(vaddq_s16(vd, diff_y), zero), max_y);
+        simd_mem::vst1q_u16(dc, vreinterpretq_u16_s16(new_y));
+        let abs_diff = vreinterpretq_u16_s16(vabsq_s16(diff_y));
+        sum32 = vpadalq_u16(sum32, abs_diff);
+    }
+
+    let mut diff = u64::from(vaddvq_u32(sum32));
+    for ((&t, &c), d) in t_rem.iter().zip(c_rem.iter()).zip(d_rem.iter_mut()) {
+        let diff_y = i32::from(t) - i32::from(c);
+        *d = clip_bit_depth(i32::from(*d) + diff_y);
+        diff += u64::from(diff_y.unsigned_abs());
+    }
+    diff
+}
+
+fn sharp_yuv_update_y_impl_scalar(
+    _token: ScalarToken,
+    target: &[u16],
+    cur: &[u16],
+    dst: &mut [u16],
+) -> u64 {
+    let mut diff: u64 = 0;
+    for ((&t, &c), d) in target.iter().zip(cur.iter()).zip(dst.iter_mut()) {
+        let diff_y = i32::from(t) - i32::from(c);
+        *d = clip_bit_depth(i32::from(*d) + diff_y);
+        diff += u64::from(diff_y.unsigned_abs());
+    }
+    diff
+}
+
+/// `SharpYuvUpdateRGB`: move the chroma deltas toward the target with
+/// saturating i16 clamp (libwebp 81fddbc06 `SharpYuvClipS16`).
 fn sharp_yuv_update_rgb(target: &[i16], cur: &[i16], dst: &mut [i16], len: usize) {
-    for i in 0..len {
-        let diff_uv = i32::from(target[i]) - i32::from(cur[i]);
-        dst[i] = (i32::from(dst[i]) + diff_uv) as i16;
+    incant!(
+        sharp_yuv_update_rgb_impl(&target[..len], &cur[..len], &mut dst[..len]),
+        [v3, neon, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn sharp_yuv_update_rgb_impl_v3(_token: X64V3Token, target: &[i16], cur: &[i16], dst: &mut [i16]) {
+    let (t_chunks, t_rem) = target.as_chunks::<16>();
+    let (c_chunks, c_rem) = cur.as_chunks::<16>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<16>();
+
+    for ((tc, cc), dc) in t_chunks
+        .iter()
+        .zip(c_chunks.iter())
+        .zip(d_chunks.iter_mut())
+    {
+        let vt = simd_mem::_mm256_loadu_si256(tc);
+        let vc = simd_mem::_mm256_loadu_si256(cc);
+        let vd = simd_mem::_mm256_loadu_si256(dc);
+        let diff_uv = _mm256_sub_epi16(vt, vc);
+        simd_mem::_mm256_storeu_si256(dc, _mm256_adds_epi16(vd, diff_uv));
+    }
+    for ((&t, &c), d) in t_rem.iter().zip(c_rem.iter()).zip(d_rem.iter_mut()) {
+        let diff_uv = i32::from(t) - i32::from(c);
+        *d = (i32::from(*d) + diff_uv).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
     }
 }
 
-/// `SharpYuvFilterRow_C`: 9-3-3-1 upsampling of the chroma delta rows A
-/// (current) and B (neighbor), added to the luma plane and clipped. This is
-/// the same filter the decoder's fancy upsampler applies, which is the whole
-/// point: the optimization loop sees exactly what the decoder will produce.
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn sharp_yuv_update_rgb_impl_neon(_token: NeonToken, target: &[i16], cur: &[i16], dst: &mut [i16]) {
+    let (t_chunks, t_rem) = target.as_chunks::<8>();
+    let (c_chunks, c_rem) = cur.as_chunks::<8>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+
+    for ((tc, cc), dc) in t_chunks
+        .iter()
+        .zip(c_chunks.iter())
+        .zip(d_chunks.iter_mut())
+    {
+        let vt = simd_mem::vld1q_s16(tc);
+        let vc = simd_mem::vld1q_s16(cc);
+        let vd = simd_mem::vld1q_s16(dc);
+        let diff_uv = vsubq_s16(vt, vc);
+        simd_mem::vst1q_s16(dc, vqaddq_s16(vd, diff_uv));
+    }
+    for ((&t, &c), d) in t_rem.iter().zip(c_rem.iter()).zip(d_rem.iter_mut()) {
+        let diff_uv = i32::from(t) - i32::from(c);
+        *d = (i32::from(*d) + diff_uv).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    }
+}
+
+fn sharp_yuv_update_rgb_impl_scalar(
+    _token: ScalarToken,
+    target: &[i16],
+    cur: &[i16],
+    dst: &mut [i16],
+) {
+    for ((&t, &c), d) in target.iter().zip(cur.iter()).zip(dst.iter_mut()) {
+        let diff_uv = i32::from(t) - i32::from(c);
+        *d = (i32::from(*d) + diff_uv).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    }
+}
+
+/// `SharpYuvFilterRow`: 9-3-3-1 upsampling of the chroma delta rows A
+/// (current) and B (neighbor), added to the luma plane and clipped.
+/// On AVX2 uses libwebp 81fddbc06's in-lane 256-bit `SharpYuvFilterRow32_AVX2`
+/// (zero cross-lane permute, exact 32-bit intermediate precision).
 fn sharp_yuv_filter_row(a: &[i16], b: &[i16], len: usize, best_y: &[u16], out: &mut [u16]) {
+    incant!(
+        sharp_yuv_filter_row_impl(a, b, len, best_y, out),
+        [v3, neon, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn sharp_yuv_filter_row_impl_v3(
+    _token: X64V3Token,
+    a: &[i16],
+    b: &[i16],
+    len: usize,
+    best_y: &[u16],
+    out: &mut [u16],
+) {
+    let k_cst8 = _mm256_set1_epi32(8);
+    let zero = _mm256_setzero_si256();
+    let max_y = _mm256_set1_epi16(MAX_Y as i16);
+    let mut i = 0usize;
+
+    while i + 8 <= len {
+        let a0 = _mm256_cvtepi16_epi32(simd_mem::_mm_loadu_si128(
+            a[i..].first_chunk::<8>().unwrap(),
+        ));
+        let a1 = _mm256_cvtepi16_epi32(simd_mem::_mm_loadu_si128(
+            a[i + 1..].first_chunk::<8>().unwrap(),
+        ));
+        let b0 = _mm256_cvtepi16_epi32(simd_mem::_mm_loadu_si128(
+            b[i..].first_chunk::<8>().unwrap(),
+        ));
+        let b1 = _mm256_cvtepi16_epi32(simd_mem::_mm_loadu_si128(
+            b[i + 1..].first_chunk::<8>().unwrap(),
+        ));
+
+        // e0 = (9*a0 + 3*a1 + 3*b0 + b1 + 8) >> 4
+        // e1 = (9*a1 + 3*a0 + 3*b1 + b0 + 8) >> 4
+        let a1_b0 = _mm256_add_epi32(a1, b0);
+        let a0_b1 = _mm256_add_epi32(a0, b1);
+        let t0 = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_slli_epi32::<3>(a0), a0_b1),
+            _mm256_add_epi32(a1_b0, _mm256_slli_epi32::<1>(a1_b0)),
+        );
+        let t1 = _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_slli_epi32::<3>(a1), a1_b0),
+            _mm256_add_epi32(a0_b1, _mm256_slli_epi32::<1>(a0_b1)),
+        );
+        let e0 = _mm256_srai_epi32::<4>(_mm256_add_epi32(t0, k_cst8));
+        let e1 = _mm256_srai_epi32::<4>(_mm256_add_epi32(t1, k_cst8));
+
+        // unpacklo/hi and packs all operate in-lane, so the 16 packed int16
+        // outputs are already in sequential order without a cross-lane permute.
+        let out16 =
+            _mm256_packs_epi32(_mm256_unpacklo_epi32(e0, e1), _mm256_unpackhi_epi32(e0, e1));
+        let g = simd_mem::_mm256_loadu_si256(best_y[2 * i..].first_chunk::<16>().unwrap());
+        let sum = _mm256_adds_epi16(g, out16);
+        let clipped = _mm256_min_epi16(_mm256_max_epi16(sum, zero), max_y);
+        simd_mem::_mm256_storeu_si256(out[2 * i..].first_chunk_mut::<16>().unwrap(), clipped);
+        i += 8;
+    }
+
+    for j in i..len {
+        let a0 = i32::from(a[j]);
+        let a1 = i32::from(a[j + 1]);
+        let b0 = i32::from(b[j]);
+        let b1 = i32::from(b[j + 1]);
+        let v0 = (a0 * 9 + a1 * 3 + b0 * 3 + b1 + 8) >> 4;
+        let v1 = (a1 * 9 + a0 * 3 + b1 * 3 + b0 + 8) >> 4;
+        out[2 * j] = clip_bit_depth(i32::from(best_y[2 * j]) + v0);
+        out[2 * j + 1] = clip_bit_depth(i32::from(best_y[2 * j + 1]) + v1);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn sharp_yuv_filter_row_impl_neon(
+    _token: NeonToken,
+    a: &[i16],
+    b: &[i16],
+    len: usize,
+    best_y: &[u16],
+    out: &mut [u16],
+) {
+    let k_cst8 = vdupq_n_s32(8);
+    let zero = vdupq_n_s16(0);
+    let max_y = vdupq_n_s16(MAX_Y as i16);
+    let mut i = 0usize;
+
+    while i + 4 <= len {
+        let a0 = vmovl_s16(simd_mem::vld1_s16(a[i..].first_chunk::<4>().unwrap()));
+        let a1 = vmovl_s16(simd_mem::vld1_s16(a[i + 1..].first_chunk::<4>().unwrap()));
+        let b0 = vmovl_s16(simd_mem::vld1_s16(b[i..].first_chunk::<4>().unwrap()));
+        let b1 = vmovl_s16(simd_mem::vld1_s16(b[i + 1..].first_chunk::<4>().unwrap()));
+
+        let a1_b0 = vaddq_s32(a1, b0);
+        let a0_b1 = vaddq_s32(a0, b1);
+        let t0 = vaddq_s32(
+            vaddq_s32(vshlq_n_s32::<3>(a0), a0_b1),
+            vaddq_s32(a1_b0, vshlq_n_s32::<1>(a1_b0)),
+        );
+        let t1 = vaddq_s32(
+            vaddq_s32(vshlq_n_s32::<3>(a1), a1_b0),
+            vaddq_s32(a0_b1, vshlq_n_s32::<1>(a0_b1)),
+        );
+        let e0 = vqmovn_s32(vshrq_n_s32::<4>(vaddq_s32(t0, k_cst8)));
+        let e1 = vqmovn_s32(vshrq_n_s32::<4>(vaddq_s32(t1, k_cst8)));
+        let zipped = vzip_s16(e0, e1);
+        let out16 = vcombine_s16(zipped.0, zipped.1);
+        let g = vreinterpretq_s16_u16(simd_mem::vld1q_u16(
+            best_y[2 * i..].first_chunk::<8>().unwrap(),
+        ));
+        let sum = vqaddq_s16(g, out16);
+        let clipped = vminq_s16(vmaxq_s16(sum, zero), max_y);
+        simd_mem::vst1q_u16(
+            out[2 * i..].first_chunk_mut::<8>().unwrap(),
+            vreinterpretq_u16_s16(clipped),
+        );
+        i += 4;
+    }
+
+    for j in i..len {
+        let a0 = i32::from(a[j]);
+        let a1 = i32::from(a[j + 1]);
+        let b0 = i32::from(b[j]);
+        let b1 = i32::from(b[j + 1]);
+        let v0 = (a0 * 9 + a1 * 3 + b0 * 3 + b1 + 8) >> 4;
+        let v1 = (a1 * 9 + a0 * 3 + b1 * 3 + b0 + 8) >> 4;
+        out[2 * j] = clip_bit_depth(i32::from(best_y[2 * j]) + v0);
+        out[2 * j + 1] = clip_bit_depth(i32::from(best_y[2 * j + 1]) + v1);
+    }
+}
+
+fn sharp_yuv_filter_row_impl_scalar(
+    _token: ScalarToken,
+    a: &[i16],
+    b: &[i16],
+    len: usize,
+    best_y: &[u16],
+    out: &mut [u16],
+) {
     for i in 0..len {
         let a0 = i32::from(a[i]);
         let a1 = i32::from(a[i + 1]);
@@ -441,6 +748,185 @@ fn rgb_to_yuv_component(r: i32, g: i32, b: i32, coeffs: &[i32; 4]) -> i32 {
     luma >> (YUV_FIX + SFIX)
 }
 
+/// Convert one row of W + half-res chroma offsets `(Ro, Go, Bo)` to 8-bit Y,
+/// factoring `W` out of the linear dot product as
+/// `(c0*Ro + c1*Go + c2*Bo + bias) + (c0 + c1 + c2)*W` (libwebp 81fddbc06).
+fn convert_row_y(y_row: &[u16], uv_row: &[i16], uv_w: usize, out: &mut [u8]) {
+    incant!(
+        convert_row_y_impl(y_row, uv_row, uv_w, out),
+        [v3, neon, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn convert_row_y_impl_v3(
+    _token: X64V3Token,
+    y_row: &[u16],
+    uv_row: &[i16],
+    uv_w: usize,
+    out: &mut [u8],
+) {
+    const SHIFT: i32 = (YUV_FIX + SFIX) as i32;
+    const SROUNDER: i32 = 1 << (YUV_FIX + SFIX - 1);
+    const C0: i32 = RGB_TO_Y[0];
+    const C1: i32 = RGB_TO_Y[1];
+    const C2: i32 = RGB_TO_Y[2];
+    const C_SUM: i32 = C0 + C1 + C2;
+    const BIAS: i32 = RGB_TO_Y[3] + SROUNDER;
+
+    let v_c0 = _mm_set1_epi32(C0);
+    let v_c1 = _mm_set1_epi32(C1);
+    let v_c2 = _mm_set1_epi32(C2);
+    let v_csum = _mm256_set1_epi32(C_SUM);
+    let v_bias = _mm_set1_epi32(BIAS);
+
+    let width = out.len();
+    let mut i = 0usize;
+    while i + 8 <= width {
+        let off = i >> 1;
+        // Compute (c0*Ro + c1*Go + c2*Bo + bias) once for 4 chroma pairs -> duplicate to 8 pixels.
+        let ro = _mm_cvtepi16_epi32(_mm_cvtsi64_si128(bytemuck::cast::<[i16; 4], i64>(
+            *uv_row[off..].first_chunk::<4>().unwrap(),
+        )));
+        let go = _mm_cvtepi16_epi32(_mm_cvtsi64_si128(bytemuck::cast::<[i16; 4], i64>(
+            *uv_row[uv_w + off..].first_chunk::<4>().unwrap(),
+        )));
+        let bo = _mm_cvtepi16_epi32(_mm_cvtsi64_si128(bytemuck::cast::<[i16; 4], i64>(
+            *uv_row[2 * uv_w + off..].first_chunk::<4>().unwrap(),
+        )));
+        let uv4 = _mm_add_epi32(
+            _mm_add_epi32(v_bias, _mm_mullo_epi32(ro, v_c0)),
+            _mm_add_epi32(_mm_mullo_epi32(go, v_c1), _mm_mullo_epi32(bo, v_c2)),
+        );
+        // Duplicate each i32 lane: [u0, u0, u1, u1] and [u2, u2, u3, u3].
+        let uv_lo = _mm_unpacklo_epi32(uv4, uv4);
+        let uv_hi = _mm_unpackhi_epi32(uv4, uv4);
+        let uv8 = _mm256_set_m128i(uv_hi, uv_lo);
+
+        let w8 = _mm256_cvtepu16_epi32(simd_mem::_mm_loadu_si128(
+            y_row[i..].first_chunk::<8>().unwrap(),
+        ));
+        let acc = _mm256_srai_epi32::<SHIFT>(_mm256_add_epi32(uv8, _mm256_mullo_epi32(w8, v_csum)));
+        let y16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(acc),
+            _mm256_extracti128_si256::<1>(acc),
+        );
+        let y8 = _mm_packus_epi16(y16, y16);
+        *out[i..].first_chunk_mut::<8>().unwrap() =
+            bytemuck::cast::<i64, [u8; 8]>(_mm_cvtsi128_si64(y8));
+        i += 8;
+    }
+
+    for (k, out_px) in out[i..].iter_mut().enumerate() {
+        let px = i + k;
+        let off = px >> 1;
+        let uv = C0 * i32::from(uv_row[off])
+            + C1 * i32::from(uv_row[uv_w + off])
+            + C2 * i32::from(uv_row[2 * uv_w + off])
+            + BIAS;
+        *out_px = clip_8b((uv + C_SUM * i32::from(y_row[px])) >> SHIFT);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn convert_row_y_impl_neon(
+    _token: NeonToken,
+    y_row: &[u16],
+    uv_row: &[i16],
+    uv_w: usize,
+    out: &mut [u8],
+) {
+    const SHIFT: i32 = (YUV_FIX + SFIX) as i32;
+    const SROUNDER: i32 = 1 << (YUV_FIX + SFIX - 1);
+    const C0: i32 = RGB_TO_Y[0];
+    const C1: i32 = RGB_TO_Y[1];
+    const C2: i32 = RGB_TO_Y[2];
+    const C_SUM: i32 = C0 + C1 + C2;
+    const BIAS: i32 = RGB_TO_Y[3] + SROUNDER;
+
+    let v_c0 = vdupq_n_s32(C0);
+    let v_c1 = vdupq_n_s32(C1);
+    let v_c2 = vdupq_n_s32(C2);
+    let v_csum = vdupq_n_s32(C_SUM);
+    let v_bias = vdupq_n_s32(BIAS);
+
+    let width = out.len();
+    let mut i = 0usize;
+    while i + 8 <= width {
+        let off = i >> 1;
+        let ro = vmovl_s16(simd_mem::vld1_s16(
+            uv_row[off..].first_chunk::<4>().unwrap(),
+        ));
+        let go = vmovl_s16(simd_mem::vld1_s16(
+            uv_row[uv_w + off..].first_chunk::<4>().unwrap(),
+        ));
+        let bo = vmovl_s16(simd_mem::vld1_s16(
+            uv_row[2 * uv_w + off..].first_chunk::<4>().unwrap(),
+        ));
+        let uv4 = vmlaq_s32(vmlaq_s32(vmlaq_s32(v_bias, ro, v_c0), go, v_c1), bo, v_c2);
+        let uv_lo = vzip1q_s32(uv4, uv4);
+        let uv_hi = vzip2q_s32(uv4, uv4);
+
+        let w = simd_mem::vld1q_u16(y_row[i..].first_chunk::<8>().unwrap());
+        let w_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(w)));
+        let w_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(w)));
+        let y_lo = vshrq_n_s32::<SHIFT>(vmlaq_s32(uv_lo, w_lo, v_csum));
+        let y_hi = vshrq_n_s32::<SHIFT>(vmlaq_s32(uv_hi, w_hi, v_csum));
+        let y16 = vcombine_s16(vqmovn_s32(y_lo), vqmovn_s32(y_hi));
+        simd_mem::vst1_u8(out[i..].first_chunk_mut::<8>().unwrap(), vqmovun_s16(y16));
+        i += 8;
+    }
+
+    for (k, out_px) in out[i..].iter_mut().enumerate() {
+        let px = i + k;
+        let off = px >> 1;
+        let uv = C0 * i32::from(uv_row[off])
+            + C1 * i32::from(uv_row[uv_w + off])
+            + C2 * i32::from(uv_row[2 * uv_w + off])
+            + BIAS;
+        *out_px = clip_8b((uv + C_SUM * i32::from(y_row[px])) >> SHIFT);
+    }
+}
+
+fn convert_row_y_impl_scalar(
+    _token: ScalarToken,
+    y_row: &[u16],
+    uv_row: &[i16],
+    uv_w: usize,
+    out: &mut [u8],
+) {
+    const SHIFT: u32 = YUV_FIX + SFIX;
+    const SROUNDER: i32 = 1 << (SHIFT - 1);
+    const C0: i32 = RGB_TO_Y[0];
+    const C1: i32 = RGB_TO_Y[1];
+    const C2: i32 = RGB_TO_Y[2];
+    const C_SUM: i32 = C0 + C1 + C2;
+    const BIAS: i32 = RGB_TO_Y[3] + SROUNDER;
+
+    let width = out.len();
+    let pairs = width >> 1;
+    for off in 0..pairs {
+        let uv = C0 * i32::from(uv_row[off])
+            + C1 * i32::from(uv_row[uv_w + off])
+            + C2 * i32::from(uv_row[2 * uv_w + off])
+            + BIAS;
+        let i = off << 1;
+        out[i] = clip_8b((uv + C_SUM * i32::from(y_row[i])) >> SHIFT);
+        out[i + 1] = clip_8b((uv + C_SUM * i32::from(y_row[i + 1])) >> SHIFT);
+    }
+    if width & 1 != 0 {
+        let i = width - 1;
+        let off = i >> 1;
+        let uv = C0 * i32::from(uv_row[off])
+            + C1 * i32::from(uv_row[uv_w + off])
+            + C2 * i32::from(uv_row[2 * uv_w + off])
+            + BIAS;
+        out[i] = clip_8b((uv + C_SUM * i32::from(y_row[i])) >> SHIFT);
+    }
+}
+
 /// `ConvertWRGBToYUV` for tightly-packed 8-bit output planes.
 fn convert_wrgb_to_yuv(
     best_y: &[u16],
@@ -460,14 +946,7 @@ fn convert_wrgb_to_yuv(
         let y_row = &best_y[j * w..];
         let uv_row = &best_uv[(j >> 1) * 3 * uv_w..];
         let out = &mut y_out[j * width..(j + 1) * width];
-        for (i, out_px) in out.iter_mut().enumerate() {
-            let off = i >> 1;
-            let w_val = i32::from(y_row[i]);
-            let r = i32::from(uv_row[off]) + w_val;
-            let g = i32::from(uv_row[uv_w + off]) + w_val;
-            let b = i32::from(uv_row[2 * uv_w + off]) + w_val;
-            *out_px = clip_8b(rgb_to_yuv_component(r, g, b, &RGB_TO_Y));
-        }
+        convert_row_y(y_row, uv_row, uv_w, out);
     }
 
     for j in 0..uv_h {
@@ -495,7 +974,11 @@ pub(crate) type YuvPlanes = (Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// libwebp `SharpYuvConvert` for 8-bit interleaved RGB/RGBA/BGR/BGRA input,
 /// returning tightly-packed Y (width×height) and U/V (⌈w/2⌉×⌈h/2⌉) planes.
-/// Byte-identical to libwebp at the WebP-encoder operating point.
+///
+/// When `early_out_iter0` is `false`, matches libwebp 1.6.0 byte-identically
+/// (`StrictLibwebpParity`). When `true`, enables libwebp 177fd1e32's early-out
+/// check on iteration 0 (~8% faster with negligible quality change).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sharp_yuv_convert(
     rgb: &[u8],
     step: usize,
@@ -505,6 +988,7 @@ pub(crate) fn sharp_yuv_convert(
     width: usize,
     height: usize,
     stride: usize,
+    early_out_iter0: bool,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<YuvPlanes, enough::StopReason> {
     assert!(width > 0 && height > 0);
@@ -620,14 +1104,13 @@ pub(crate) fn sharp_yuv_convert(
             );
             j += 2;
         }
-        // Test exit condition.
-        if iter > 0 {
-            if diff_y_sum < diff_y_threshold {
-                break;
-            }
-            if diff_y_sum > prev_diff_y_sum {
-                break;
-            }
+        // Test exit condition (libwebp 177fd1e32 checks convergence on iter 0 too
+        // when not pinned to libwebp 1.6.0 parity).
+        if (early_out_iter0 || iter > 0) && diff_y_sum < diff_y_threshold {
+            break;
+        }
+        if iter > 0 && diff_y_sum > prev_diff_y_sum {
+            break;
         }
         prev_diff_y_sum = diff_y_sum;
     }
@@ -650,6 +1133,7 @@ pub(crate) fn convert_image_sharp_libwebp_strided_bytes(
     width: u16,
     height: u16,
     stride_bytes: usize,
+    early_out_iter0: bool,
     stop: Option<&dyn enough::Stop>,
 ) -> Result<YuvPlanes, enough::StopReason> {
     use crate::encoder::PixelLayout;
@@ -672,6 +1156,7 @@ pub(crate) fn convert_image_sharp_libwebp_strided_bytes(
         w,
         h,
         stride_bytes,
+        early_out_iter0,
         stop,
     )?;
 
@@ -687,4 +1172,65 @@ pub(crate) fn convert_image_sharp_libwebp_strided_bytes(
     crate::decoder::yuv::pad_plane(&u, &mut u_out, cw, ch, chroma_w, chroma_h);
     crate::decoder::yuv::pad_plane(&v, &mut v_out, cw, ch, chroma_w, chroma_h);
     Ok((y_out, u_out, v_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharp_yuv_simd_kernels_match_scalar() {
+        let mut s = 0x9e37_79b9u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+
+        // Test lengths covering AVX2 multiples (16/8), NEON multiples (8/4), and odd tails.
+        for &len in &[1usize, 3, 7, 8, 9, 15, 16, 17, 33, 64] {
+            let target_y: Vec<u16> = (0..len).map(|_| (next() % 1024) as u16).collect();
+            let cur_y: Vec<u16> = (0..len).map(|_| (next() % 1024) as u16).collect();
+            let init_y: Vec<u16> = (0..len).map(|_| (next() % 1024) as u16).collect();
+            let mut dst_simd = init_y.clone();
+            let mut dst_ref = init_y;
+            let diff_simd = sharp_yuv_update_y(&target_y, &cur_y, &mut dst_simd, len);
+            let diff_ref =
+                sharp_yuv_update_y_impl_scalar(ScalarToken, &target_y, &cur_y, &mut dst_ref);
+            assert_eq!(diff_simd, diff_ref, "update_y diff len={len}");
+            assert_eq!(dst_simd, dst_ref, "update_y dst len={len}");
+
+            let target_uv: Vec<i16> = (0..len).map(|_| (next() % 2049) as i16 - 1024).collect();
+            let cur_uv: Vec<i16> = (0..len).map(|_| (next() % 2049) as i16 - 1024).collect();
+            let init_uv: Vec<i16> = (0..len).map(|_| (next() % 2049) as i16 - 1024).collect();
+            let mut uv_simd = init_uv.clone();
+            let mut uv_ref = init_uv;
+            sharp_yuv_update_rgb(&target_uv, &cur_uv, &mut uv_simd, len);
+            sharp_yuv_update_rgb_impl_scalar(ScalarToken, &target_uv, &cur_uv, &mut uv_ref);
+            assert_eq!(uv_simd, uv_ref, "update_rgb len={len}");
+
+            // FilterRow: needs len + 1 in a/b and 2 * len in best_y/out.
+            let a: Vec<i16> = (0..=len).map(|_| (next() % 4097) as i16 - 2048).collect();
+            let b: Vec<i16> = (0..=len).map(|_| (next() % 4097) as i16 - 2048).collect();
+            let best_y: Vec<u16> = (0..2 * len).map(|_| (next() % 1024) as u16).collect();
+            let mut out_simd = vec![0u16; 2 * len];
+            let mut out_ref = vec![0u16; 2 * len];
+            sharp_yuv_filter_row(&a, &b, len, &best_y, &mut out_simd);
+            sharp_yuv_filter_row_impl_scalar(ScalarToken, &a, &b, len, &best_y, &mut out_ref);
+            assert_eq!(out_simd, out_ref, "filter_row len={len}");
+
+            // ConvertRowY: width = len, uv_w = len.div_ceil(2)
+            let uv_w = len.div_ceil(2);
+            let y_row: Vec<u16> = (0..len).map(|_| (next() % 1024) as u16).collect();
+            let uv_row: Vec<i16> = (0..3 * uv_w)
+                .map(|_| (next() % 2049) as i16 - 1024)
+                .collect();
+            let mut y_simd = vec![0u8; len];
+            let mut y_ref = vec![0u8; len];
+            convert_row_y(&y_row, &uv_row, uv_w, &mut y_simd);
+            convert_row_y_impl_scalar(ScalarToken, &y_row, &uv_row, uv_w, &mut y_ref);
+            assert_eq!(y_simd, y_ref, "convert_row_y len={len}");
+        }
+    }
 }
