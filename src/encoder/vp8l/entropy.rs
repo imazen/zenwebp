@@ -906,6 +906,13 @@ pub fn compute_histogram_cost(h: &Histogram) -> HistogramCosts {
     compute_histogram_cost_with_parity(h, false)
 }
 
+/// Compute only the literal-channel cost, trivial symbol, and usage flag.
+/// Used by low-effort entropy binning, which only reads `per_type[0]` before
+/// unconditionally merging same-bin tiles and recomputing full cluster costs.
+pub fn compute_literal_cost_with_parity(h: &Histogram, parity: bool) -> (u64, Option<u16>, bool) {
+    population_cost_with_parity(&h.literal, parity)
+}
+
 pub fn compute_histogram_cost_with_parity(h: &Histogram, parity: bool) -> HistogramCosts {
     trace::inc_compute_histogram_cost();
     let (lit_cost, lit_triv, lit_used) = population_cost_with_parity(&h.literal, parity);

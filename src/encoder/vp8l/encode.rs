@@ -5,7 +5,6 @@ use alloc::vec::Vec;
 
 use super::backward_refs::{get_backward_references, get_backward_references_with_palette};
 use super::bitwriter::BitWriter;
-use super::color_cache::ColorCache;
 use super::histogram::{
     distance_code_extra_bits, distance_code_to_prefix, length_code_extra_bits, length_to_code,
 };
@@ -1268,7 +1267,6 @@ fn encode_argb_single_config(
             writer.clone(),
             &refs_no_cache,
             0,
-            enc_argb,
             enc_width,
             enc_height,
             config,
@@ -1283,7 +1281,6 @@ fn encode_argb_single_config(
             writer,
             &result.refs,
             result.cache_bits,
-            enc_argb,
             enc_width,
             enc_height,
             config,
@@ -1311,7 +1308,6 @@ fn encode_argb_single_config(
             writer,
             &result.refs,
             result.cache_bits,
-            enc_argb,
             enc_width,
             enc_height,
             config,
@@ -1485,7 +1481,6 @@ fn encode_image_data(
     mut writer: BitWriter,
     refs: &super::types::BackwardRefs,
     cache_bits: u8,
-    enc_argb: &[u32],
     enc_width: usize,
     enc_height: usize,
     config: &Vp8lConfig,
@@ -1696,13 +1691,9 @@ fn encode_image_data(
         write_huffman_tree(&mut writer, &group.dist_lengths);
     }
 
-    // Write image data with spatially-varying Huffman selection
-    let mut color_cache = if cache_bits > 0 {
-        Some(ColorCache::new(cache_bits))
-    } else {
-        None
-    };
-
+    // Write image data with spatially-varying Huffman selection.
+    // Cache hits are already encoded as PixOrCopy::CacheIdx tokens in `refs`,
+    // so no live ColorCache needs to be maintained during bitstream emission.
     let histo_xsize = if meta_info.num_histograms > 1 {
         subsample_size(enc_width as u32, meta_info.histo_bits) as usize
     } else {
@@ -1755,9 +1746,6 @@ fn encode_image_data(
                     );
                 }
 
-                if let Some(ref mut cache) = color_cache {
-                    cache.insert(argb_val);
-                }
                 x += 1;
                 if x >= enc_width {
                     x = 0;
@@ -1774,9 +1762,6 @@ fn encode_image_data(
                     );
                 }
 
-                if let Some(ref mut cache) = color_cache {
-                    cache.insert(enc_argb[argb_idx]);
-                }
                 x += 1;
                 if x >= enc_width {
                     x = 0;
@@ -1812,9 +1797,6 @@ fn encode_image_data(
                     writer.write_bits(dist_extra as u64, dist_extra_bits);
                 }
 
-                if let Some(ref mut cache) = color_cache {
-                    cache.insert_slice(&enc_argb[argb_idx..argb_idx + len as usize]);
-                }
                 x += len as usize;
                 while x >= enc_width {
                     x -= enc_width;

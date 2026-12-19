@@ -207,19 +207,35 @@ fn generate_tree_with_min_count(
 ) -> bool {
     lengths.fill(0);
 
+    let n = non_zero.len();
+    if n == 0 {
+        return true;
+    }
+    if n == 1 {
+        lengths[non_zero[0].0] = 1;
+        return true;
+    }
+
     #[derive(Clone, Copy)]
     struct Node {
         total_count: u32,
-        /// Symbol index for leaves, -1 for internal nodes (libwebp's
-        /// `HuffmanTree.value`).
+        /// Symbol index for leaves, -1 for internal nodes.
         value: i32,
-        /// Pool indices of children (-1 for leaves).
+        /// Indices into `pool` (`-1` for leaves).
         left: i32,
         right: i32,
     }
 
-    // Active working array, kept sorted by count DESC (ties: value ASC).
-    let mut tree: Vec<Node> = non_zero
+    // Two-queue O(N) Huffman matching libwebp's `GenerateOptimalTree` tie-breaking:
+    // - Leaves sorted by `(total_count ASC, value DESC)` so the tail-pop order
+    //   of libwebp's `(total_count DESC, value ASC)` array is read front-to-back.
+    // - Internal nodes are pushed in creation order; because merged counts are
+    //   monotonically non-decreasing, `internals` is automatically sorted by
+    //   `(total_count ASC, creation_age ASC)`.
+    // - On equal counts, leaves sit to the right of all internal nodes in
+    //   libwebp's array (and older internal nodes sit to the right of newer
+    //   ones), so `<=` prefers the leaf queue and FIFO pops older internals first.
+    let mut leaves: Vec<Node> = non_zero
         .iter()
         .map(|&(sym, f)| Node {
             total_count: f.max(count_min),
@@ -228,56 +244,64 @@ fn generate_tree_with_min_count(
             right: -1,
         })
         .collect();
-    tree.sort_by(|a, b| {
-        b.total_count
-            .cmp(&a.total_count)
-            .then(a.value.cmp(&b.value))
+    leaves.sort_unstable_by(|a, b| {
+        a.total_count
+            .cmp(&b.total_count)
+            .then(b.value.cmp(&a.value))
     });
 
-    // Merged-out nodes park in the pool; internal nodes reference them.
-    let mut pool: Vec<Node> = Vec::with_capacity(tree.len() * 2);
+    let mut internals: Vec<Node> = Vec::with_capacity(n - 1);
+    let mut pool: Vec<Node> = Vec::with_capacity(2 * n);
+    let mut leaf_head = 0usize;
+    let mut int_head = 0usize;
 
-    if tree.len() > 1 {
-        while tree.len() > 1 {
-            let last = tree.pop().unwrap();
-            let second = tree.pop().unwrap();
-            pool.push(last);
-            pool.push(second);
-            let count = pool[pool.len() - 1].total_count + pool[pool.len() - 2].total_count;
-            // Insertion point: before the first entry with count <= merged.
-            let k = tree
-                .iter()
-                .position(|n| n.total_count <= count)
-                .unwrap_or(tree.len());
-            tree.insert(
-                k,
-                Node {
-                    total_count: count,
-                    value: -1,
-                    left: (pool.len() - 1) as i32,
-                    right: (pool.len() - 2) as i32,
-                },
-            );
+    let pop_min = |leaf_head: &mut usize, int_head: &mut usize, internals: &[Node]| -> Node {
+        let take_leaf = if *leaf_head < leaves.len() && *int_head < internals.len() {
+            leaves[*leaf_head].total_count <= internals[*int_head].total_count
+        } else {
+            *leaf_head < leaves.len()
+        };
+        if take_leaf {
+            let node = leaves[*leaf_head];
+            *leaf_head += 1;
+            node
+        } else {
+            let node = internals[*int_head];
+            *int_head += 1;
+            node
         }
-        // SetBitDepths: assign leaf depths from the root.
-        fn set_bit_depths(node: &Node, pool: &[Node], lengths: &mut [u8], level: u8) -> u8 {
-            if node.left >= 0 {
-                let a = set_bit_depths(&pool[node.left as usize], pool, lengths, level + 1);
-                let b = set_bit_depths(&pool[node.right as usize], pool, lengths, level + 1);
-                a.max(b)
-            } else {
-                lengths[node.value as usize] = level.max(1);
-                level
-            }
-        }
-        let max_depth = set_bit_depths(&tree[0], &pool, lengths, 0);
-        max_depth <= tree_depth_limit
-    } else if tree.len() == 1 {
-        lengths[tree[0].value as usize] = 1;
-        true
-    } else {
-        true
+    };
+
+    for _ in 0..(n - 1) {
+        let first = pop_min(&mut leaf_head, &mut int_head, &internals);
+        let second = pop_min(&mut leaf_head, &mut int_head, &internals);
+        let left_idx = pool.len() as i32;
+        pool.push(first);
+        let right_idx = pool.len() as i32;
+        pool.push(second);
+        let count = first.total_count + second.total_count;
+        internals.push(Node {
+            total_count: count,
+            value: -1,
+            left: left_idx,
+            right: right_idx,
+        });
     }
+
+    // SetBitDepths: assign leaf depths from the root.
+    fn set_bit_depths(node: &Node, pool: &[Node], lengths: &mut [u8], level: u8) -> u8 {
+        if node.left >= 0 {
+            let a = set_bit_depths(&pool[node.left as usize], pool, lengths, level + 1);
+            let b = set_bit_depths(&pool[node.right as usize], pool, lengths, level + 1);
+            a.max(b)
+        } else {
+            lengths[node.value as usize] = level.max(1);
+            level
+        }
+    }
+    let root = internals.last().unwrap();
+    let max_depth = set_bit_depths(root, &pool, lengths, 0);
+    max_depth <= tree_depth_limit
 }
 
 /// Build canonical Huffman codes from code lengths.
@@ -774,5 +798,118 @@ mod tests {
         assert_eq!(codes[1].code, 0b10);
         assert_eq!(codes[2].code, 0b001);
         assert_eq!(codes[3].code, 0b101);
+    }
+
+    #[test]
+    fn test_two_queue_huffman_matches_reference_tie_breaking() {
+        // Reference O(N^2) sorted-array merge matching libwebp's GenerateOptimalTree.
+        fn reference_tree(
+            non_zero: &[(usize, u32)],
+            count_min: u32,
+            limit: u8,
+            n: usize,
+        ) -> (bool, Vec<u8>) {
+            #[derive(Clone, Copy)]
+            struct Node {
+                total_count: u32,
+                value: i32,
+                left: i32,
+                right: i32,
+            }
+            let mut lengths = vec![0u8; n];
+            let mut tree: Vec<Node> = non_zero
+                .iter()
+                .map(|&(sym, f)| Node {
+                    total_count: f.max(count_min),
+                    value: sym as i32,
+                    left: -1,
+                    right: -1,
+                })
+                .collect();
+            tree.sort_by(|a, b| {
+                b.total_count
+                    .cmp(&a.total_count)
+                    .then(a.value.cmp(&b.value))
+            });
+            let mut pool = Vec::with_capacity(tree.len() * 2);
+            while tree.len() > 1 {
+                let last = tree.pop().unwrap();
+                let second = tree.pop().unwrap();
+                pool.push(last);
+                pool.push(second);
+                let count = pool[pool.len() - 1].total_count + pool[pool.len() - 2].total_count;
+                let k = tree
+                    .iter()
+                    .position(|n| n.total_count <= count)
+                    .unwrap_or(tree.len());
+                tree.insert(
+                    k,
+                    Node {
+                        total_count: count,
+                        value: -1,
+                        left: (pool.len() - 1) as i32,
+                        right: (pool.len() - 2) as i32,
+                    },
+                );
+            }
+            fn depths(node: &Node, pool: &[Node], lengths: &mut [u8], level: u8) -> u8 {
+                if node.left >= 0 {
+                    depths(&pool[node.left as usize], pool, lengths, level + 1).max(depths(
+                        &pool[node.right as usize],
+                        pool,
+                        lengths,
+                        level + 1,
+                    ))
+                } else {
+                    lengths[node.value as usize] = level.max(1);
+                    level
+                }
+            }
+            let ok = if tree.len() == 1 {
+                depths(&tree[0], &pool, &mut lengths, 0) <= limit
+            } else {
+                true
+            };
+            (ok, lengths)
+        }
+
+        let mut seed = 0x1357_9bdfu32;
+        let cases: Vec<Vec<u32>> = vec![
+            // Heavy internal-node and leaf ties (like alpha checker probe).
+            vec![1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 8, 8, 16],
+            vec![3; 27],
+            // Fibonacci-like (triggers depth > 15 and count_min doubling).
+            (0..32).map(|i| 1u32 << (i / 2)).collect(),
+            // Large 1304-symbol alphabet (cache_bits = 10) with many ties.
+            (0..1304)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let r = seed >> 24;
+                    if r < 64 {
+                        0
+                    } else if r < 180 {
+                        1 + (r & 7)
+                    } else {
+                        10 + ((seed >> 16) & 0xff)
+                    }
+                })
+                .collect(),
+        ];
+
+        for (ci, freq) in cases.iter().enumerate() {
+            let nz: Vec<(usize, u32)> = freq
+                .iter()
+                .enumerate()
+                .filter(|&(_, &f)| f > 0)
+                .map(|(i, &f)| (i, f))
+                .collect();
+            for &count_min in &[1u32, 2, 4, 8] {
+                let (ref_ok, ref_lens) = reference_tree(&nz, count_min, 15, freq.len());
+                let mut got_lens = vec![0u8; freq.len()];
+                let got_ok = generate_tree_with_min_count(freq, &nz, count_min, 15, &mut got_lens);
+                assert_eq!(got_ok, ref_ok, "case {ci} count_min={count_min} ok");
+                assert_eq!(got_lens, ref_lens, "case {ci} count_min={count_min} lens");
+            }
+        }
     }
 }
