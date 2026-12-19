@@ -673,7 +673,9 @@ impl WebpEncodeJob {
                 zencodec::ErrorCategory::Request(zencodec::errors::RequestError::Invalid(
                     zencodec::errors::InvalidKind::Parameters,
                 )),
-            ))),
+            ))
+            .at_str("reconcile WebP EXIF orientation")
+            .at_data(|| self.orientation.to_exif())),
         }
     }
 
