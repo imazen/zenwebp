@@ -71,8 +71,8 @@ pub(crate) fn rd_score_trellis(lambda: u32, rate: i64, distortion: i64) -> i64 {
 /// * `level_costs` - Probability-dependent level costs
 /// * `ctype` - Token type for level cost lookup (0=Y2/I16_AC, 1=Y_AC/I16_DC, 2=UV, 3=I4_AC)
 /// * `ctx0` - Initial context from neighboring blocks (0, 1, or 2)
-/// * `psy_config` - Perceptual config; when psy_trellis_strength > 0, adds a
-///   penalty for zeroing perceptually important coefficients
+/// * `_psy_config` - Reserved perceptual config (perceptual trellis weighting is
+///   applied via per-MB `lambda` modulation outside the inner DP loop)
 ///
 /// # Returns
 /// True if any non-zero coefficient was produced
@@ -87,47 +87,7 @@ pub fn trellis_quantize_block(
     level_costs: &LevelCosts,
     ctype: usize,
     ctx0: usize,
-    psy_config: &PsyConfig,
-) -> bool {
-    if psy_config.psy_trellis_strength == 0 {
-        trellis_quantize_block_inner::<false>(
-            coeffs,
-            out,
-            mtx,
-            lambda,
-            first,
-            level_costs,
-            ctype,
-            ctx0,
-            psy_config,
-        )
-    } else {
-        trellis_quantize_block_inner::<true>(
-            coeffs,
-            out,
-            mtx,
-            lambda,
-            first,
-            level_costs,
-            ctype,
-            ctx0,
-            psy_config,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn trellis_quantize_block_inner<const PSY: bool>(
-    coeffs: &mut [i16; 16],
-    out: &mut [i16; 16],
-    mtx: &VP8Matrix,
-    lambda: u32,
-    first: usize,
-    level_costs: &LevelCosts,
-    ctype: usize,
-    ctx0: usize,
-    psy_config: &PsyConfig,
+    _psy_config: &PsyConfig,
 ) -> bool {
     // Hoist per-ctype cost tables once (single bounds check on ctype).
     let (level_cost_t, eob_cost_t, init_cost_t) = level_costs.ctype_trellis_tables(ctype);
@@ -177,11 +137,9 @@ fn trellis_quantize_block_inner<const PSY: bool>(
     let mut prev_s1: i64 = init_score;
     let mut prev_c1: &LevelCostArray = initial_costs;
 
-    // Hoist loop-invariant quantization biases and psy parameters.
+    // Hoist loop-invariant quantization biases.
     let neutral_bias = quantization_bias(0x00);
     let thresh_bias = quantization_bias(0x80);
-    let is_chroma = ctype == 3;
-    let psy_strength = i64::from(psy_config.psy_trellis_strength);
 
     let last_usize = (last as usize).min(15);
     for n in first..=last_usize {
@@ -216,22 +174,7 @@ fn trellis_quantize_block_inner<const PSY: bool>(
         let cur_c0 = &next_lc[ctx_0];
 
         let new_err0 = i64::from(cws_i32 - level0 * q);
-        let mut delta_dist0 = weight * (new_err0 * new_err0 - orig_error_sq);
-
-        // Psy-trellis JND-gated penalty for zeroing perceptible coefficients
-        // (only delta=0 can have level == 0 since level1 = level0 + 1 >= 1).
-        if PSY && level0 == 0 && abs_coeff > 0 {
-            let below_jnd = if is_chroma {
-                psy_config.is_below_jnd_uv(j, c)
-            } else {
-                psy_config.is_below_jnd_y(j, c)
-            };
-            if !below_jnd {
-                let psy_weight = i64::from(psy_config.trellis_weights[j]);
-                let psy_penalty = (psy_strength * psy_weight * i64::from(abs_coeff)) >> 16;
-                delta_dist0 += psy_penalty;
-            }
-        }
+        let delta_dist0 = weight * (new_err0 * new_err0 - orig_error_sq);
 
         let fixed0 = i64::from(VP8_LEVEL_FIXED_COSTS[l0 & 0x7FF]);
         let var_idx0 = l0.min(MAX_VARIABLE_LEVEL) & 0x7F;
