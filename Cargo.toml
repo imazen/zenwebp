@@ -42,7 +42,7 @@ zenpixels = { version = ">=0.6.0, <0.7.0", default-features = false }
 # Pluggable full-reference perceptual quality metric traits (`PsyTarget` /
 # `EncodeRequest::encode_to_metric`). Pure interface crate; shares our exact
 # `enough`/`how-far`/`whereat`/`zenpixels` deps (zero new transitive crates).
-zenpsy-api = { version = "0.1.0", default-features = false }
+zenpsy-api = { version = "0.1.2", default-features = false }
 # Used by the zencodec encode path to synthesize an ICC profile from a
 # CICP-only source (WebP has no CICP carrier, so an embedded ICC is the only
 # way to retain non-sRGB primaries). `SynthesizedIcc::for_cicp` is a transfer-

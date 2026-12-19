@@ -821,7 +821,8 @@ impl<'a> super::Vp8Encoder<'a> {
         let segment = self.get_segment_for_mb(mbx, mby);
         let y1_matrix = &segment.y1_matrix;
         let y2_matrix = &segment.y2_matrix;
-        let lambda = segment.lambda_i16;
+        let lambda = self.scale_lambda(segment.lambda_i16, mbx, mby);
+        let lambda_mode = self.scale_lambda(segment.lambda_mode, mbx, mby);
         let tlambda = segment.tlambda;
 
         // Use updated probabilities if available (for consistent mode selection)
@@ -970,6 +971,7 @@ impl<'a> super::Vp8Encoder<'a> {
             let nz_mask = if self.do_trellis_i4_mode {
                 self.i16_rd_trellis_quantize(
                     mbx,
+                    mby,
                     &luma_blocks,
                     y1_matrix,
                     segment,
@@ -1146,7 +1148,6 @@ impl<'a> super::Vp8Encoder<'a> {
 
         // Recalculate final score using lambda_mode for I4 vs I16 comparison
         // This matches libwebp's: SetRDScore(dqm->lambda_mode, rd);
-        let lambda_mode = segment.lambda_mode;
         let final_rate =
             (i64::from(best_mode_cost) + i64::from(best_coeff_cost)) * i64::from(lambda_mode);
         let final_distortion = i64::from(RD_DISTO_MULT)
@@ -1510,8 +1511,8 @@ impl<'a> super::Vp8Encoder<'a> {
         // lambda_mode is used for accumulation and comparison against I16 score
         // tlambda is used for spectral distortion (TDisto) weighting
         // (This matches libwebp's SetRDScore flow in PickBestIntra4)
-        let lambda_i4 = segment.lambda_i4;
-        let lambda_mode = segment.lambda_mode;
+        let lambda_i4 = self.scale_lambda(segment.lambda_i4, mbx, mby);
+        let lambda_mode = self.scale_lambda(segment.lambda_mode, mbx, mby);
         let tlambda = segment.tlambda;
 
         // Initialize I4 running score with an I4 penalty
@@ -1690,7 +1691,7 @@ impl<'a> super::Vp8Encoder<'a> {
 
                 // Get trellis lambda if enabled for mode selection (method >= 6)
                 let trellis_lambda_i4 = if self.do_trellis_i4_mode {
-                    Some(segment.lambda_trellis_i4)
+                    Some(self.scale_lambda(segment.lambda_trellis_i4, mbx, mby))
                 } else {
                     None
                 };
@@ -2098,7 +2099,7 @@ impl<'a> super::Vp8Encoder<'a> {
 
         let segment = self.get_segment_for_mb(mbx, mby);
         let uv_matrix = &segment.uv_matrix;
-        let lambda = segment.lambda_uv;
+        let lambda = self.scale_lambda(segment.lambda_uv, mbx, mby);
         let tlambda = segment.tlambda;
 
         // Use updated probabilities if available (for consistent mode selection)
@@ -2488,12 +2489,14 @@ impl<'a> super::Vp8Encoder<'a> {
     fn i16_rd_trellis_quantize(
         &self,
         mbx: usize,
+        mby: usize,
         luma_blocks: &[i16; 16 * 16],
         y1_matrix: &crate::encoder::quantize::VP8Matrix,
         segment: &Segment,
         y1_quant_zz: &mut [[i16; 16]; 16],
         y1_dequant: &mut [[i16; 16]; 16],
     ) -> u16 {
+        let trellis_lambda = self.scale_lambda(segment.lambda_trellis_i16, mbx, mby);
         let seed_ctx = self.cost_model == crate::encoder::api::CostModel::StrictLibwebpParity;
         let mut top_nz_t = if seed_ctx {
             [
@@ -2531,7 +2534,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 &mut coeffs,
                 dst_zz,
                 y1_matrix,
-                segment.lambda_trellis_i16,
+                trellis_lambda,
                 1, // first=1 for I16_AC (DC lives in Y2)
                 &self.level_costs,
                 0, // ctype=0 for I16_AC

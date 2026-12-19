@@ -351,7 +351,7 @@ impl<'a> super::Vp8Encoder<'a> {
 
         // Y1 blocks (AC only): use trellis if enabled
         let trellis_lambda = if self.do_trellis {
-            Some(segment.lambda_trellis_i16)
+            Some(self.scale_lambda(segment.lambda_trellis_i16, mbx, mby))
         } else {
             None
         };
@@ -505,7 +505,7 @@ impl<'a> super::Vp8Encoder<'a> {
 
         let segment = self.get_segment_for_mb(mbx, mby);
         let trellis_lambda = if self.do_trellis {
-            Some(segment.lambda_trellis_i4)
+            Some(self.scale_lambda(segment.lambda_trellis_i4, mbx, mby))
         } else {
             None
         };

@@ -30,6 +30,7 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
         cost_model,
         multi_pass_stats,
         segment_quant_overrides,
+        spatial_guidance: _,
         alloc_pref: _,
     } = config.to_params();
 

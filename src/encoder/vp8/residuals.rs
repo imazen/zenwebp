@@ -715,6 +715,7 @@ impl<'a> super::Vp8Encoder<'a> {
         &mut self,
         macroblock_info: &MacroblockInfo,
         mbx: usize,
+        mby: usize,
         y_result: &super::prediction::LumaBlockResult,
         u_result: &super::prediction::ChromaBlockResult,
         v_result: &super::prediction::ChromaBlockResult,
@@ -725,11 +726,12 @@ impl<'a> super::Vp8Encoder<'a> {
         let segment_id = macroblock_info.segment_id.unwrap_or(0);
         let is_i4 = macroblock_info.luma_mode == LumaMode::B;
         let y1_trellis_lambda = if self.do_trellis {
-            Some(if is_i4 {
+            let base = if is_i4 {
                 self.segments[segment_id].lambda_trellis_i4
             } else {
                 self.segments[segment_id].lambda_trellis_i16
-            })
+            };
+            Some(self.scale_lambda(base, mbx, mby))
         } else {
             None
         };

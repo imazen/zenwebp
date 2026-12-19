@@ -376,6 +376,10 @@ pub struct EncoderParams {
     /// applied per-segment via `(seg_quant_index as i32 + delta).clamp(0,
     /// 127)` before `init_matrices`.
     pub(crate) segment_quant_overrides: Option<[i8; 4]>,
+    /// Optional per-macroblock spatial RDO guidance derived from
+    /// [`zenpsy_api::cues::PrecomputedCues`] or a closed-loop [`zenpsy_api::MapView`].
+    /// Boxed to keep `EncoderParams` compact on the stack.
+    pub(crate) spatial_guidance: Option<alloc::boxed::Box<super::spatial_rdo::SpatialMbPlan>>,
     /// Allocation-fallibility policy for the encoder's top-level O(pixels)
     /// buffers (#63). Lowered from `Limits::alloc_pref`; the native API leaves
     /// it at `CodecDefault` (= infallible on every encoder site), the
@@ -406,6 +410,7 @@ impl Default for EncoderParams {
             cost_model: CostModel::ZenwebpDefault,
             multi_pass_stats: false,
             segment_quant_overrides: None,
+            spatial_guidance: None,
             alloc_pref: crate::decoder::alloc_util::AllocPreference::CodecDefault,
         }
     }
@@ -870,6 +875,7 @@ impl EncoderConfig {
             cost_model: self.cost_model,
             multi_pass_stats: self.multi_pass_stats,
             segment_quant_overrides: None,
+            spatial_guidance: None,
             alloc_pref: self.limits.alloc_pref,
         }
     }
@@ -1035,6 +1041,8 @@ pub struct EncodeRequest<'a> {
     stop: &'a dyn enough::Stop,
     progress: &'a dyn EncodeProgress,
     pulse: Option<&'a dyn how_far::Pulse>,
+    spatial_cues: Option<&'a zenpsy_api::cues::PrecomputedCues>,
+    spatial_cue_strength: f32,
 }
 
 impl<'a> EncodeRequest<'a> {
@@ -1075,6 +1083,8 @@ impl<'a> EncodeRequest<'a> {
             stop: &enough::Unstoppable,
             progress: &NO_PROGRESS,
             pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
         }
     }
 
@@ -1103,6 +1113,8 @@ impl<'a> EncodeRequest<'a> {
             stop: &enough::Unstoppable,
             progress: &NO_PROGRESS,
             pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
         }
     }
 
@@ -1143,6 +1155,8 @@ impl<'a> EncodeRequest<'a> {
             stop: &enough::Unstoppable,
             progress: &NO_PROGRESS,
             pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
         }
     }
 
@@ -1187,6 +1201,8 @@ impl<'a> EncodeRequest<'a> {
             stop: &enough::Unstoppable,
             progress: &NO_PROGRESS,
             pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
         }
     }
 
@@ -1194,6 +1210,34 @@ impl<'a> EncodeRequest<'a> {
     #[must_use]
     pub fn with_stop(mut self, stop: &'a dyn enough::Stop) -> Self {
         self.stop = stop;
+        self
+    }
+
+    /// Attach precomputed spatial importance cues ([`zenpsy_api::cues::PrecomputedCues`],
+    /// such as saliency maps or face/text regions) for single-pass lossy spatial
+    /// RDO and cue-weighted closed-loop targeting.
+    ///
+    /// Modulates per-macroblock RD/trellis `lambda` and biases VP8 segment
+    /// assignment toward finer quantization in high-importance regions while
+    /// saving bits elsewhere. Ignored for lossless VP8L.
+    #[must_use]
+    pub fn with_spatial_cues(mut self, cues: &'a zenpsy_api::cues::PrecomputedCues) -> Self {
+        self.spatial_cues = Some(cues);
+        self
+    }
+
+    /// Set the spatial cue weighting strength (`0.0..=1.0`, default `0.5`).
+    ///
+    /// Controls how strongly [`Self::with_spatial_cues`] modulates per-macroblock
+    /// `lambda` and segment assignment (and weights error maps when combined with
+    /// [`PsyTarget::with_spatial_rdo`](super::psy_target::PsyTarget::with_spatial_rdo)).
+    #[must_use]
+    pub fn with_spatial_cue_strength(mut self, strength: f32) -> Self {
+        self.spatial_cue_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         self
     }
 
@@ -1623,6 +1667,19 @@ impl<'a> EncodeRequest<'a> {
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(pixels.len(), self.width, self.height, stride_bytes, bpp)?;
 
+        let mut params = params;
+        if params.use_lossy
+            && let Some(cues) = self.spatial_cues
+        {
+            populate_spatial_guidance(
+                &mut params,
+                cues,
+                self.width,
+                self.height,
+                self.spatial_cue_strength,
+            )?;
+        }
+
         Ok(super::psy_target::PsyEncodeInput {
             pixels,
             color,
@@ -1634,6 +1691,8 @@ impl<'a> EncodeRequest<'a> {
             icc_profile: self.icc_profile.unwrap_or(&[]),
             exif_metadata: self.exif_metadata.unwrap_or(&[]),
             xmp_metadata: self.xmp_metadata.unwrap_or(&[]),
+            spatial_cues: self.spatial_cues,
+            spatial_cue_strength: self.spatial_cue_strength,
         })
     }
 
@@ -1717,13 +1776,25 @@ impl<'a> EncodeRequest<'a> {
     }
 
     pub(crate) fn encode_inner_into(self, output: &mut Vec<u8>) -> EncodeResult<EncodeStats> {
-        let params = self.config.to_params();
+        let mut params = self.config.to_params();
         validate_frame_dimensions(self.width, self.height, params.use_lossy).at()?;
         // Validate dimensions against limits
         self.config
             .get_limits()
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
+
+        if params.use_lossy
+            && let Some(cues) = self.spatial_cues
+        {
+            populate_spatial_guidance(
+                &mut params,
+                cues,
+                self.width,
+                self.height,
+                self.spatial_cue_strength,
+            )?;
+        }
 
         match self.source {
             PixelSource::Packed {
@@ -1812,6 +1883,23 @@ impl<'a> EncodeRequest<'a> {
             }
         }
     }
+}
+
+/// Build 1-pass spatial RDO guidance from [`zenpsy_api::cues::PrecomputedCues`]
+/// out-of-line so `SpatialMbPlan` stack temporaries do not bloat `encode_inner_into`.
+#[inline(never)]
+fn populate_spatial_guidance(
+    params: &mut EncoderParams,
+    cues: &zenpsy_api::cues::PrecomputedCues,
+    width: u32,
+    height: u32,
+    strength: f32,
+) -> EncodeResult<()> {
+    let plan = super::spatial_rdo::spatial_plan_from_cues(cues, width, height, strength)?;
+    if plan.is_active() {
+        params.spatial_guidance = Some(alloc::boxed::Box::new(plan));
+    }
+    Ok(())
 }
 
 /// Resolve an optional stride specification to a validated byte stride.

@@ -511,6 +511,15 @@ struct Vp8Encoder<'a> {
     /// segments untouched. Crate-internal hook for `target_zensim`'s
     /// per-segment correction pass.
     segment_quant_overrides: Option<[i8; 4]>,
+    /// Optional per-MB fixed-point 8.8 lambda multiplier (`256 = 1.0x`) from
+    /// [`zenpsy_api`] spatial RDO guidance. Empty means uniform `1.0x` (zero cost).
+    mb_lambda_scale: Vec<u16>,
+    /// Optional per-MB alpha bias (`-48..=48`) applied before k-means segment
+    /// assignment on 1-pass cue-guided encodes.
+    mb_alpha_bias: Option<Vec<i8>>,
+    /// Optional explicit per-MB segment assignment overriding k-means for
+    /// 2-pass closed-loop `MapView` spatial RDO.
+    segment_map_override: Option<Vec<u8>>,
     /// Loop filter strength (0-100)
     filter_strength: u8,
     /// Loop filter sharpness (0-7)
@@ -626,6 +635,9 @@ impl<'a> Vp8Encoder<'a> {
             multi_pass_stats: false,
             do_search: false,
             segment_quant_overrides: None,
+            mb_lambda_scale: Vec::new(),
+            mb_alpha_bias: None,
+            segment_map_override: None,
             filter_strength: 60,
             filter_sharpness: 0,
             num_segments: 4,
@@ -1453,6 +1465,18 @@ impl<'a> Vp8Encoder<'a> {
         crate::decoder::yuv::pad_yuv_mb_edges(y_bytes, u_bytes, v_bytes, w, h);
     }
 
+    /// Scale a segment lambda by the per-macroblock spatial RDO multiplier
+    /// (`256 = 1.0x`). Zero overhead (single branch) when spatial guidance is inactive.
+    #[inline(always)]
+    pub(super) fn scale_lambda(&self, base: u32, mbx: usize, mby: usize) -> u32 {
+        if self.mb_lambda_scale.is_empty() {
+            return base;
+        }
+        let idx = mby * usize::from(self.macroblock_width) + mbx;
+        let scale = u64::from(self.mb_lambda_scale[idx]);
+        ((u64::from(base) * scale + 128) >> 8).max(1) as u32
+    }
+
     fn apply_encoder_params(&mut self, params: &super::api::EncoderParams) {
         // Store method and configure features based on it
         self.method = params.method.min(6); // Clamp to 0-6
@@ -1472,6 +1496,18 @@ impl<'a> Vp8Encoder<'a> {
         self.multi_pass_stats = params.multi_pass_stats;
         self.do_search = params.target_size > 0 || params.target_psnr > 0.0;
         self.segment_quant_overrides = params.segment_quant_overrides;
+        if let Some(plan) = &params.spatial_guidance {
+            self.mb_lambda_scale = plan.mb_lambda_scale.clone();
+            self.mb_alpha_bias = plan.mb_alpha_bias.clone();
+            self.segment_map_override = plan.segment_map_override.clone();
+            if let Some(deltas) = plan.segment_quant_overrides {
+                self.segment_quant_overrides = Some(deltas);
+            }
+        } else {
+            self.mb_lambda_scale.clear();
+            self.mb_alpha_bias = None;
+            self.segment_map_override = None;
+        }
         self.filter_strength = params.filter_strength.min(100);
         self.filter_sharpness = params.filter_sharpness.min(7);
         self.num_segments = params.num_segments.clamp(1, 4);
@@ -2267,6 +2303,7 @@ impl<'a> Vp8Encoder<'a> {
             let stored_coeffs = self.record_residual_tokens_storing(
                 &macroblock_info,
                 mbx as usize,
+                mby as usize,
                 &y_block_data,
                 &u_block_data,
                 &v_block_data,
@@ -2314,6 +2351,7 @@ impl<'a> Vp8Encoder<'a> {
             let stored_coeffs = self.record_residual_tokens_storing(
                 &macroblock_info,
                 mbx as usize,
+                mby as usize,
                 &y_block_data,
                 &u_block_data,
                 &v_block_data,
@@ -2524,14 +2562,32 @@ impl<'a> Vp8Encoder<'a> {
             self.num_segments = segs;
         }
 
+        // Apply optional 1-pass spatial cue alpha bias before k-means clustering.
+        let (biased_alphas, biased_hist);
+        let (mb_alphas_ref, alpha_hist_ref) = if let Some(ref bias) = self.mb_alpha_bias
+            && bias.len() == analysis.mb_alphas.len()
+        {
+            let mut alphas = Vec::with_capacity(analysis.mb_alphas.len());
+            let mut hist = [0u32; 256];
+            for (&a, &b) in analysis.mb_alphas.iter().zip(bias.iter()) {
+                let adj = (i32::from(a) + i32::from(b)).clamp(0, 255) as u8;
+                alphas.push(adj);
+                hist[adj as usize] += 1;
+            }
+            biased_alphas = alphas;
+            biased_hist = hist;
+            (biased_alphas.as_slice(), &biased_hist)
+        } else {
+            (analysis.mb_alphas.as_slice(), &analysis.alpha_histogram)
+        };
+
         // Use k-means to assign segments
         // weighted_average is computed from final cluster centers, matching libwebp
         let (centers, alpha_to_segment, mid_alpha) =
-            assign_segments_kmeans(&analysis.alpha_histogram, usize::from(self.num_segments));
+            assign_segments_kmeans(alpha_hist_ref, usize::from(self.num_segments));
 
         // Assign segment IDs to macroblocks
-        self.segment_map = analysis
-            .mb_alphas
+        self.segment_map = mb_alphas_ref
             .iter()
             .map(|&alpha| alpha_to_segment[alpha as usize])
             .collect();
@@ -2932,7 +2988,28 @@ impl<'a> Vp8Encoder<'a> {
         let use_segments = self.num_segments > 1;
 
         if use_segments {
-            if let Some(c) = cached {
+            let expected_mbs =
+                usize::from(self.macroblock_width) * usize::from(self.macroblock_height);
+            if let Some(seg_override) = self.segment_map_override.take()
+                && seg_override.len() == expected_mbs
+            {
+                let uv_alpha_avg = cached.map_or(0, |c| c.uv_alpha_avg);
+                if let Some(c) = cached
+                    && let Some((sns, filter, sharp, segs)) = c.auto_tuning
+                {
+                    self.sns_strength = sns;
+                    self.filter_strength = filter;
+                    self.filter_sharpness = sharp;
+                    self.num_segments = segs;
+                }
+                self.segment_map = seg_override;
+                self.fast_mb_hints.clear();
+                self.fast_mb_uv_hints.clear();
+                // Neutral centers so `segment_quant_overrides` sets the exact
+                // error-density-ordered QP spread without SNS fighting it.
+                let neutral_centers = [128u8; 4];
+                self.apply_segment_quantization(lossy_quality, &neutral_centers, 128, uv_alpha_avg);
+            } else if let Some(c) = cached {
                 if let Some((sns, filter, sharp, segs)) = c.auto_tuning {
                     self.sns_strength = sns;
                     self.filter_strength = filter;
@@ -3173,10 +3250,28 @@ impl PreparedLossyFrame {
                 None
             };
 
+            let (biased_alphas, biased_hist);
+            let (mb_alphas_ref, alpha_hist_ref) = if let Some(ref plan) = params.spatial_guidance
+                && let Some(ref bias) = plan.mb_alpha_bias
+                && bias.len() == analysis.mb_alphas.len()
+            {
+                let mut alphas = Vec::with_capacity(analysis.mb_alphas.len());
+                let mut hist = [0u32; 256];
+                for (&a, &b) in analysis.mb_alphas.iter().zip(bias.iter()) {
+                    let adj = (i32::from(a) + i32::from(b)).clamp(0, 255) as u8;
+                    alphas.push(adj);
+                    hist[adj as usize] += 1;
+                }
+                biased_alphas = alphas;
+                biased_hist = hist;
+                (biased_alphas.as_slice(), &biased_hist)
+            } else {
+                (analysis.mb_alphas.as_slice(), &analysis.alpha_histogram)
+            };
+
             let (centers, alpha_to_segment, mid_alpha) =
-                assign_segments_kmeans(&analysis.alpha_histogram, usize::from(eff_segs));
-            let mut segment_map: Vec<u8> = analysis
-                .mb_alphas
+                assign_segments_kmeans(alpha_hist_ref, usize::from(eff_segs));
+            let mut segment_map: Vec<u8> = mb_alphas_ref
                 .iter()
                 .map(|&a| alpha_to_segment[a as usize])
                 .collect();
@@ -3205,6 +3300,16 @@ impl PreparedLossyFrame {
         })
     }
 
+    /// Effective segment count resolved for this prepared frame (`1..=4`).
+    pub(crate) fn effective_num_segments(&self) -> usize {
+        if let Some(ref c) = self.cached_segments
+            && let Some((_, _, _, segs)) = c.auto_tuning
+        {
+            return usize::from(segs.clamp(1, 4));
+        }
+        usize::from(self.params.num_segments.clamp(1, 4))
+    }
+
     /// Encode one trial at `quality` (optionally overriding `method` for fast
     /// coarse bracketing), reusing YUV planes with zero clones and honoring
     /// automatic partition-0 overflow escalation.
@@ -3215,10 +3320,36 @@ impl PreparedLossyFrame {
         stop: &dyn enough::Stop,
         progress: &dyn super::api::EncodeProgress,
     ) -> super::api::EncodeResult<(Vec<u8>, super::api::EncodeStats)> {
+        self.encode_trial_inner(quality, method_override, None, stop, progress)
+    }
+
+    /// Encode one trial at `quality` with explicit spatial RDO guidance
+    /// (`mb_lambda_scale`, `segment_map_override`, `segment_quant_overrides`).
+    pub(crate) fn encode_trial_with_spatial(
+        &mut self,
+        quality: u8,
+        plan: &super::spatial_rdo::SpatialMbPlan,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<(Vec<u8>, super::api::EncodeStats)> {
+        self.encode_trial_inner(quality, None, Some(plan), stop, progress)
+    }
+
+    fn encode_trial_inner(
+        &mut self,
+        quality: u8,
+        method_override: Option<u8>,
+        spatial_override: Option<&super::spatial_rdo::SpatialMbPlan>,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<(Vec<u8>, super::api::EncodeStats)> {
         let mut trial_params = self.params.clone();
         trial_params.lossy_quality = quality.min(100);
         if let Some(m) = method_override {
             trial_params.method = m.min(6);
+        }
+        if let Some(plan) = spatial_override {
+            trial_params.spatial_guidance = Some(alloc::boxed::Box::new(plan.clone()));
         }
         // Only reuse cached segments when method >= 2 (m0/m1 need quality-dependent FastMBAnalyze hints).
         let use_cache = trial_params.method >= 2;
