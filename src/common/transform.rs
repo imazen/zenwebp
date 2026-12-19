@@ -1870,8 +1870,8 @@ fn idct_add_residue_luma16_dispatch_neon(
                 simd_mem::vld1q_s16(<&[i16; 8]>::try_from(lo).unwrap()),
             );
             let in23 = simd_mem::vld1q_s16(<&[i16; 8]>::try_from(hi).unwrap());
-            let (t01, t23) = itransform_pass_neon(_token, in01, in23);
-            let (res01, res23) = itransform_pass_neon(_token, t01, t23);
+            let (t01, t23) = neon_transform::itransform_pass_neon(_token, in01, in23);
+            let (res01, res23) = neon_transform::itransform_pass_neon(_token, t01, t23);
 
             let res_rows: [(int16x8_t, bool); 4] =
                 [(res01, false), (res01, true), (res23, false), (res23, true)];
@@ -2654,7 +2654,7 @@ mod neon_transform {
     /// rows packed as (row0|row1, row2|row3) in i16x8 pairs.
 
     #[rite]
-    fn itransform_pass_neon(
+    pub(super) fn itransform_pass_neon(
         _token: NeonToken,
         in01: int16x8_t,
         in23: int16x8_t,
@@ -2765,8 +2765,8 @@ mod neon_transform {
             let in23 = simd_mem::vld1q_s16(hi.try_into().unwrap());
             coeffs.fill(0);
 
-            let (t01, t23) = itransform_pass_neon(_token, in01, in23);
-            let (res01, res23) = itransform_pass_neon(_token, t01, t23);
+            let (t01, t23) = neon_transform::itransform_pass_neon(_token, in01, in23);
+            let (res01, res23) = neon_transform::itransform_pass_neon(_token, t01, t23);
 
             let res_rows: [(int16x8_t, bool); 4] =
                 [(res01, false), (res01, true), (res23, false), (res23, true)];
