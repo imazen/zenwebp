@@ -85,6 +85,12 @@ fn load_png_rgba(path: &Path) -> (Vec<u8>, u32, u32) {
             .flat_map(|p| [p[0], p[1], p[2], 255])
             .collect(),
         png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::GrayscaleAlpha => buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
         other => panic!("unsupported color type {other:?} in {}", path.display()),
     };
     (rgba, info.width, info.height)
@@ -204,10 +210,20 @@ const ENCODE_LOSSY_FIXTURES: &[Fixture] = &[
 ];
 
 const ENCODE_LOSSLESS_FIXTURES: &[Fixture] = &[
+    // Photos (512px, 576px, 2K)
     Fixture {
         name: "ph_512_cid",
         rel_path: "CID22/CID22-512/validation/792079.png",
     },
+    Fixture {
+        name: "ph_576_flw",
+        rel_path: "gb82/flowers-lossless.png",
+    },
+    Fixture {
+        name: "ph_2k_32",
+        rel_path: "clic2025/final-test/ff32adfa29d4b5de26293352f53cc983d12d3ededd71fe65ca0ef0d887be65c4.png",
+    },
+    // Screenshots (1K-3K, dark/light, alpha UI)
     Fixture {
         name: "sc_1k_term",
         rel_path: "gb82-sc/terminal.png",
@@ -215,6 +231,31 @@ const ENCODE_LOSSLESS_FIXTURES: &[Fixture] = &[
     Fixture {
         name: "sc_2k_wiki",
         rel_path: "gb82-sc/codec_wiki.png",
+    },
+    Fixture {
+        name: "sc_imac_dk",
+        rel_path: "gb82-sc/imac_dark.png",
+    },
+    Fixture {
+        name: "sc_gui",
+        rel_path: "gb82-sc/gui.png",
+    },
+    // Palette & alpha graphics/diagrams (14-color, 253-color alpha, 2K alpha UI)
+    Fixture {
+        name: "sc_win95",
+        rel_path: "gb82-sc/windows95.png",
+    },
+    Fixture {
+        name: "wm_ui_2k",
+        rel_path: "png-conformance/wm_upload_wikimedia_org_c8a458b0cef3d942.png",
+    },
+    Fixture {
+        name: "wm_diag_1",
+        rel_path: "png-conformance/wm_upload_wikimedia_org_3a9fa5185de5c6c8.png",
+    },
+    Fixture {
+        name: "wm_diag_2",
+        rel_path: "png-conformance/wm_upload_wikimedia_org_45634e241d7821a3.png",
     },
 ];
 
@@ -478,11 +519,42 @@ fn bench_lossless_encode(suite: &mut zenbench::Suite) {
     let root = codec_corpus_dir();
     eprintln!("=== lossless_encode: zenwebp vs libwebp (q75, exact=true, m0/2/4/5/6) ===");
 
+    let print_sizes = std::env::var_os("ZENWEBP_BENCH_SIZES").is_some();
+
     for f in ENCODE_LOSSLESS_FIXTURES {
         let (rgba, w, h) = load_png_rgba(&root.join(f.rel_path));
         let pixels = u64::from(w) * u64::from(h);
 
         for &m in &[0u8, 2, 4, 5, 6] {
+            if print_sizes {
+                let cfg_check = zenwebp::LosslessConfig::new()
+                    .with_quality(75.0)
+                    .with_method(m)
+                    .with_exact(true);
+                let zen_bytes = zenwebp::EncodeRequest::lossless(
+                    &cfg_check,
+                    &rgba,
+                    zenwebp::PixelLayout::Rgba8,
+                    w,
+                    h,
+                )
+                .encode()
+                .expect("zenwebp lossless encode")
+                .len();
+                let lib_bytes = webpx::EncoderConfig::new_lossless()
+                    .quality(75.0)
+                    .method(m)
+                    .exact(true)
+                    .encode_rgba(&rgba, w, h, webpx::Unstoppable)
+                    .expect("libwebp lossless encode")
+                    .len();
+                let pct = (zen_bytes as f64 - lib_bytes as f64) / lib_bytes as f64 * 100.0;
+                eprintln!(
+                    "  {}_m{m}: {}x{} zen={zen_bytes}B lib={lib_bytes}B ({pct:+.2}%)",
+                    f.name, w, h
+                );
+            }
+
             let label = format!("lossless_enc_{}_m{m}", f.name);
             let d1 = rgba.clone();
             let d2 = rgba.clone();
