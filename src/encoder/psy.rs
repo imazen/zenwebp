@@ -24,6 +24,7 @@
 //!   for adaptive quantization based on local texture complexity.
 
 use super::tables::{VP8_WEIGHT_TRELLIS, VP8_WEIGHT_Y};
+use archmage::prelude::*;
 
 /// Enhanced luma CSF weights with steeper HF rolloff than VP8_WEIGHT_Y.
 ///
@@ -435,31 +436,23 @@ fn edge_strength_4x4(block: &[u8], stride: usize) -> u32 {
 /// * `src` - Y source pixels for this macroblock (accessed with given stride)
 /// * `stride` - Row stride of source buffer
 pub(crate) fn compute_masking_alpha(src: &[u8], stride: usize) -> u8 {
-    let mut total_ac_energy = 0u64;
-    let mut total_luminance = 0u32;
-    let mut max_edge_strength = 0u32;
-    let mut min_block_activity = u32::MAX;
+    let (total_ac_energy, total_luminance, max_edge_strength, min_block_activity) =
+        compute_masking_stats(src, stride);
+    finalize_masking_alpha(
+        total_ac_energy,
+        total_luminance,
+        max_edge_strength,
+        min_block_activity,
+    )
+}
 
-    // Analyze each 4x4 sub-block
-    for by in 0..4 {
-        for bx in 0..4 {
-            let base = by * 4 * stride + bx * 4;
-            let block = &src[base..];
-
-            // 1. AC energy (texture complexity in transform domain)
-            let ac = ac_energy_4x4(block, stride);
-            total_ac_energy += ac as u64;
-            min_block_activity = min_block_activity.min(ac);
-
-            // 2. Luminance for Weber's law
-            total_luminance += block_luminance_4x4(block, stride) as u32;
-
-            // 3. Edge detection
-            let edge = edge_strength_4x4(block, stride);
-            max_edge_strength = max_edge_strength.max(edge);
-        }
-    }
-
+#[inline]
+fn finalize_masking_alpha(
+    total_ac_energy: u64,
+    total_luminance: u32,
+    max_edge_strength: u32,
+    min_block_activity: u32,
+) -> u8 {
     // Average metrics
     let avg_ac_energy = (total_ac_energy / 16) as u32;
     let avg_luminance = total_luminance / 16;
@@ -518,6 +511,332 @@ pub(crate) fn compute_masking_alpha(src: &[u8], stride: usize) -> u8 {
         .saturating_sub(uniformity_penalty);
 
     final_alpha.min(255) as u8
+}
+
+/// Fused per-MB masking statistics: `(total_ac_energy, total_luminance, max_edge_strength, min_block_activity)`.
+#[inline]
+fn compute_masking_stats(src: &[u8], stride: usize) -> (u64, u32, u32, u32) {
+    incant!(
+        compute_masking_stats_dispatch(src, stride),
+        [v3, neon, scalar]
+    )
+}
+
+#[inline]
+fn compute_masking_stats_dispatch_scalar(
+    _token: ScalarToken,
+    src: &[u8],
+    stride: usize,
+) -> (u64, u32, u32, u32) {
+    let mut total_ac_energy = 0u64;
+    let mut total_luminance = 0u32;
+    let mut max_edge_strength = 0u32;
+    let mut min_block_activity = u32::MAX;
+
+    for by in 0..4 {
+        for bx in 0..4 {
+            let base = by * 4 * stride + bx * 4;
+            let block = &src[base..];
+
+            let ac = ac_energy_4x4(block, stride);
+            total_ac_energy += ac as u64;
+            min_block_activity = min_block_activity.min(ac);
+            total_luminance += block_luminance_4x4(block, stride) as u32;
+            let edge = edge_strength_4x4(block, stride);
+            max_edge_strength = max_edge_strength.max(edge);
+        }
+    }
+
+    (
+        total_ac_energy,
+        total_luminance,
+        max_edge_strength,
+        min_block_activity,
+    )
+}
+
+/// Sum each 64-bit group of four i16 lanes into four u32 block totals.
+#[cfg(target_arch = "x86_64")]
+#[rite]
+fn sum4_groups_i16(_token: X64V3Token, v: __m256i, ones: __m256i) -> [u32; 4] {
+    let p = _mm256_madd_epi16(v, ones);
+    let h = _mm256_hadd_epi32(p, p);
+    let lo = _mm256_castsi256_si128(h);
+    let hi = _mm256_extracti128_si256::<1>(h);
+    [
+        _mm_cvtsi128_si32(lo) as u32,
+        _mm_extract_epi32::<1>(lo) as u32,
+        _mm_cvtsi128_si32(hi) as u32,
+        _mm_extract_epi32::<1>(hi) as u32,
+    ]
+}
+
+/// 4-point horizontal Hadamard across all four 64-bit groups simultaneously.
+/// Input `[c0, c1, c2, c3]` -> `[c0+c2+c1+c3, -(c0+c2-c1-c3), -(c0-c2+c1-c3), c0-c2-c1+c3]`
+/// so lane 0 is exact DC sum (non-negative for row 0) and `|lanes|` match the exact 4 WHT coeffs.
+#[cfg(target_arch = "x86_64")]
+#[rite]
+fn hadamard4_horiz_v3(
+    _token: X64V3Token,
+    t: __m256i,
+    sign_hi32: __m256i,
+    sign_odd: __m256i,
+    swap_16_mask: __m256i,
+) -> __m256i {
+    let s = _mm256_shuffle_epi32::<0b10_11_00_01>(t);
+    let u = _mm256_add_epi16(t, _mm256_sign_epi16(s, sign_hi32));
+    let v = _mm256_shuffle_epi8(u, swap_16_mask);
+    _mm256_add_epi16(u, _mm256_sign_epi16(v, sign_odd))
+}
+
+/// AVX2 fused masking stats: processes each 4-row strip (all four 4x4 blocks
+/// simultaneously) in a single pass over the 16x16 source pixels, computing
+/// 4x4 Walsh-Hadamard AC energy, per-block DC luminance, and horizontal/vertical
+/// edge strength bit-exact with scalar.
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn compute_masking_stats_dispatch_v3(
+    _token: X64V3Token,
+    src: &[u8],
+    stride: usize,
+) -> (u64, u32, u32, u32) {
+    use archmage::intrinsics::x86_64 as simd_mem;
+
+    assert!(src.len() >= 15 * stride + 16);
+
+    let ones = _mm256_set1_epi16(1);
+    // Per 64-bit group of 4 i16 lanes: [+1, +1, -1, -1]
+    let sign_hi32 = _mm256_setr_epi16(1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1);
+    // Per 64-bit group of 4 i16 lanes: [+1, -1, +1, -1]
+    let sign_odd = _mm256_setr_epi16(1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1);
+    // Swap adjacent 16-bit lanes within each 32-bit dword: [x0, x1] -> [x1, x0]
+    let swap_16_mask = _mm256_setr_epi8(
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9,
+        14, 15, 12, 13,
+    );
+    // Mask to zero lane 0 (DC) in every 64-bit group of 4 i16 lanes
+    let ac_mask = _mm256_setr_epi16(0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1);
+    // Mask to keep only lane 0 (DC) in every 64-bit group of 4 i16 lanes
+    let dc_mask = _mm256_setr_epi16(-1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0);
+
+    let mut total_ac_energy = 0u64;
+    let mut total_luminance = 0u32;
+    let mut max_edge_strength = 0u32;
+    let mut min_block_activity = u32::MAX;
+
+    for by in 0..4 {
+        let row0 = by * 4 * stride;
+        let r0 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(
+            <&[u8; 16]>::try_from(&src[row0..row0 + 16]).unwrap(),
+        ));
+        let r1 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(
+            <&[u8; 16]>::try_from(&src[row0 + stride..row0 + stride + 16]).unwrap(),
+        ));
+        let r2 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(
+            <&[u8; 16]>::try_from(&src[row0 + stride * 2..row0 + stride * 2 + 16]).unwrap(),
+        ));
+        let r3 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(
+            <&[u8; 16]>::try_from(&src[row0 + stride * 3..row0 + stride * 3 + 16]).unwrap(),
+        ));
+
+        // 1. Horizontal edge strength (vertical gradients |r1-r0| + |r2-r1| + |r3-r2|)
+        let hsum = _mm256_add_epi16(
+            _mm256_add_epi16(
+                _mm256_abs_epi16(_mm256_sub_epi16(r1, r0)),
+                _mm256_abs_epi16(_mm256_sub_epi16(r2, r1)),
+            ),
+            _mm256_abs_epi16(_mm256_sub_epi16(r3, r2)),
+        );
+        let h_edges = sum4_groups_i16(_token, hsum, ones);
+
+        // 2. Vertical edge strength (horizontal gradients |p[x+1]-p[x]| for x=0..3).
+        //    Shuffling [p0, p1, p2, p3] -> [p1, p2, p3, p3] makes lane 3 diff == 0.
+        macro_rules! row_vdiff {
+            ($r:expr) => {{
+                let shifted = _mm256_shufflehi_epi16::<0b11_11_10_01>(_mm256_shufflelo_epi16::<
+                    0b11_11_10_01,
+                >($r));
+                _mm256_abs_epi16(_mm256_sub_epi16(shifted, $r))
+            }};
+        }
+        let vsum = _mm256_add_epi16(
+            _mm256_add_epi16(row_vdiff!(r0), row_vdiff!(r1)),
+            _mm256_add_epi16(row_vdiff!(r2), row_vdiff!(r3)),
+        );
+        let v_edges = sum4_groups_i16(_token, vsum, ones);
+
+        // 3. 4x4 Walsh-Hadamard transform (vertical pass first, then horizontal)
+        let a0 = _mm256_add_epi16(r0, r2);
+        let a1 = _mm256_add_epi16(r1, r3);
+        let a2 = _mm256_sub_epi16(r1, r3);
+        let a3 = _mm256_sub_epi16(r0, r2);
+
+        let t0 = _mm256_add_epi16(a0, a1);
+        let t1 = _mm256_add_epi16(a3, a2);
+        let t2 = _mm256_sub_epi16(a3, a2);
+        let t3 = _mm256_sub_epi16(a0, a1);
+
+        let h0 = hadamard4_horiz_v3(_token, t0, sign_hi32, sign_odd, swap_16_mask);
+        let h1 = hadamard4_horiz_v3(_token, t1, sign_hi32, sign_odd, swap_16_mask);
+        let h2 = hadamard4_horiz_v3(_token, t2, sign_hi32, sign_odd, swap_16_mask);
+        let h3 = hadamard4_horiz_v3(_token, t3, sign_hi32, sign_odd, swap_16_mask);
+
+        // Per-block luminance = (dc_sum >> 4), truncated per 4x4 block before summing.
+        let lum_vec = _mm256_srli_epi16::<4>(_mm256_and_si256(h0, dc_mask));
+        let lums = sum4_groups_i16(_token, lum_vec, ones);
+
+        // AC energy = sum of |15 AC coeffs| (each column sum <= 4*2040 = 8160, fits in i16).
+        let ac_vec = _mm256_add_epi16(
+            _mm256_add_epi16(
+                _mm256_and_si256(_mm256_abs_epi16(h0), ac_mask),
+                _mm256_abs_epi16(h1),
+            ),
+            _mm256_add_epi16(_mm256_abs_epi16(h2), _mm256_abs_epi16(h3)),
+        );
+        let acs = sum4_groups_i16(_token, ac_vec, ones);
+
+        for bx in 0..4 {
+            let ac = acs[bx];
+            total_ac_energy += ac as u64;
+            min_block_activity = min_block_activity.min(ac);
+            total_luminance += lums[bx];
+            max_edge_strength = max_edge_strength.max(h_edges[bx].max(v_edges[bx]));
+        }
+    }
+
+    (
+        total_ac_energy,
+        total_luminance,
+        max_edge_strength,
+        min_block_activity,
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[rite]
+fn hadamard4_horiz_neon(
+    _token: NeonToken,
+    t: int16x8_t,
+    sign_hi32: int16x8_t,
+    sign_odd: int16x8_t,
+) -> int16x8_t {
+    let s = vreinterpretq_s16_s32(vrev64q_s32(vreinterpretq_s32_s16(t)));
+    let u = vaddq_s16(t, vmulq_s16(s, sign_hi32));
+    let v = vrev32q_s16(u);
+    vaddq_s16(u, vmulq_s16(v, sign_odd))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[rite]
+fn sum2_groups_s16(_token: NeonToken, v: int16x8_t) -> (u32, u32) {
+    let p = vpaddlq_s16(v);
+    let lo = vaddv_s32(vget_low_s32(p)) as u32;
+    let hi = vaddv_s32(vget_high_s32(p)) as u32;
+    (lo, hi)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[rite]
+fn row_vdiff_neon(_token: NeonToken, r: int16x8_t) -> int16x8_t {
+    let lo = vget_low_s16(r);
+    let hi = vget_high_s16(r);
+    let lo_sh = vext_s16::<1>(lo, vdup_lane_s16::<3>(lo));
+    let hi_sh = vext_s16::<1>(hi, vdup_lane_s16::<3>(hi));
+    vabdq_s16(vcombine_s16(lo_sh, hi_sh), r)
+}
+
+/// NEON fused masking stats: processes two 4x4 blocks at a time in 128-bit NEON
+/// registers, computing Hadamard AC energy, per-block luminance, and edges in
+/// one pass bit-exact with scalar.
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn compute_masking_stats_dispatch_neon(
+    _token: NeonToken,
+    src: &[u8],
+    stride: usize,
+) -> (u64, u32, u32, u32) {
+    use archmage::intrinsics::aarch64 as simd_mem;
+
+    assert!(src.len() >= 15 * stride + 16);
+
+    let sign_hi32 = simd_mem::vld1q_s16(&[1, 1, -1, -1, 1, 1, -1, -1]);
+    let sign_odd = simd_mem::vld1q_s16(&[1, -1, 1, -1, 1, -1, 1, -1]);
+    let ac_mask = simd_mem::vld1q_s16(&[0, -1, -1, -1, 0, -1, -1, -1]);
+
+    let mut total_ac_energy = 0u64;
+    let mut total_luminance = 0u32;
+    let mut max_edge_strength = 0u32;
+    let mut min_block_activity = u32::MAX;
+
+    for by in 0..4 {
+        let row_base = by * 4 * stride;
+        for half in 0..2 {
+            let off = row_base + half * 8;
+            let r0 = vreinterpretq_s16_u16(vmovl_u8(simd_mem::vld1_u8(
+                <&[u8; 8]>::try_from(&src[off..off + 8]).unwrap(),
+            )));
+            let r1 = vreinterpretq_s16_u16(vmovl_u8(simd_mem::vld1_u8(
+                <&[u8; 8]>::try_from(&src[off + stride..off + stride + 8]).unwrap(),
+            )));
+            let r2 = vreinterpretq_s16_u16(vmovl_u8(simd_mem::vld1_u8(
+                <&[u8; 8]>::try_from(&src[off + stride * 2..off + stride * 2 + 8]).unwrap(),
+            )));
+            let r3 = vreinterpretq_s16_u16(vmovl_u8(simd_mem::vld1_u8(
+                <&[u8; 8]>::try_from(&src[off + stride * 3..off + stride * 3 + 8]).unwrap(),
+            )));
+
+            // Horizontal edges (vertical gradients)
+            let hsum = vaddq_s16(
+                vaddq_s16(vabdq_s16(r1, r0), vabdq_s16(r2, r1)),
+                vabdq_s16(r3, r2),
+            );
+            let (h0_e, h1_e) = sum2_groups_s16(_token, hsum);
+
+            // Vertical edges (horizontal gradients)
+            let vsum = vaddq_s16(
+                vaddq_s16(row_vdiff_neon(_token, r0), row_vdiff_neon(_token, r1)),
+                vaddq_s16(row_vdiff_neon(_token, r2), row_vdiff_neon(_token, r3)),
+            );
+            let (v0_e, v1_e) = sum2_groups_s16(_token, vsum);
+
+            // 4x4 Walsh-Hadamard (vertical then horizontal)
+            let a0 = vaddq_s16(r0, r2);
+            let a1 = vaddq_s16(r1, r3);
+            let a2 = vsubq_s16(r1, r3);
+            let a3 = vsubq_s16(r0, r2);
+
+            let t0 = vaddq_s16(a0, a1);
+            let t1 = vaddq_s16(a3, a2);
+            let t2 = vsubq_s16(a3, a2);
+            let t3 = vsubq_s16(a0, a1);
+
+            let h0 = hadamard4_horiz_neon(_token, t0, sign_hi32, sign_odd);
+            let h1 = hadamard4_horiz_neon(_token, t1, sign_hi32, sign_odd);
+            let h2 = hadamard4_horiz_neon(_token, t2, sign_hi32, sign_odd);
+            let h3 = hadamard4_horiz_neon(_token, t3, sign_hi32, sign_odd);
+
+            let lum0 = (vgetq_lane_s16::<0>(h0) as u32) >> 4;
+            let lum1 = (vgetq_lane_s16::<4>(h0) as u32) >> 4;
+            total_luminance += lum0 + lum1;
+
+            let ac_vec = vaddq_s16(
+                vaddq_s16(vandq_s16(vabsq_s16(h0), ac_mask), vabsq_s16(h1)),
+                vaddq_s16(vabsq_s16(h2), vabsq_s16(h3)),
+            );
+            let (ac0, ac1) = sum2_groups_s16(_token, ac_vec);
+
+            total_ac_energy += (ac0 + ac1) as u64;
+            min_block_activity = min_block_activity.min(ac0).min(ac1);
+            max_edge_strength = max_edge_strength.max(h0_e.max(v0_e)).max(h1_e.max(v1_e));
+        }
+    }
+
+    (
+        total_ac_energy,
+        total_luminance,
+        max_edge_strength,
+        min_block_activity,
+    )
 }
 
 //------------------------------------------------------------------------------
@@ -721,5 +1040,60 @@ mod tests {
             cost_high > cost_low,
             "Higher strength should give higher penalty"
         );
+    }
+
+    #[test]
+    fn test_compute_masking_stats_simd_matches_scalar() {
+        let mut s = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || -> u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+
+        // Edge cases: all 0, all 255, checkerboard, sharp H/V edges, gradients, random with varied strides
+        let strides = [16usize, 17, 24, 32, 64];
+        for &stride in &strides {
+            let mut buf = alloc::vec![0u8; stride * 16];
+            // Flat 0 and flat 255
+            for fill in [0u8, 128, 255] {
+                buf.fill(fill);
+                assert_eq!(
+                    compute_masking_stats(&buf, stride),
+                    compute_masking_stats_dispatch_scalar(ScalarToken, &buf, stride),
+                    "flat fill={fill} stride={stride}"
+                );
+            }
+            // Checkerboard (maximum AC energy and edges)
+            for y in 0..16 {
+                for x in 0..16 {
+                    buf[y * stride + x] = if (x + y) & 1 == 0 { 0 } else { 255 };
+                }
+            }
+            assert_eq!(
+                compute_masking_stats(&buf, stride),
+                compute_masking_stats_dispatch_scalar(ScalarToken, &buf, stride),
+                "checkerboard stride={stride}"
+            );
+            // Random patterns across multiple amplitudes
+            for case in 0..200 {
+                let spread = [4u64, 32, 128, 256][case % 4];
+                let base = (next() % (257 - spread)) as u8;
+                for y in 0..16 {
+                    for x in 0..16 {
+                        buf[y * stride + x] = base.wrapping_add((next() % spread) as u8);
+                    }
+                }
+                let simd_stats = compute_masking_stats(&buf, stride);
+                let scal_stats = compute_masking_stats_dispatch_scalar(ScalarToken, &buf, stride);
+                assert_eq!(simd_stats, scal_stats, "random case={case} stride={stride}");
+                assert_eq!(
+                    compute_masking_alpha(&buf, stride),
+                    finalize_masking_alpha(scal_stats.0, scal_stats.1, scal_stats.2, scal_stats.3),
+                    "alpha case={case} stride={stride}"
+                );
+            }
+        }
     }
 }
