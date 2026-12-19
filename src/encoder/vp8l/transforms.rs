@@ -293,19 +293,10 @@ fn predict(mode: PredictorMode, left: u32, top: u32, top_left: u32, top_right: u
     }
 }
 
-/// Average two pixels component-wise.
-#[inline]
+/// Average two pixels component-wise (floor `(a + b) / 2` per byte, SWAR).
+#[inline(always)]
 fn average2(a: u32, b: u32) -> u32 {
-    let aa = argb_alpha(a) as u16 + argb_alpha(b) as u16;
-    let ar = argb_red(a) as u16 + argb_red(b) as u16;
-    let ag = argb_green(a) as u16 + argb_green(b) as u16;
-    let ab = argb_blue(a) as u16 + argb_blue(b) as u16;
-    make_argb(
-        (aa / 2) as u8,
-        (ar / 2) as u8,
-        (ag / 2) as u8,
-        (ab / 2) as u8,
-    )
+    (a & b) + (((a ^ b) & 0xfefe_fefe) >> 1)
 }
 
 /// Select predictor: choose left or top based on gradient.
@@ -366,14 +357,632 @@ fn clamp_add_subtract_half(left: u32, top: u32, top_left: u32) -> u32 {
     make_argb(a, r, g, b)
 }
 
-/// Compute residual (pixel - prediction) with wrapping.
+/// Compute residual (pixel - prediction) with per-byte wrapping (SWAR).
 #[inline(always)]
 fn residual(pixel: u32, pred: u32) -> u32 {
-    let a = argb_alpha(pixel).wrapping_sub(argb_alpha(pred));
-    let r = argb_red(pixel).wrapping_sub(argb_red(pred));
-    let g = argb_green(pixel).wrapping_sub(argb_green(pred));
-    let b = argb_blue(pixel).wrapping_sub(argb_blue(pred));
-    make_argb(a, r, g, b)
+    let lo = (pixel & 0x00ff_00ff)
+        .wrapping_add(0x0100_0100)
+        .wrapping_sub(pred & 0x00ff_00ff)
+        & 0x00ff_00ff;
+    let hi = ((pixel >> 8) & 0x00ff_00ff)
+        .wrapping_add(0x0100_0100)
+        .wrapping_sub((pred >> 8) & 0x00ff_00ff)
+        & 0x00ff_00ff;
+    lo | (hi << 8)
+}
+
+/// Scalar interior predictor-sub for one row slice (`mode` hoisted outside loop).
+#[inline]
+fn predict_sub_row_scalar(
+    mode: PredictorMode,
+    cur: &[u32],
+    left: &[u32],
+    top: &[u32],
+    top_left: &[u32],
+    top_right: &[u32],
+    out: &mut [u32],
+) {
+    let n = out.len();
+    let cur = &cur[..n];
+    let left = &left[..n];
+    let top = &top[..n];
+    let top_left = &top_left[..n];
+    let top_right = &top_right[..n];
+    match mode {
+        PredictorMode::Black => {
+            for i in 0..n {
+                out[i] = residual(cur[i], 0xff00_0000);
+            }
+        }
+        PredictorMode::Left => {
+            for i in 0..n {
+                out[i] = residual(cur[i], left[i]);
+            }
+        }
+        PredictorMode::Top => {
+            for i in 0..n {
+                out[i] = residual(cur[i], top[i]);
+            }
+        }
+        PredictorMode::TopRight => {
+            for i in 0..n {
+                out[i] = residual(cur[i], top_right[i]);
+            }
+        }
+        PredictorMode::TopLeft => {
+            for i in 0..n {
+                out[i] = residual(cur[i], top_left[i]);
+            }
+        }
+        PredictorMode::AvgAvgLtrT => {
+            for i in 0..n {
+                out[i] = residual(cur[i], average2(average2(left[i], top_right[i]), top[i]));
+            }
+        }
+        PredictorMode::AvgLTl => {
+            for i in 0..n {
+                out[i] = residual(cur[i], average2(left[i], top_left[i]));
+            }
+        }
+        PredictorMode::AvgLT => {
+            for i in 0..n {
+                out[i] = residual(cur[i], average2(left[i], top[i]));
+            }
+        }
+        PredictorMode::AvgTlT => {
+            for i in 0..n {
+                out[i] = residual(cur[i], average2(top_left[i], top[i]));
+            }
+        }
+        PredictorMode::AvgTTr => {
+            for i in 0..n {
+                out[i] = residual(cur[i], average2(top[i], top_right[i]));
+            }
+        }
+        PredictorMode::AvgAvgLTlAvgTTr => {
+            for i in 0..n {
+                out[i] = residual(
+                    cur[i],
+                    average2(
+                        average2(left[i], top_left[i]),
+                        average2(top[i], top_right[i]),
+                    ),
+                );
+            }
+        }
+        PredictorMode::Select => {
+            for i in 0..n {
+                out[i] = residual(cur[i], select(left[i], top[i], top_left[i]));
+            }
+        }
+        PredictorMode::ClampAddSubtractFull => {
+            for i in 0..n {
+                out[i] = residual(
+                    cur[i],
+                    clamp_add_subtract_full(left[i], top[i], top_left[i]),
+                );
+            }
+        }
+        PredictorMode::ClampAddSubtractHalf => {
+            for i in 0..n {
+                out[i] = residual(
+                    cur[i],
+                    clamp_add_subtract_half(left[i], top[i], top_left[i]),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[rite]
+fn avg2_v3(_token: X64V3Token, a: __m256i, b: __m256i) -> __m256i {
+    let fe = _mm256_set1_epi8(0xfeu8 as i8);
+    let xor_half = _mm256_srli_epi16(_mm256_and_si256(_mm256_xor_si256(a, b), fe), 1);
+    _mm256_add_epi8(_mm256_and_si256(a, b), xor_half)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[rite]
+fn predict_sub_row_v3(
+    _token: X64V3Token,
+    mode: PredictorMode,
+    cur: &[u32],
+    left: &[u32],
+    top: &[u32],
+    top_left: &[u32],
+    top_right: &[u32],
+    out: &mut [u32],
+) {
+    let n = out.len();
+    let simd_n = n & !7;
+    let mut i = 0usize;
+
+    macro_rules! ld8 {
+        ($s:expr) => {
+            simd_mem::_mm256_loadu_si256($s[i..].first_chunk::<8>().unwrap())
+        };
+    }
+    macro_rules! loop8 {
+        ($pred:expr) => {
+            while i < simd_n {
+                let c = ld8!(cur);
+                let pred = $pred;
+                simd_mem::_mm256_storeu_si256(
+                    out[i..].first_chunk_mut::<8>().unwrap(),
+                    _mm256_sub_epi8(c, pred),
+                );
+                i += 8;
+            }
+        };
+    }
+
+    match mode {
+        PredictorMode::Black => {
+            let black = _mm256_set1_epi32(0xff00_0000u32 as i32);
+            loop8!(black);
+        }
+        PredictorMode::Left => loop8!(ld8!(left)),
+        PredictorMode::Top => loop8!(ld8!(top)),
+        PredictorMode::TopRight => loop8!(ld8!(top_right)),
+        PredictorMode::TopLeft => loop8!(ld8!(top_left)),
+        PredictorMode::AvgAvgLtrT => {
+            loop8!(avg2_v3(
+                _token,
+                avg2_v3(_token, ld8!(left), ld8!(top_right)),
+                ld8!(top)
+            ));
+        }
+        PredictorMode::AvgLTl => loop8!(avg2_v3(_token, ld8!(left), ld8!(top_left))),
+        PredictorMode::AvgLT => loop8!(avg2_v3(_token, ld8!(left), ld8!(top))),
+        PredictorMode::AvgTlT => loop8!(avg2_v3(_token, ld8!(top_left), ld8!(top))),
+        PredictorMode::AvgTTr => loop8!(avg2_v3(_token, ld8!(top), ld8!(top_right))),
+        PredictorMode::AvgAvgLTlAvgTTr => {
+            loop8!(avg2_v3(
+                _token,
+                avg2_v3(_token, ld8!(left), ld8!(top_left)),
+                avg2_v3(_token, ld8!(top), ld8!(top_right))
+            ));
+        }
+        PredictorMode::Select => {
+            let ones8 = _mm256_set1_epi8(1);
+            let ones16 = _mm256_set1_epi16(1);
+            loop8!({
+                let (l, t, tl) = (ld8!(left), ld8!(top), ld8!(top_left));
+                let abs_t_tl = _mm256_or_si256(_mm256_subs_epu8(t, tl), _mm256_subs_epu8(tl, t));
+                let abs_l_tl = _mm256_or_si256(_mm256_subs_epu8(l, tl), _mm256_subs_epu8(tl, l));
+                let p_left = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_t_tl, ones8), ones16);
+                let p_top = _mm256_madd_epi16(_mm256_maddubs_epi16(abs_l_tl, ones8), ones16);
+                _mm256_blendv_epi8(t, l, _mm256_cmpgt_epi32(p_top, p_left))
+            });
+        }
+        PredictorMode::ClampAddSubtractFull => {
+            let zero = _mm256_setzero_si256();
+            loop8!({
+                let (l, t, tl) = (ld8!(left), ld8!(top), ld8!(top_left));
+                let lo = _mm256_sub_epi16(
+                    _mm256_add_epi16(_mm256_unpacklo_epi8(l, zero), _mm256_unpacklo_epi8(t, zero)),
+                    _mm256_unpacklo_epi8(tl, zero),
+                );
+                let hi = _mm256_sub_epi16(
+                    _mm256_add_epi16(_mm256_unpackhi_epi8(l, zero), _mm256_unpackhi_epi8(t, zero)),
+                    _mm256_unpackhi_epi8(tl, zero),
+                );
+                _mm256_packus_epi16(lo, hi)
+            });
+        }
+        PredictorMode::ClampAddSubtractHalf => {
+            let zero = _mm256_setzero_si256();
+            loop8!({
+                let (l, t, tl) = (ld8!(left), ld8!(top), ld8!(top_left));
+                let avg = avg2_v3(_token, l, t);
+                let (avg_lo, avg_hi) = (
+                    _mm256_unpacklo_epi8(avg, zero),
+                    _mm256_unpackhi_epi8(avg, zero),
+                );
+                let d_lo = _mm256_sub_epi16(avg_lo, _mm256_unpacklo_epi8(tl, zero));
+                let d_hi = _mm256_sub_epi16(avg_hi, _mm256_unpackhi_epi8(tl, zero));
+                // Truncating division toward zero: (d + (d < 0 ? 1 : 0)) >> 1.
+                let half_lo =
+                    _mm256_srai_epi16(_mm256_add_epi16(d_lo, _mm256_srli_epi16(d_lo, 15)), 1);
+                let half_hi =
+                    _mm256_srai_epi16(_mm256_add_epi16(d_hi, _mm256_srli_epi16(d_hi, 15)), 1);
+                _mm256_packus_epi16(
+                    _mm256_add_epi16(avg_lo, half_lo),
+                    _mm256_add_epi16(avg_hi, half_hi),
+                )
+            });
+        }
+    }
+
+    if i < n {
+        predict_sub_row_scalar(
+            mode,
+            &cur[i..n],
+            &left[i..n],
+            &top[i..n],
+            &top_left[i..n],
+            &top_right[i..n],
+            &mut out[i..n],
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[rite]
+fn predict_sub_row_neon(
+    _token: NeonToken,
+    mode: PredictorMode,
+    cur: &[u32],
+    left: &[u32],
+    top: &[u32],
+    top_left: &[u32],
+    top_right: &[u32],
+    out: &mut [u32],
+) {
+    let n = out.len();
+    let simd_n = n & !3;
+    let mut i = 0usize;
+
+    macro_rules! ld4 {
+        ($s:expr) => {
+            vreinterpretq_u8_u32(simd_mem::vld1q_u32($s[i..].first_chunk::<4>().unwrap()))
+        };
+    }
+    macro_rules! loop4 {
+        ($pred:expr) => {
+            while i < simd_n {
+                let c = ld4!(cur);
+                let pred = $pred;
+                simd_mem::vst1q_u32(
+                    out[i..].first_chunk_mut::<4>().unwrap(),
+                    vreinterpretq_u32_u8(vsubq_u8(c, pred)),
+                );
+                i += 4;
+            }
+        };
+    }
+
+    match mode {
+        PredictorMode::Black => {
+            let black = vreinterpretq_u8_u32(vdupq_n_u32(0xff00_0000));
+            loop4!(black);
+        }
+        PredictorMode::Left => loop4!(ld4!(left)),
+        PredictorMode::Top => loop4!(ld4!(top)),
+        PredictorMode::TopRight => loop4!(ld4!(top_right)),
+        PredictorMode::TopLeft => loop4!(ld4!(top_left)),
+        PredictorMode::AvgAvgLtrT => {
+            loop4!(vhaddq_u8(vhaddq_u8(ld4!(left), ld4!(top_right)), ld4!(top)))
+        }
+        PredictorMode::AvgLTl => loop4!(vhaddq_u8(ld4!(left), ld4!(top_left))),
+        PredictorMode::AvgLT => loop4!(vhaddq_u8(ld4!(left), ld4!(top))),
+        PredictorMode::AvgTlT => loop4!(vhaddq_u8(ld4!(top_left), ld4!(top))),
+        PredictorMode::AvgTTr => loop4!(vhaddq_u8(ld4!(top), ld4!(top_right))),
+        PredictorMode::AvgAvgLTlAvgTTr => {
+            loop4!(vhaddq_u8(
+                vhaddq_u8(ld4!(left), ld4!(top_left)),
+                vhaddq_u8(ld4!(top), ld4!(top_right))
+            ));
+        }
+        PredictorMode::Select => {
+            loop4!({
+                let (l, t, tl) = (ld4!(left), ld4!(top), ld4!(top_left));
+                let p_left = vpaddlq_u16(vpaddlq_u8(vabdq_u8(t, tl)));
+                let p_top = vpaddlq_u16(vpaddlq_u8(vabdq_u8(l, tl)));
+                vbslq_u8(vreinterpretq_u8_u32(vcgtq_u32(p_top, p_left)), l, t)
+            });
+        }
+        PredictorMode::ClampAddSubtractFull => {
+            loop4!({
+                let (l, t, tl) = (ld4!(left), ld4!(top), ld4!(top_left));
+                let lo = vsubq_s16(
+                    vreinterpretq_s16_u16(vaddl_u8(vget_low_u8(l), vget_low_u8(t))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(tl))),
+                );
+                let hi = vsubq_s16(
+                    vreinterpretq_s16_u16(vaddl_u8(vget_high_u8(l), vget_high_u8(t))),
+                    vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(tl))),
+                );
+                vcombine_u8(vqmovun_s16(lo), vqmovun_s16(hi))
+            });
+        }
+        PredictorMode::ClampAddSubtractHalf => {
+            loop4!({
+                let (l, t, tl) = (ld4!(left), ld4!(top), ld4!(top_left));
+                let avg = vhaddq_u8(l, t);
+                let avg_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(avg)));
+                let avg_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(avg)));
+                let d_lo = vsubq_s16(avg_lo, vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(tl))));
+                let d_hi = vsubq_s16(avg_hi, vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(tl))));
+                let half_lo = vshrq_n_s16::<1>(vaddq_s16(
+                    d_lo,
+                    vreinterpretq_s16_u16(vshrq_n_u16::<15>(vreinterpretq_u16_s16(d_lo))),
+                ));
+                let half_hi = vshrq_n_s16::<1>(vaddq_s16(
+                    d_hi,
+                    vreinterpretq_s16_u16(vshrq_n_u16::<15>(vreinterpretq_u16_s16(d_hi))),
+                ));
+                vcombine_u8(
+                    vqmovun_s16(vaddq_s16(avg_lo, half_lo)),
+                    vqmovun_s16(vaddq_s16(avg_hi, half_hi)),
+                )
+            });
+        }
+    }
+
+    if i < n {
+        predict_sub_row_scalar(
+            mode,
+            &cur[i..n],
+            &left[i..n],
+            &top[i..n],
+            &top_left[i..n],
+            &top_right[i..n],
+            &mut out[i..n],
+        );
+    }
+}
+
+macro_rules! predict_sub_tile_body {
+    ($row_fn:ident($($prefix:expr),*), $pixels:expr, $width:expr, $x_start:expr, $y_start:expr, $x_end:expr, $y_end:expr, $out:expr) => {{
+        let tile_w = $x_end - $x_start;
+        let mut out_off = 0usize;
+        let mut y = $y_start;
+
+        if y == 0 && y < $y_end {
+            if $x_start == 0 {
+                $out[0] = residual($pixels[0], 0xff00_0000);
+                for dx in 1..tile_w {
+                    $out[dx] = residual($pixels[dx], $pixels[dx - 1]);
+                }
+            } else {
+                for dx in 0..tile_w {
+                    let x = $x_start + dx;
+                    $out[dx] = residual($pixels[x], $pixels[x - 1]);
+                }
+            }
+            out_off = tile_w;
+            y = 1;
+        }
+
+        if $x_start == 0 {
+            while y < $y_end {
+                let row = y * $width;
+                let upper = (y - 1) * $width;
+                $out[out_off] = residual($pixels[row], $pixels[upper]);
+                if tile_w > 1 {
+                    let len = tile_w - 1;
+                    $row_fn(
+                        $($prefix,)*
+                        &$pixels[row + 1..row + 1 + len],
+                        &$pixels[row..row + len],
+                        &$pixels[upper + 1..upper + 1 + len],
+                        &$pixels[upper..upper + len],
+                        &$pixels[upper + 2..upper + 2 + len],
+                        &mut $out[out_off + 1..out_off + tile_w],
+                    );
+                }
+                out_off += tile_w;
+                y += 1;
+            }
+        } else {
+            while y < $y_end {
+                let row = y * $width + $x_start;
+                let upper = (y - 1) * $width + $x_start;
+                $row_fn(
+                    $($prefix,)*
+                    &$pixels[row..row + tile_w],
+                    &$pixels[row - 1..row - 1 + tile_w],
+                    &$pixels[upper..upper + tile_w],
+                    &$pixels[upper - 1..upper - 1 + tile_w],
+                    &$pixels[upper + 1..upper + 1 + tile_w],
+                    &mut $out[out_off..out_off + tile_w],
+                );
+                out_off += tile_w;
+                y += 1;
+            }
+        }
+    }};
+}
+
+macro_rules! predict_sub_image_row_body {
+    ($row_fn:ident($($prefix:expr),*), $pixels:expr, $width:expr, $y:expr, $size_bits:expr, $block_modes:expr, $row_out:expr) => {{
+        let row = $y * $width;
+        let upper = ($y - 1) * $width;
+        $row_out[0] = residual($pixels[row], $pixels[upper]);
+        let block_size = 1usize << $size_bits;
+        for (bx, &mode_argb) in $block_modes.iter().enumerate() {
+            let x0 = (bx * block_size).max(1);
+            let x1 = ((bx + 1) * block_size).min($width);
+            if x0 >= x1 {
+                continue;
+            }
+            let len = x1 - x0;
+            let mode = PredictorMode::from_u8(argb_green(mode_argb));
+            $row_fn(
+                $($prefix,)*
+                mode,
+                &$pixels[row + x0..row + x0 + len],
+                &$pixels[row + x0 - 1..row + x0 - 1 + len],
+                &$pixels[upper + x0..upper + x0 + len],
+                &$pixels[upper + x0 - 1..upper + x0 - 1 + len],
+                &$pixels[upper + x0 + 1..upper + x0 + 1 + len],
+                &mut $row_out[x0..x1],
+            );
+        }
+    }};
+}
+
+/// Fill `out` (`(y_end - y_start) * (x_end - x_start)` elements) with predictor
+/// residuals for a single tile and mode. Dispatches SIMD once per tile/mode.
+fn predict_sub_tile(
+    mode: PredictorMode,
+    pixels: &[u32],
+    width: usize,
+    x_start: usize,
+    y_start: usize,
+    x_end: usize,
+    y_end: usize,
+    out: &mut [u32],
+) {
+    incant!(
+        predict_sub_tile_impl(mode, pixels, width, x_start, y_start, x_end, y_end, out),
+        [v3, neon, scalar]
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn predict_sub_tile_impl_v3(
+    _token: X64V3Token,
+    mode: PredictorMode,
+    pixels: &[u32],
+    width: usize,
+    x_start: usize,
+    y_start: usize,
+    x_end: usize,
+    y_end: usize,
+    out: &mut [u32],
+) {
+    predict_sub_tile_body!(
+        predict_sub_row_v3(_token, mode),
+        pixels,
+        width,
+        x_start,
+        y_start,
+        x_end,
+        y_end,
+        out
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn predict_sub_tile_impl_neon(
+    _token: NeonToken,
+    mode: PredictorMode,
+    pixels: &[u32],
+    width: usize,
+    x_start: usize,
+    y_start: usize,
+    x_end: usize,
+    y_end: usize,
+    out: &mut [u32],
+) {
+    predict_sub_tile_body!(
+        predict_sub_row_neon(_token, mode),
+        pixels,
+        width,
+        x_start,
+        y_start,
+        x_end,
+        y_end,
+        out
+    );
+}
+
+fn predict_sub_tile_impl_scalar(
+    _token: ScalarToken,
+    mode: PredictorMode,
+    pixels: &[u32],
+    width: usize,
+    x_start: usize,
+    y_start: usize,
+    x_end: usize,
+    y_end: usize,
+    out: &mut [u32],
+) {
+    predict_sub_tile_body!(
+        predict_sub_row_scalar(mode),
+        pixels,
+        width,
+        x_start,
+        y_start,
+        x_end,
+        y_end,
+        out
+    );
+}
+
+/// Apply chosen per-block predictor modes to one interior image row (`y >= 1`),
+/// writing residuals into `row_out`.
+fn predict_sub_image_row(
+    pixels: &[u32],
+    width: usize,
+    y: usize,
+    size_bits: u8,
+    block_modes: &[u32],
+    row_out: &mut [u32],
+) {
+    incant!(
+        predict_sub_image_row_impl(pixels, width, y, size_bits, block_modes, row_out),
+        [v3, neon, scalar]
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn predict_sub_image_row_impl_v3(
+    _token: X64V3Token,
+    pixels: &[u32],
+    width: usize,
+    y: usize,
+    size_bits: u8,
+    block_modes: &[u32],
+    row_out: &mut [u32],
+) {
+    predict_sub_image_row_body!(
+        predict_sub_row_v3(_token),
+        pixels,
+        width,
+        y,
+        size_bits,
+        block_modes,
+        row_out
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn predict_sub_image_row_impl_neon(
+    _token: NeonToken,
+    pixels: &[u32],
+    width: usize,
+    y: usize,
+    size_bits: u8,
+    block_modes: &[u32],
+    row_out: &mut [u32],
+) {
+    predict_sub_image_row_body!(
+        predict_sub_row_neon(_token),
+        pixels,
+        width,
+        y,
+        size_bits,
+        block_modes,
+        row_out
+    );
+}
+
+fn predict_sub_image_row_impl_scalar(
+    _token: ScalarToken,
+    pixels: &[u32],
+    width: usize,
+    y: usize,
+    size_bits: u8,
+    block_modes: &[u32],
+    row_out: &mut [u32],
+) {
+    predict_sub_image_row_body!(
+        predict_sub_row_scalar(),
+        pixels,
+        width,
+        y,
+        size_bits,
+        block_modes,
+        row_out
+    );
 }
 
 /// Apply predictor transform.
@@ -796,42 +1405,23 @@ fn finish_predictor_transform(
         // Copy residuals to output
         pixels.copy_from_slice(&residuals);
     } else {
-        // Exact lossless: reverse-order processing (neighbors stay original).
-        for y in (0..height).rev() {
+        // Exact lossless: process rows bottom-to-top into a single row buffer
+        // so each row reads unmodified original neighbors while using SIMD.
+        let mut row_buf = vec![0u32; width];
+        for y in (1..height).rev() {
             if y & (TRANSFORM_STOP_CHECK_ROWS - 1) == 0 {
                 stop.check()?;
             }
-            for x in (0..width).rev() {
-                let pred = if y == 0 && x == 0 {
-                    // Top-left corner: Black
-                    0xff000000
-                } else if y == 0 {
-                    // First row: Left predictor
-                    pixels[x - 1]
-                } else if x == 0 {
-                    // First column: Top predictor
-                    pixels[(y - 1) * width]
-                } else {
-                    // Interior: use block's predictor mode
-                    let bx = x >> size_bits;
-                    let by = y >> size_bits;
-                    let mode =
-                        PredictorMode::from_u8(argb_green(predictor_data[by * blocks_x + bx]));
-                    let left = pixels[y * width + x - 1];
-                    let top = pixels[(y - 1) * width + x];
-                    let top_left = pixels[(y - 1) * width + x - 1];
-                    // At right edge (x == width-1), top_right wraps to the first
-                    // pixel of the current row. This matches the decoder's memory
-                    // layout where image_data[i - width*4 + 4] wraps to row y's start.
-                    let top_right = if x + 1 < width {
-                        pixels[(y - 1) * width + x + 1]
-                    } else {
-                        pixels[y * width]
-                    };
-                    predict(mode, left, top, top_left, top_right)
-                };
-                pixels[y * width + x] = residual(pixels[y * width + x], pred);
+            let by = y >> size_bits;
+            let block_modes = &predictor_data[by * blocks_x..(by + 1) * blocks_x];
+            predict_sub_image_row(pixels, width, y, size_bits, block_modes, &mut row_buf);
+            pixels[y * width..(y + 1) * width].copy_from_slice(&row_buf);
+        }
+        if height > 0 && width > 0 {
+            for x in (1..width).rev() {
+                pixels[x] = residual(pixels[x], pixels[x - 1]);
             }
+            pixels[0] = residual(pixels[0], 0xff00_0000);
         }
     }
 
@@ -875,43 +1465,26 @@ fn choose_best_predictor(
     let x_end = (x_start + block_size).min(width);
     let y_end = (y_start + block_size).min(height);
 
+    let tile_len = (x_end - x_start) * (y_end - y_start);
+    scratch.resize(tile_len, 0);
+
     let all_modes = PredictorMode::all();
     let mut best_mode = all_modes[min_mode];
     let mut best_cost = i64::MAX;
 
     for &mode in &all_modes[min_mode..] {
-        scratch.clear();
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let pixel = pixels[y * width + x];
-                // Border pixels use the decoder's fixed predictors regardless
-                // of mode; libwebp's GetResidual still feeds their residuals
-                // into every mode's histogram (and thus the accumulated
-                // context), so we do the same.
-                let pred = if y == 0 && x == 0 {
-                    0xff000000
-                } else if y == 0 {
-                    pixels[x - 1]
-                } else if x == 0 {
-                    pixels[(y - 1) * width]
-                } else {
-                    let left = pixels[y * width + x - 1];
-                    let top = pixels[(y - 1) * width + x];
-                    let top_left = pixels[(y - 1) * width + x - 1];
-                    // At right edge, top_right wraps to first pixel of current
-                    // row (matching decoder's memory layout behavior).
-                    let top_right = if x + 1 < width {
-                        pixels[(y - 1) * width + x + 1]
-                    } else {
-                        pixels[y * width]
-                    };
-                    predict(mode, left, top, top_left, top_right)
-                };
-                scratch.push(residual(pixel, pred));
-            }
-        }
+        predict_sub_tile(
+            mode,
+            pixels,
+            width,
+            x_start,
+            y_start,
+            x_end,
+            y_end,
+            &mut scratch[..tile_len],
+        );
 
-        update_histo_slice(tile_histo, scratch, diff_mask);
+        update_histo_slice(tile_histo, &scratch[..tile_len], diff_mask);
 
         let cost = prediction_cost_spatial_histogram(
             accumulated,
@@ -923,17 +1496,18 @@ fn choose_best_predictor(
         );
 
         // Re-zero exactly the touched entries on active planes before the next mode.
-        clear_histo_slice(tile_histo, scratch, diff_mask);
+        clear_histo_slice(tile_histo, &scratch[..tile_len], diff_mask);
 
         if cost < best_cost {
             best_cost = cost;
             best_mode = mode;
             core::mem::swap(scratch, best_scratch);
+            scratch.resize(tile_len, 0);
         }
     }
 
     // Update accumulated histogram with the best mode's residuals on active planes.
-    update_histo_slice(accumulated, best_scratch, diff_mask);
+    update_histo_slice(accumulated, &best_scratch[..tile_len], diff_mask);
 
     best_mode
 }
@@ -1337,12 +1911,122 @@ fn collect_color_red_transforms(
     green_to_red: u8,
     histo: &mut [u32; 256],
 ) {
+    incant!(
+        collect_color_red_impl(
+            argb,
+            width,
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            green_to_red,
+            histo
+        ),
+        [v3, neon, scalar]
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn collect_color_red_impl_v3(
+    _token: X64V3Token,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_red: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2r = green_to_red as i8;
+    let v_g2r = _mm256_set1_epi16(i16::from(g2r));
+    let mask_ff = _mm256_set1_epi32(0xff);
+    let mut tmp = [0u32; 8];
+
     for y in start_y..end_y {
-        for x in start_x..end_x {
-            let pixel = argb[y * width + x];
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !7;
+        while x < simd_len {
+            let p = simd_mem::_mm256_loadu_si256(row[x..].first_chunk::<8>().unwrap());
+            // Even i16 lanes hold green sign-extended to i16; |g * g2r| <= 16384 fits i16.
+            let g_i16 = _mm256_srai_epi16(p, 8);
+            let delta = _mm256_srai_epi16(_mm256_mullo_epi16(g_i16, v_g2r), 5);
+            let r_even = _mm256_srli_epi32(p, 16);
+            let out = _mm256_and_si256(_mm256_sub_epi16(r_even, delta), mask_ff);
+            simd_mem::_mm256_storeu_si256(&mut tmp, out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 8;
+        }
+        for &pixel in &row[x..] {
             let green = (pixel >> 8) as u8 as i8;
-            let mut new_red = (pixel >> 16) as i32;
-            new_red -= color_transform_delta(green_to_red as i8, green);
+            let new_red = (pixel >> 16) as i32 - color_transform_delta(g2r, green);
+            histo[(new_red & 0xff) as usize] += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn collect_color_red_impl_neon(
+    _token: NeonToken,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_red: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2r = green_to_red as i8;
+    let v_g2r = vdupq_n_s16(i16::from(g2r));
+    let mask_ff = vdupq_n_u32(0xff);
+    let mut tmp = [0u32; 4];
+
+    for y in start_y..end_y {
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !3;
+        while x < simd_len {
+            let p = simd_mem::vld1q_u32(row[x..].first_chunk::<4>().unwrap());
+            let g_i16 = vshrq_n_s16::<8>(vreinterpretq_s16_u32(p));
+            let delta = vshrq_n_s16::<5>(vmulq_s16(g_i16, v_g2r));
+            let r_even = vreinterpretq_s16_u32(vshrq_n_u32::<16>(p));
+            let out = vandq_u32(vreinterpretq_u32_s16(vsubq_s16(r_even, delta)), mask_ff);
+            simd_mem::vst1q_u32(&mut tmp, out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 4;
+        }
+        for &pixel in &row[x..] {
+            let green = (pixel >> 8) as u8 as i8;
+            let new_red = (pixel >> 16) as i32 - color_transform_delta(g2r, green);
+            histo[(new_red & 0xff) as usize] += 1;
+        }
+    }
+}
+
+fn collect_color_red_impl_scalar(
+    _token: ScalarToken,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_red: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2r = green_to_red as i8;
+    for y in start_y..end_y {
+        for &pixel in &argb[y * width + start_x..y * width + end_x] {
+            let green = (pixel >> 8) as u8 as i8;
+            let new_red = (pixel >> 16) as i32 - color_transform_delta(g2r, green);
             histo[(new_red & 0xff) as usize] += 1;
         }
     }
@@ -1360,14 +2044,147 @@ fn collect_color_blue_transforms(
     red_to_blue: u8,
     histo: &mut [u32; 256],
 ) {
+    incant!(
+        collect_color_blue_impl(
+            argb,
+            width,
+            start_x,
+            start_y,
+            end_x,
+            end_y,
+            green_to_blue,
+            red_to_blue,
+            histo
+        ),
+        [v3, neon, scalar]
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn collect_color_blue_impl_v3(
+    _token: X64V3Token,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_blue: u8,
+    red_to_blue: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2b = green_to_blue as i8;
+    let r2b = red_to_blue as i8;
+    let v_g2b = _mm256_set1_epi16(i16::from(g2b));
+    let v_r2b = _mm256_set1_epi16(i16::from(r2b));
+    let mask_ff = _mm256_set1_epi32(0xff);
+    let mut tmp = [0u32; 8];
+
     for y in start_y..end_y {
-        for x in start_x..end_x {
-            let pixel = argb[y * width + x];
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !7;
+        while x < simd_len {
+            let p = simd_mem::_mm256_loadu_si256(row[x..].first_chunk::<8>().unwrap());
+            let g_i16 = _mm256_srai_epi16(p, 8);
+            let r_i16 = _mm256_srai_epi32(_mm256_slli_epi32(p, 8), 24);
+            let delta_g = _mm256_srai_epi16(_mm256_mullo_epi16(g_i16, v_g2b), 5);
+            let delta_r = _mm256_srai_epi16(_mm256_mullo_epi16(r_i16, v_r2b), 5);
+            let out = _mm256_and_si256(
+                _mm256_sub_epi16(_mm256_sub_epi16(p, delta_g), delta_r),
+                mask_ff,
+            );
+            simd_mem::_mm256_storeu_si256(&mut tmp, out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 8;
+        }
+        for &pixel in &row[x..] {
             let green = (pixel >> 8) as u8 as i8;
             let red = (pixel >> 16) as u8 as i8;
             let mut new_blue = pixel as i32 & 0xff;
-            new_blue -= color_transform_delta(green_to_blue as i8, green);
-            new_blue -= color_transform_delta(red_to_blue as i8, red);
+            new_blue -= color_transform_delta(g2b, green);
+            new_blue -= color_transform_delta(r2b, red);
+            histo[(new_blue & 0xff) as usize] += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn collect_color_blue_impl_neon(
+    _token: NeonToken,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_blue: u8,
+    red_to_blue: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2b = green_to_blue as i8;
+    let r2b = red_to_blue as i8;
+    let v_g2b = vdupq_n_s16(i16::from(g2b));
+    let v_r2b = vdupq_n_s16(i16::from(r2b));
+    let mask_ff = vdupq_n_u32(0xff);
+    let mut tmp = [0u32; 4];
+
+    for y in start_y..end_y {
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !3;
+        while x < simd_len {
+            let p = simd_mem::vld1q_u32(row[x..].first_chunk::<4>().unwrap());
+            let g_i16 = vshrq_n_s16::<8>(vreinterpretq_s16_u32(p));
+            let r_i16 = vreinterpretq_s16_s32(vshrq_n_s32::<24>(vreinterpretq_s32_u32(
+                vshlq_n_u32::<8>(p),
+            )));
+            let delta_g = vshrq_n_s16::<5>(vmulq_s16(g_i16, v_g2b));
+            let delta_r = vshrq_n_s16::<5>(vmulq_s16(r_i16, v_r2b));
+            let sub = vsubq_s16(vsubq_s16(vreinterpretq_s16_u32(p), delta_g), delta_r);
+            let out = vandq_u32(vreinterpretq_u32_s16(sub), mask_ff);
+            simd_mem::vst1q_u32(&mut tmp, out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 4;
+        }
+        for &pixel in &row[x..] {
+            let green = (pixel >> 8) as u8 as i8;
+            let red = (pixel >> 16) as u8 as i8;
+            let mut new_blue = pixel as i32 & 0xff;
+            new_blue -= color_transform_delta(g2b, green);
+            new_blue -= color_transform_delta(r2b, red);
+            histo[(new_blue & 0xff) as usize] += 1;
+        }
+    }
+}
+
+fn collect_color_blue_impl_scalar(
+    _token: ScalarToken,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_blue: u8,
+    red_to_blue: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2b = green_to_blue as i8;
+    let r2b = red_to_blue as i8;
+    for y in start_y..end_y {
+        for &pixel in &argb[y * width + start_x..y * width + end_x] {
+            let green = (pixel >> 8) as u8 as i8;
+            let red = (pixel >> 16) as u8 as i8;
+            let mut new_blue = pixel as i32 & 0xff;
+            new_blue -= color_transform_delta(g2b, green);
+            new_blue -= color_transform_delta(r2b, red);
             histo[(new_blue & 0xff) as usize] += 1;
         }
     }
@@ -2423,5 +3240,108 @@ mod tests {
         // Should start from 0 (closest to predict=0), then pick nearest neighbors
         assert_eq!(reordered[0], make_argb(255, 0, 0, 0)); // black closest to 0
         assert_eq!(reordered.len(), 4);
+    }
+
+    #[test]
+    fn test_predict_sub_tile_simd_matches_scalar() {
+        // Test all 14 predictor modes across interior, border, odd, and wide tiles.
+        let mut seed = 0x1234_5678u32;
+        let width = 37usize;
+        let height = 21usize;
+        let mut pixels = Vec::with_capacity(width * height);
+        for _ in 0..width * height {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            pixels.push(seed);
+        }
+        // Inject extreme edge values (0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff)
+        let extremes = [0x0000_0000u32, 0xffff_ffff, 0x7f80_01fe, 0x807f_fe01];
+        for (i, &v) in extremes.iter().enumerate() {
+            pixels[width + 2 + i] = v;
+            pixels[2 * width + 2 + i] = v ^ 0xffff_ffff;
+        }
+
+        let tiles = [
+            (0, 0, 16, 16),
+            (16, 0, 37, 16),
+            (0, 16, 16, 21),
+            (16, 16, 37, 21),
+            (1, 1, 35, 19),
+        ];
+        for &(xs, ys, xe, ye) in &tiles {
+            let len = (xe - xs) * (ye - ys);
+            for &mode in &PredictorMode::all() {
+                let mut expected = vec![0u32; len];
+                predict_sub_tile_impl_scalar(
+                    ScalarToken,
+                    mode,
+                    &pixels,
+                    width,
+                    xs,
+                    ys,
+                    xe,
+                    ye,
+                    &mut expected,
+                );
+                let mut got = vec![0u32; len];
+                predict_sub_tile(mode, &pixels, width, xs, ys, xe, ye, &mut got);
+                assert_eq!(
+                    got, expected,
+                    "predict_sub_tile mismatch for mode={mode:?} tile=({xs},{ys})..({xe},{ye})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_collect_color_transforms_simd_matches_scalar() {
+        let mut seed = 0xdead_beefu32;
+        let width = 35usize;
+        let height = 19usize;
+        let mut pixels = Vec::with_capacity(width * height);
+        for _ in 0..width * height {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            pixels.push(seed);
+        }
+        let mults = [0u8, 1, 32, 64, 127, 128, 192, 255];
+        for &g2r in &mults {
+            let mut h_scalar = [0u32; 256];
+            let mut h_simd = [0u32; 256];
+            collect_color_red_impl_scalar(
+                ScalarToken,
+                &pixels,
+                width,
+                3,
+                2,
+                34,
+                18,
+                g2r,
+                &mut h_scalar,
+            );
+            collect_color_red_transforms(&pixels, width, 3, 2, 34, 18, g2r, &mut h_simd);
+            assert_eq!(h_simd, h_scalar, "collect_color_red mismatch for g2r={g2r}");
+        }
+        for &g2b in &[0u8, 1, 127, 128, 255] {
+            for &r2b in &[0u8, 1, 127, 128, 255] {
+                let mut h_scalar = [0u32; 256];
+                let mut h_simd = [0u32; 256];
+                collect_color_blue_impl_scalar(
+                    ScalarToken,
+                    &pixels,
+                    width,
+                    3,
+                    2,
+                    34,
+                    18,
+                    g2b,
+                    r2b,
+                    &mut h_scalar,
+                );
+                collect_color_blue_transforms(&pixels, width, 3, 2, 34, 18, g2b, r2b, &mut h_simd);
+                assert_eq!(
+                    h_simd, h_scalar,
+                    "collect_color_blue mismatch for g2b={g2b}, r2b={r2b}"
+                );
+            }
+        }
     }
 }
