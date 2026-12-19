@@ -1173,6 +1173,83 @@ fn get_plane_diff_mask(pixels: &[u32], max_quantization: u32) -> (u8, usize) {
     (diff_mask, min_mode)
 }
 
+/// Per-plane accumulated histogram with cached per-bin `fast_slog2` values
+/// and totals, enabling sparse-tile combined Shannon entropy evaluation in
+/// `O(nonzero_bins(tile))` instead of `O(nonzero_bins(tile | accumulated))`.
+struct AccumulatedHisto {
+    counts: [u32; 256],
+    slog2: [u64; 256],
+    sum: u32,
+    slog2_total: u64,
+}
+
+impl AccumulatedHisto {
+    fn new_boxed() -> Box<Self> {
+        // Boxed directly via vec to avoid large stack temporaries.
+        Box::new(Self {
+            counts: [0u32; 256],
+            slog2: [0u64; 256],
+            sum: 0,
+            slog2_total: 0,
+        })
+    }
+
+    fn new_boxed_4() -> Box<[Self; 4]> {
+        Box::new([
+            Self {
+                counts: [0u32; 256],
+                slog2: [0u64; 256],
+                sum: 0,
+                slog2_total: 0,
+            },
+            Self {
+                counts: [0u32; 256],
+                slog2: [0u64; 256],
+                sum: 0,
+                slog2_total: 0,
+            },
+            Self {
+                counts: [0u32; 256],
+                slog2: [0u64; 256],
+                sum: 0,
+                slog2_total: 0,
+            },
+            Self {
+                counts: [0u32; 256],
+                slog2: [0u64; 256],
+                sum: 0,
+                slog2_total: 0,
+            },
+        ])
+    }
+
+    /// Add `delta` into `self` and zero `delta` in a single pass, updating
+    /// cached `slog2` values only for bins where `delta[i] > 0`.
+    #[inline]
+    fn merge_and_clear(&mut self, delta: &mut [u32; 256]) {
+        for i in 0..256 {
+            let d = delta[i];
+            if d != 0 {
+                delta[i] = 0;
+                let new_c = self.counts[i] + d;
+                self.counts[i] = new_c;
+                self.sum += d;
+                let old_s = self.slog2[i];
+                let new_s = fast_slog2(new_c);
+                self.slog2[i] = new_s;
+                self.slog2_total = self.slog2_total + new_s - old_s;
+            }
+        }
+    }
+
+    /// Exact `combined_shannon_entropy(tile, &self.counts)` visiting only
+    /// nonzero bins of `tile`.
+    #[inline]
+    fn combined_entropy(&self, tile: &[u32; 256]) -> u64 {
+        combined_shannon_entropy_sparse(tile, &self.counts, &self.slog2, self.sum, self.slog2_total)
+    }
+}
+
 fn select_predictor_modes(
     pixels: &[u32],
     width: usize,
@@ -1191,11 +1268,11 @@ fn select_predictor_modes(
     let mut predictor_data = vec![0u32; blocks_x * blocks_y];
     // Accumulated histogram tracks the global residual distribution of the
     // winning modes across all tiles processed so far.
-    let mut accumulated: Box<[[u32; 256]; 4]> = Box::new([[0u32; 256]; 4]);
+    let mut accumulated = AccumulatedHisto::new_boxed_4();
     let mut usage = [0u32; 14];
     let mut tile_histo: Box<[[u32; 256]; 4]> = Box::new([[0u32; 256]; 4]);
+    let mut best_histo: Box<[[u32; 256]; 4]> = Box::new([[0u32; 256]; 4]);
     let mut scratch = Vec::with_capacity(block_size * block_size);
-    let mut best_scratch = Vec::with_capacity(block_size * block_size);
 
     for by in 0..blocks_y {
         // One tile row covers >= 2^size_bits image rows — a poll per row of
@@ -1228,8 +1305,8 @@ fn select_predictor_modes(
                 min_mode,
                 diff_mask,
                 &mut tile_histo,
+                &mut best_histo,
                 &mut scratch,
-                &mut best_scratch,
             );
             usage[best_mode as usize] += 1;
             // Store mode in green channel (as per spec), alpha=0xff (matching libwebp's ARGB_BLACK | mode<<8)
@@ -1237,7 +1314,11 @@ fn select_predictor_modes(
         }
     }
 
-    Ok((predictor_data, accumulated, usage))
+    let mut acc_counts: Box<[[u32; 256]; 4]> = Box::new([[0u32; 256]; 4]);
+    for p in 0..4 {
+        acc_counts[p] = accumulated[p].counts;
+    }
+    Ok((predictor_data, acc_counts, usage))
 }
 
 /// Shannon entropy in fixed point, matching libwebp's VP8LShannonEntropy:
@@ -1258,52 +1339,99 @@ fn shannon_entropy(xs: &[u32]) -> u64 {
 /// Select (mode 11): row 0 uses Left, column 0 uses Top, (0,0) uses opaque
 /// black — the spec's border rules, which the decoder applies regardless of
 /// the signaled tile mode. Select reads ORIGINAL neighbors only, so the pass
-/// streams forward with a one-row history buffer and no serial dependency.
+/// streams forward with a one-row history buffer and SIMD row prediction.
 fn apply_select_residuals(
     pixels: &mut [u32],
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
 ) -> Result<(), enough::StopReason> {
-    // may_stop collapses Unstoppable: checks below are a None-test.
-    let stop = stop.may_stop().then_some(stop);
     if width == 0 || height == 0 {
         return Ok(());
     }
-    let mut prev_row = vec![0u32; width];
-    let mut cur_row = vec![0u32; width];
+    incant!(
+        apply_select_residuals_impl(pixels, width, height, stop),
+        [v3, neon, scalar]
+    )
+}
 
-    // Row 0: (0,0) = opaque black, the rest = Left predictor.
-    {
-        let row = &mut pixels[..width];
-        cur_row.copy_from_slice(row);
-        row[0] = residual(cur_row[0], 0xff000000);
-        for (dst, w) in row[1..].iter_mut().zip(cur_row.windows(2)) {
-            *dst = residual(w[1], w[0]);
-        }
-        core::mem::swap(&mut prev_row, &mut cur_row);
-    }
+macro_rules! apply_select_residuals_body {
+    ($row_fn:ident($($prefix:expr),*), $pixels:expr, $width:expr, $height:expr, $stop:expr) => {{
+        let stop = $stop.may_stop().then_some($stop);
+        let mut prev_row = vec![0u32; $width];
+        let mut cur_row = vec![0u32; $width];
 
-    for y in 1..height {
-        if y & (TRANSFORM_STOP_CHECK_ROWS - 1) == 0 {
-            stop.check()?;
-        }
-        let row = &mut pixels[y * width..(y + 1) * width];
-        cur_row.copy_from_slice(row);
-        // Column 0: Top predictor.
-        row[0] = residual(cur_row[0], prev_row[0]);
-        // Interior: Select(original left, original top, original top-left).
-        for (dst, (cw, pw)) in row[1..]
-            .iter_mut()
-            .zip(cur_row.windows(2).zip(prev_row.windows(2)))
+        // Row 0: (0,0) = opaque black, the rest = Left predictor.
         {
-            let pred = select(cw[0], pw[1], pw[0]);
-            *dst = residual(cw[1], pred);
+            let row = &mut $pixels[..$width];
+            cur_row.copy_from_slice(row);
+            row[0] = residual(cur_row[0], 0xff00_0000);
+            for (dst, w) in row[1..].iter_mut().zip(cur_row.windows(2)) {
+                *dst = residual(w[1], w[0]);
+            }
+            core::mem::swap(&mut prev_row, &mut cur_row);
         }
-        core::mem::swap(&mut prev_row, &mut cur_row);
-    }
 
-    Ok(())
+        for y in 1..$height {
+            if y & (TRANSFORM_STOP_CHECK_ROWS - 1) == 0 {
+                stop.check()?;
+            }
+            let row = &mut $pixels[y * $width..(y + 1) * $width];
+            cur_row.copy_from_slice(row);
+            // Column 0: Top predictor.
+            row[0] = residual(cur_row[0], prev_row[0]);
+            // Interior: Select(original left, original top, original top-left).
+            if $width > 1 {
+                $row_fn(
+                    $($prefix,)*
+                    PredictorMode::Select,
+                    &cur_row[1..$width],
+                    &cur_row[..$width - 1],
+                    &prev_row[1..$width],
+                    &prev_row[..$width - 1],
+                    &prev_row[1..$width],
+                    &mut row[1..$width],
+                );
+            }
+            core::mem::swap(&mut prev_row, &mut cur_row);
+        }
+
+        Ok(())
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn apply_select_residuals_impl_v3(
+    _token: X64V3Token,
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> Result<(), enough::StopReason> {
+    apply_select_residuals_body!(predict_sub_row_v3(_token), pixels, width, height, stop)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn apply_select_residuals_impl_neon(
+    _token: NeonToken,
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> Result<(), enough::StopReason> {
+    apply_select_residuals_body!(predict_sub_row_neon(_token), pixels, width, height, stop)
+}
+
+fn apply_select_residuals_impl_scalar(
+    _token: ScalarToken,
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> Result<(), enough::StopReason> {
+    apply_select_residuals_body!(predict_sub_row_scalar(), pixels, width, height, stop)
 }
 
 /// Compute and store predictor residuals for the chosen per-tile modes.
@@ -1451,14 +1579,14 @@ fn choose_best_predictor(
     bx: usize,
     by: usize,
     block_size: usize,
-    accumulated: &mut [[u32; 256]; 4],
+    accumulated: &mut [AccumulatedHisto; 4],
     left_mode: u8,
     above_mode: u8,
     min_mode: usize,
     diff_mask: u8,
-    tile_histo: &mut [[u32; 256]; 4],
+    tile_histo: &mut Box<[[u32; 256]; 4]>,
+    best_histo: &mut Box<[[u32; 256]; 4]>,
     scratch: &mut Vec<u32>,
-    best_scratch: &mut Vec<u32>,
 ) -> PredictorMode {
     let x_start = bx * block_size;
     let y_start = by * block_size;
@@ -1471,6 +1599,7 @@ fn choose_best_predictor(
     let all_modes = PredictorMode::all();
     let mut best_mode = all_modes[min_mode];
     let mut best_cost = i64::MAX;
+    let mut has_best = false;
 
     for &mode in &all_modes[min_mode..] {
         predict_sub_tile(
@@ -1495,19 +1624,28 @@ fn choose_best_predictor(
             diff_mask,
         );
 
-        // Re-zero exactly the touched entries on active planes before the next mode.
-        clear_histo_slice(tile_histo, &scratch[..tile_len], diff_mask);
-
         if cost < best_cost {
             best_cost = cost;
             best_mode = mode;
-            core::mem::swap(scratch, best_scratch);
-            scratch.resize(tile_len, 0);
+            core::mem::swap(tile_histo, best_histo);
+            if has_best {
+                // `tile_histo` now holds the previous winner; dense zeroing
+                // on active planes is ~25 ns and only runs ~2-3x per tile.
+                clear_histo_dense(tile_histo, diff_mask);
+            }
+            has_best = true;
+        } else {
+            clear_histo_slice(tile_histo, &scratch[..tile_len], diff_mask);
         }
     }
 
-    // Update accumulated histogram with the best mode's residuals on active planes.
-    update_histo_slice(accumulated, &best_scratch[..tile_len], diff_mask);
+    // Merge the winning mode's histogram into `accumulated` and re-zero
+    // `best_histo` for the next tile in one pass.
+    for plane in 0..4 {
+        if (diff_mask >> plane) & 1 != 0 {
+            accumulated[plane].merge_and_clear(&mut best_histo[plane]);
+        }
+    }
 
     best_mode
 }
@@ -1537,6 +1675,230 @@ fn color_transform_delta(color_pred: i8, color: i8) -> i32 {
 #[inline]
 fn fast_slog2(v: u32) -> u64 {
     super::entropy::fast_slog2_public(v)
+}
+
+/// Exact `combined_shannon_entropy(x, y)` using cached `y_slog2[i] = fast_slog2(y[i])`,
+/// `sum_y = sum(y)`, and `y_slog2_total = sum(y_slog2)`.
+///
+/// Only scans nonzero bins of `x` (the sparse tile histogram), skipping all
+/// `x[i] == 0` bins where `SLog2(0) + SLog2(0 + y[i]) == SLog2(y[i])` is
+/// already accounted for in `y_slog2_total`. Bit-exact with
+/// `combined_shannon_entropy(x, y)`.
+fn combined_shannon_entropy_sparse(
+    x: &[u32; 256],
+    y: &[u32; 256],
+    y_slog2: &[u64; 256],
+    sum_y: u32,
+    y_slog2_total: u64,
+) -> u64 {
+    incant!(
+        combined_shannon_entropy_sparse_impl(x, y, y_slog2, sum_y, y_slog2_total),
+        [v3, v1, neon, wasm128, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn combined_shannon_entropy_sparse_impl_v3(
+    _token: X64V3Token,
+    x: &[u32; 256],
+    y: &[u32; 256],
+    y_slog2: &[u64; 256],
+    sum_y: u32,
+    y_slog2_total: u64,
+) -> u64 {
+    let mut sum_x: u32 = 0;
+    let mut add_term: u64 = 0;
+    let mut sub_term: u64 = 0;
+    let zero = _mm256_setzero_si256();
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = simd_mem::_mm256_loadu_si256(x[i..].first_chunk::<8>().unwrap());
+        let x1 = simd_mem::_mm256_loadu_si256(x[i + 8..].first_chunk::<8>().unwrap());
+        let x2 = simd_mem::_mm256_loadu_si256(x[i + 16..].first_chunk::<8>().unwrap());
+        let x3 = simd_mem::_mm256_loadu_si256(x[i + 24..].first_chunk::<8>().unwrap());
+
+        let or_all = _mm256_or_si256(_mm256_or_si256(x0, x1), _mm256_or_si256(x2, x3));
+        if _mm256_testz_si256(or_all, or_all) == 0 {
+            let m0 = ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(x0, zero)))
+                as u32)
+                ^ 0xff)
+                & 0xff;
+            let m1 = ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(x1, zero)))
+                as u32)
+                ^ 0xff)
+                & 0xff;
+            let m2 = ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(x2, zero)))
+                as u32)
+                ^ 0xff)
+                & 0xff;
+            let m3 = ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(x3, zero)))
+                as u32)
+                ^ 0xff)
+                & 0xff;
+            let mut m = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+            while m != 0 {
+                let j = m.trailing_zeros() as usize;
+                let idx = i + j;
+                let xv = x[idx];
+                sum_x += xv;
+                add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
+                sub_term += y_slog2[idx];
+                m &= m - 1;
+            }
+        }
+        i += 32;
+    }
+
+    let retval = y_slog2_total + add_term - sub_term;
+    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn combined_shannon_entropy_sparse_impl_v1(
+    _token: X64V1Token,
+    x: &[u32; 256],
+    y: &[u32; 256],
+    y_slog2: &[u64; 256],
+    sum_y: u32,
+    y_slog2_total: u64,
+) -> u64 {
+    let mut sum_x: u32 = 0;
+    let mut add_term: u64 = 0;
+    let mut sub_term: u64 = 0;
+    let zero = _mm_setzero_si128();
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = simd_mem::_mm_loadu_si128(x[i..].first_chunk::<4>().unwrap());
+        let x1 = simd_mem::_mm_loadu_si128(x[i + 4..].first_chunk::<4>().unwrap());
+        let x2 = simd_mem::_mm_loadu_si128(x[i + 8..].first_chunk::<4>().unwrap());
+        let x3 = simd_mem::_mm_loadu_si128(x[i + 12..].first_chunk::<4>().unwrap());
+
+        let m0 =
+            ((_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x0, zero))) as u32) ^ 0xf) & 0xf;
+        let m1 =
+            ((_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x1, zero))) as u32) ^ 0xf) & 0xf;
+        let m2 =
+            ((_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x2, zero))) as u32) ^ 0xf) & 0xf;
+        let m3 =
+            ((_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(x3, zero))) as u32) ^ 0xf) & 0xf;
+        let mut m = m0 | (m1 << 4) | (m2 << 8) | (m3 << 12);
+        while m != 0 {
+            let j = m.trailing_zeros() as usize;
+            let idx = i + j;
+            let xv = x[idx];
+            sum_x += xv;
+            add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
+            sub_term += y_slog2[idx];
+            m &= m - 1;
+        }
+        i += 16;
+    }
+
+    let retval = y_slog2_total + add_term - sub_term;
+    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn combined_shannon_entropy_sparse_impl_neon(
+    _token: NeonToken,
+    x: &[u32; 256],
+    y: &[u32; 256],
+    y_slog2: &[u64; 256],
+    sum_y: u32,
+    y_slog2_total: u64,
+) -> u64 {
+    let mut sum_x: u32 = 0;
+    let mut add_term: u64 = 0;
+    let mut sub_term: u64 = 0;
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = simd_mem::vld1q_u32(x[i..].first_chunk::<4>().unwrap());
+        let x1 = simd_mem::vld1q_u32(x[i + 4..].first_chunk::<4>().unwrap());
+        let x2 = simd_mem::vld1q_u32(x[i + 8..].first_chunk::<4>().unwrap());
+        let x3 = simd_mem::vld1q_u32(x[i + 12..].first_chunk::<4>().unwrap());
+
+        let or_x = vorrq_u32(vorrq_u32(x0, x1), vorrq_u32(x2, x3));
+        let or2 = vorr_u32(vget_low_u32(or_x), vget_high_u32(or_x));
+        if (vget_lane_u32::<0>(or2) | vget_lane_u32::<1>(or2)) != 0 {
+            for (q_idx, xq) in [x0, x1, x2, x3].into_iter().enumerate() {
+                let qor = vorr_u32(vget_low_u32(xq), vget_high_u32(xq));
+                if (vget_lane_u32::<0>(qor) | vget_lane_u32::<1>(qor)) != 0 {
+                    let base = i + q_idx * 4;
+                    let lanes = [
+                        vgetq_lane_u32::<0>(xq),
+                        vgetq_lane_u32::<1>(xq),
+                        vgetq_lane_u32::<2>(xq),
+                        vgetq_lane_u32::<3>(xq),
+                    ];
+                    for (k, &xv) in lanes.iter().enumerate() {
+                        if xv != 0 {
+                            let idx = base + k;
+                            sum_x += xv;
+                            add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
+                            sub_term += y_slog2[idx];
+                        }
+                    }
+                }
+            }
+        }
+        i += 16;
+    }
+
+    let retval = y_slog2_total + add_term - sub_term;
+    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
+}
+
+#[magetypes(wasm128, scalar)]
+#[inline(always)]
+fn combined_shannon_entropy_sparse_impl(
+    token: Token,
+    x: &[u32; 256],
+    y: &[u32; 256],
+    y_slog2: &[u64; 256],
+    sum_y: u32,
+    y_slog2_total: u64,
+) -> u64 {
+    use magetypes::simd::generic::u32x4 as GenericU32x4;
+    #[allow(non_camel_case_types)]
+    type u32x4 = GenericU32x4<Token>;
+
+    let mut sum_x: u32 = 0;
+    let mut add_term: u64 = 0;
+    let mut sub_term: u64 = 0;
+    let zero = u32x4::zero_t(token);
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = u32x4::from_array_t(token, *x[i..].first_chunk::<4>().unwrap());
+        let x1 = u32x4::from_array_t(token, *x[i + 4..].first_chunk::<4>().unwrap());
+        let x2 = u32x4::from_array_t(token, *x[i + 8..].first_chunk::<4>().unwrap());
+        let x3 = u32x4::from_array_t(token, *x[i + 12..].first_chunk::<4>().unwrap());
+
+        let mut m = (x0.simd_ne(zero).bitmask() & 0xF)
+            | ((x1.simd_ne(zero).bitmask() & 0xF) << 4)
+            | ((x2.simd_ne(zero).bitmask() & 0xF) << 8)
+            | ((x3.simd_ne(zero).bitmask() & 0xF) << 12);
+
+        while m != 0 {
+            let j = m.trailing_zeros() as usize;
+            let idx = i + j;
+            let xv = x[idx];
+            sum_x += xv;
+            add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
+            sub_term += y_slog2[idx];
+            m &= m - 1;
+        }
+        i += 16;
+    }
+
+    let retval = y_slog2_total + add_term - sub_term;
+    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
 }
 
 /// Combined Shannon entropy of distributions X and X+Y (matching libwebp).
@@ -1823,20 +2185,53 @@ fn prediction_cost_bias(counts: &[u32; 256], weight_0: u64, mut exp_val: u64) ->
 /// Layout: [alpha_0..255, red_0..255, green_0..255, blue_0..255].
 #[inline]
 fn update_histo_slice(histo: &mut [[u32; 256]; 4], residuals: &[u32], diff_mask: u8) {
-    if diff_mask == 0xf {
-        for &argb in residuals {
-            histo[0][(argb >> 24) as usize] += 1;
-            histo[1][((argb >> 16) & 0xff) as usize] += 1;
-            histo[2][((argb >> 8) & 0xff) as usize] += 1;
-            histo[3][(argb & 0xff) as usize] += 1;
+    match diff_mask {
+        0xf => {
+            for &argb in residuals {
+                histo[0][(argb >> 24) as usize] += 1;
+                histo[1][((argb >> 16) & 0xff) as usize] += 1;
+                histo[2][((argb >> 8) & 0xff) as usize] += 1;
+                histo[3][(argb & 0xff) as usize] += 1;
+            }
         }
-    } else {
-        for plane in 0..4 {
-            if (diff_mask >> plane) & 1 != 0 {
-                let h = &mut histo[plane];
-                let shift = (3 - plane) * 8;
-                for &argb in residuals {
-                    h[((argb >> shift) & 0xff) as usize] += 1;
+        // Opaque RGB images (the common case): single pass over residuals
+        // instead of 3 separate plane loops.
+        0xe => {
+            for &argb in residuals {
+                histo[1][((argb >> 16) & 0xff) as usize] += 1;
+                histo[2][((argb >> 8) & 0xff) as usize] += 1;
+                histo[3][(argb & 0xff) as usize] += 1;
+            }
+        }
+        _ => {
+            for plane in 0..4 {
+                if (diff_mask >> plane) & 1 != 0 {
+                    let h = &mut histo[plane];
+                    let shift = (3 - plane) * 8;
+                    for &argb in residuals {
+                        h[((argb >> shift) & 0xff) as usize] += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Zero active planes densely (`memset`). Faster than walking `residuals`
+/// whenever a tile has more than ~128 pixels.
+#[inline]
+fn clear_histo_dense(histo: &mut [[u32; 256]; 4], diff_mask: u8) {
+    match diff_mask {
+        0xf => histo.fill([0u32; 256]),
+        0xe => {
+            histo[1].fill(0);
+            histo[2].fill(0);
+            histo[3].fill(0);
+        }
+        _ => {
+            for plane in 0..4 {
+                if (diff_mask >> plane) & 1 != 0 {
+                    histo[plane].fill(0);
                 }
             }
         }
@@ -1844,22 +2239,39 @@ fn update_histo_slice(histo: &mut [[u32; 256]; 4], residuals: &[u32], diff_mask:
 }
 
 /// Re-zero touched entries on active planes only.
+/// Uses dense `fill(0)` for medium/large tiles (`>= 128` pixels, where clearing
+/// 3-4 KB sequentially via SIMD stores beats random byte-extracted stores) and
+/// sparse residual-guided clearing for fine `4x4`/`8x8` tiles.
 #[inline]
 fn clear_histo_slice(histo: &mut [[u32; 256]; 4], residuals: &[u32], diff_mask: u8) {
-    if diff_mask == 0xf {
-        for &argb in residuals {
-            histo[0][(argb >> 24) as usize] = 0;
-            histo[1][((argb >> 16) & 0xff) as usize] = 0;
-            histo[2][((argb >> 8) & 0xff) as usize] = 0;
-            histo[3][(argb & 0xff) as usize] = 0;
+    if residuals.len() >= 128 {
+        clear_histo_dense(histo, diff_mask);
+        return;
+    }
+    match diff_mask {
+        0xf => {
+            for &argb in residuals {
+                histo[0][(argb >> 24) as usize] = 0;
+                histo[1][((argb >> 16) & 0xff) as usize] = 0;
+                histo[2][((argb >> 8) & 0xff) as usize] = 0;
+                histo[3][(argb & 0xff) as usize] = 0;
+            }
         }
-    } else {
-        for plane in 0..4 {
-            if (diff_mask >> plane) & 1 != 0 {
-                let h = &mut histo[plane];
-                let shift = (3 - plane) * 8;
-                for &argb in residuals {
-                    h[((argb >> shift) & 0xff) as usize] = 0;
+        0xe => {
+            for &argb in residuals {
+                histo[1][((argb >> 16) & 0xff) as usize] = 0;
+                histo[2][((argb >> 8) & 0xff) as usize] = 0;
+                histo[3][(argb & 0xff) as usize] = 0;
+            }
+        }
+        _ => {
+            for plane in 0..4 {
+                if (diff_mask >> plane) & 1 != 0 {
+                    let h = &mut histo[plane];
+                    let shift = (3 - plane) * 8;
+                    for &argb in residuals {
+                        h[((argb >> shift) & 0xff) as usize] = 0;
+                    }
                 }
             }
         }
@@ -1869,7 +2281,7 @@ fn clear_histo_slice(histo: &mut [[u32; 256]; 4], residuals: &[u32], diff_mask: 
 /// Score a predictor mode using entropy + bias + spatial coherence.
 /// Matching libwebp's PredictionCostSpatialHistogram (56804941c).
 fn prediction_cost_spatial_histogram(
-    accumulated: &[[u32; 256]; 4],
+    accumulated: &[AccumulatedHisto; 4],
     tile: &[[u32; 256]; 4],
     mode: u8,
     left_mode: u8,
@@ -1881,7 +2293,7 @@ fn prediction_cost_spatial_histogram(
         if (diff_mask >> i) & 1 != 0 {
             const K_EXP_VALUE: u64 = 94;
             retval += prediction_cost_bias(&tile[i], 1, K_EXP_VALUE);
-            retval += combined_shannon_entropy(&tile[i], &accumulated[i]) as i64;
+            retval += accumulated[i].combined_entropy(&tile[i]) as i64;
         }
     }
     if mode == left_mode {
@@ -1894,10 +2306,9 @@ fn prediction_cost_spatial_histogram(
 }
 
 /// Cross-color prediction cost (matching libwebp's PredictionCostCrossColor).
-fn prediction_cost_cross_color(accumulated: &[u32; 256], counts: &[u32; 256]) -> i64 {
+fn prediction_cost_cross_color(accumulated: &AccumulatedHisto, counts: &[u32; 256]) -> i64 {
     const K_EXP_VALUE: u64 = 240;
-    combined_shannon_entropy(counts, accumulated) as i64
-        + prediction_cost_bias(counts, 3, K_EXP_VALUE)
+    accumulated.combined_entropy(counts) as i64 + prediction_cost_bias(counts, 3, K_EXP_VALUE)
 }
 
 /// Collect histogram of transformed red values for a tile.
@@ -2201,7 +2612,7 @@ fn get_prediction_cost_red(
     prev_x: &CrossColorMultipliers,
     prev_y: &CrossColorMultipliers,
     green_to_red: u8,
-    accumulated_red_histo: &[u32; 256],
+    accumulated_red_histo: &AccumulatedHisto,
 ) -> i64 {
     let mut histo = [0u32; 256];
     collect_color_red_transforms(
@@ -2239,7 +2650,7 @@ fn get_prediction_cost_blue(
     prev_y: &CrossColorMultipliers,
     green_to_blue: u8,
     red_to_blue: u8,
-    accumulated_blue_histo: &[u32; 256],
+    accumulated_blue_histo: &AccumulatedHisto,
 ) -> i64 {
     let mut histo = [0u32; 256];
     collect_color_blue_transforms(
@@ -2286,7 +2697,7 @@ fn get_best_green_to_red(
     prev_x: &CrossColorMultipliers,
     prev_y: &CrossColorMultipliers,
     quality: u8,
-    accumulated_red_histo: &[u32; 256],
+    accumulated_red_histo: &AccumulatedHisto,
 ) -> u8 {
     let max_iters = 4 + ((7 * quality as i32) >> 8); // range [4..6]
     let mut green_to_red_best: i32 = 0;
@@ -2339,7 +2750,7 @@ fn get_best_green_red_to_blue(
     prev_x: &CrossColorMultipliers,
     prev_y: &CrossColorMultipliers,
     quality: u8,
-    accumulated_blue_histo: &[u32; 256],
+    accumulated_blue_histo: &AccumulatedHisto,
 ) -> (u8, u8) {
     const OFFSETS: [[i8; 2]; 8] = [
         [0, -1],
@@ -2472,8 +2883,10 @@ pub(crate) fn apply_cross_color_transform_with_stop(
     let tiles_y = subsample_size(height as u32, transform_bits) as usize;
 
     let mut transform_data = vec![0u32; tiles_x * tiles_y];
-    let mut accumulated_red_histo = [0u32; 256];
-    let mut accumulated_blue_histo = [0u32; 256];
+    let mut accumulated_red_histo = AccumulatedHisto::new_boxed();
+    let mut accumulated_blue_histo = AccumulatedHisto::new_boxed();
+    let mut delta_red = [0u32; 256];
+    let mut delta_blue = [0u32; 256];
 
     let mut prev_x = CrossColorMultipliers::default();
     let mut prev_y = CrossColorMultipliers::default();
@@ -2555,10 +2968,12 @@ pub(crate) fn apply_cross_color_transform_with_stop(
                     {
                         continue;
                     }
-                    accumulated_red_histo[((pix >> 16) & 0xff) as usize] += 1;
-                    accumulated_blue_histo[(pix & 0xff) as usize] += 1;
+                    delta_red[((pix >> 16) & 0xff) as usize] += 1;
+                    delta_blue[(pix & 0xff) as usize] += 1;
                 }
             }
+            accumulated_red_histo.merge_and_clear(&mut delta_red);
+            accumulated_blue_histo.merge_and_clear(&mut delta_blue);
         }
     }
 
@@ -3342,6 +3757,79 @@ mod tests {
                     "collect_color_blue mismatch for g2b={g2b}, r2b={r2b}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_accumulated_histo_combined_entropy_exact() {
+        let mut acc = AccumulatedHisto::new_boxed();
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+
+        // Incremental merges followed by sparse, single-bin, and dense probes.
+        for step in 0..8 {
+            let mut delta = [0u32; 256];
+            for _ in 0..(16 << (step % 4)) {
+                delta[(next() >> 24) as usize] += 1 + (next() & 7);
+            }
+            // Test every single bin position in isolation against current acc.
+            if step == 3 {
+                for pos in 0..256 {
+                    let mut single = [0u32; 256];
+                    single[pos] = 1 + (pos as u32 % 17);
+                    assert_eq!(
+                        acc.combined_entropy(&single),
+                        combined_shannon_entropy(&single, &acc.counts),
+                        "single-bin mismatch at pos={pos}"
+                    );
+                }
+            }
+            // Test sparse and dense tiles before merging.
+            assert_eq!(
+                acc.combined_entropy(&delta),
+                combined_shannon_entropy(&delta, &acc.counts),
+                "sparse mismatch at step={step}"
+            );
+            let mut large = [0u32; 256];
+            for (i, slot) in large.iter_mut().enumerate() {
+                if (i + step) % 3 == 0 {
+                    *slot = 500 + (next() & 0x3fff);
+                }
+            }
+            assert_eq!(
+                acc.combined_entropy(&large),
+                combined_shannon_entropy(&large, &acc.counts),
+                "large-count mismatch at step={step}"
+            );
+            acc.merge_and_clear(&mut delta);
+            assert!(delta.iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn test_apply_select_residuals_simd_matches_scalar() {
+        let mut seed = 0x517c_c1b7u32;
+        for &(w, h) in &[(1, 1), (1, 9), (9, 1), (37, 23)] {
+            let mut pixels = Vec::with_capacity(w * h);
+            for _ in 0..w * h {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                pixels.push(seed);
+            }
+            let mut expected = pixels.clone();
+            apply_select_residuals_impl_scalar(
+                ScalarToken,
+                &mut expected,
+                w,
+                h,
+                &enough::Unstoppable,
+            )
+            .unwrap();
+            let mut got = pixels;
+            apply_select_residuals(&mut got, w, h, &enough::Unstoppable).unwrap();
+            assert_eq!(got, expected, "apply_select_residuals mismatch for {w}x{h}");
         }
     }
 }

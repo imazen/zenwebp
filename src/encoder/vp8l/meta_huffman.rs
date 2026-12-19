@@ -9,8 +9,9 @@ use alloc::vec::Vec;
 
 use super::encode::{MAX_HUFFMAN_BITS, MIN_HUFFMAN_BITS};
 use super::entropy::{
-    HistogramCosts, LOG_2_PRECISION_BITS, compute_histogram_cost_with_parity, costs_from_merge,
-    get_combined_histogram_cost_with_detail, get_combined_histogram_cost_with_parity,
+    HistogramCosts, LOG_2_PRECISION_BITS, compute_histogram_cost_with_parity,
+    compute_literal_cost_with_parity, costs_from_merge, get_combined_histogram_cost_with_detail,
+    get_combined_histogram_cost_with_parity,
 };
 use super::histogram::Histogram;
 use super::types::{BackwardRefs, PixOrCopy, subsample_size};
@@ -221,8 +222,6 @@ pub struct MetaHuffmanInfo {
     pub histogram_symbols: Vec<u16>,
     /// Final clustered histograms (one per group).
     pub histograms: Vec<Histogram>,
-    /// Cached costs for each final histogram.
-    pub costs: Vec<HistogramCosts>,
     /// Image width (for sub-image dimension computation).
     pub image_width: usize,
     /// Image height (for sub-image dimension computation).
@@ -505,7 +504,32 @@ struct ClusterState {
 }
 
 impl ClusterState {
-    fn from_tiles(tile_histos: Vec<Histogram>, parity: bool) -> Self {
+    fn from_tiles(tile_histos: Vec<Histogram>, low_effort_bin_only: bool, parity: bool) -> Self {
+        if low_effort_bin_only {
+            // Low-effort entropy binning only reads `per_type[0]` (literal cost)
+            // and unconditionally merges same-bin tiles, recomputing full 5-channel
+            // costs only for the <= NUM_PARTITIONS surviving clusters afterward.
+            // Every token increments `h.literal`, so `lit_used` matches
+            // `is_used.iter().any(|&u| u)` identically.
+            let mut costs = Vec::with_capacity(tile_histos.len());
+            let mut active = Vec::with_capacity(tile_histos.len());
+            for (i, h) in tile_histos.iter().enumerate() {
+                let (lit_cost, lit_triv, lit_used) = compute_literal_cost_with_parity(h, parity);
+                costs.push(HistogramCosts {
+                    total: lit_cost,
+                    per_type: [lit_cost, 0, 0, 0, 0],
+                    trivial_sym: [lit_triv, None, None, None, None],
+                    is_used: [lit_used, false, false, false, false],
+                });
+                active.push(i == 0 || lit_used);
+            }
+            return Self {
+                histos: tile_histos,
+                costs,
+                active,
+            };
+        }
+
         let costs: Vec<HistogramCosts> = tile_histos
             .iter()
             .map(|h| compute_histogram_cost_with_parity(h, parity))
@@ -1255,7 +1279,8 @@ fn run_clustering_phases(
         return Ok((tile_histos, costs));
     }
 
-    let mut state = ClusterState::from_tiles(tile_histos, parity);
+    let low_effort_bin_only = low_effort && quality < 100 && n > NUM_PARTITIONS * 2;
+    let mut state = ClusterState::from_tiles(tile_histos, low_effort_bin_only, parity);
     let mut compact = Compact::new(&state.active);
 
     // Phase 1+2: Entropy binning + bin-internal merging.
@@ -1268,6 +1293,14 @@ fn run_clustering_phases(
     );
     let num_bins = if low_effort { NUM_PARTITIONS } else { BIN_SIZE }.min(num_active);
     let entropy_combine = num_active > num_bins * 2 && quality < 100;
+    if low_effort_bin_only && !entropy_combine {
+        // Rare case: raw tile count > 2*NUM_PARTITIONS, but enough empty tiles
+        // dropped `num_active` below the binning threshold so stochastic/greedy
+        // will run and need full 5-channel costs.
+        for &i in &compact.order {
+            state.costs[i] = compute_histogram_cost_with_parity(&state.histos[i], parity);
+        }
+    }
     if entropy_combine {
         entropy_bin_combine_phase(
             &mut state,
@@ -1432,18 +1465,11 @@ pub fn build_meta_huffman(
     };
     zhist_phase("remap", histograms.len(), format_args!(""));
 
-    // Compute final costs
-    let costs = histograms
-        .iter()
-        .map(|h| compute_histogram_cost_with_parity(h, parity))
-        .collect();
-
     Ok(MetaHuffmanInfo {
         histo_bits,
         num_histograms: histograms.len(),
         histogram_symbols: symbols,
         histograms,
-        costs,
         image_width: width,
         image_height: height,
     })
@@ -1459,14 +1485,12 @@ pub fn build_single_histogram(
     // may_stop collapses Unstoppable: checks below are a None-test.
     let stop = stop.may_stop().then_some(stop);
     let histogram = Histogram::from_refs(refs, cache_bits, &stop)?;
-    let costs = vec![compute_histogram_cost_with_parity(&histogram, false)];
 
     Ok(MetaHuffmanInfo {
         histo_bits: 0,
         num_histograms: 1,
         histogram_symbols: Vec::new(),
         histograms: vec![histogram],
-        costs,
         image_width: 0,
         image_height: 0,
     })
