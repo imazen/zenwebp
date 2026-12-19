@@ -3349,7 +3349,7 @@ impl PreparedLossyFrame {
             trial_params.method = m.min(6);
         }
         if let Some(plan) = spatial_override {
-            trial_params.spatial_guidance = Some(plan.clone());
+            trial_params.spatial_guidance = Some(alloc::boxed::Box::new(plan.clone()));
         }
         // Only reuse cached segments when method >= 2 (m0/m1 need quality-dependent FastMBAnalyze hints).
         let use_cache = trial_params.method >= 2;

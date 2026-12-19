@@ -378,7 +378,8 @@ pub struct EncoderParams {
     pub(crate) segment_quant_overrides: Option<[i8; 4]>,
     /// Optional per-macroblock spatial RDO guidance derived from
     /// [`zenpsy_api::cues::PrecomputedCues`] or a closed-loop [`zenpsy_api::MapView`].
-    pub(crate) spatial_guidance: Option<super::spatial_rdo::SpatialMbPlan>,
+    /// Boxed to keep `EncoderParams` compact on the stack.
+    pub(crate) spatial_guidance: Option<alloc::boxed::Box<super::spatial_rdo::SpatialMbPlan>>,
     /// Allocation-fallibility policy for the encoder's top-level O(pixels)
     /// buffers (#63). Lowered from `Limits::alloc_pref`; the native API leaves
     /// it at `CodecDefault` (= infallible on every encoder site), the
@@ -1670,15 +1671,13 @@ impl<'a> EncodeRequest<'a> {
         if params.use_lossy
             && let Some(cues) = self.spatial_cues
         {
-            let plan = super::spatial_rdo::spatial_plan_from_cues(
+            populate_spatial_guidance(
+                &mut params,
                 cues,
                 self.width,
                 self.height,
                 self.spatial_cue_strength,
             )?;
-            if plan.is_active() {
-                params.spatial_guidance = Some(plan);
-            }
         }
 
         Ok(super::psy_target::PsyEncodeInput {
@@ -1788,15 +1787,13 @@ impl<'a> EncodeRequest<'a> {
         if params.use_lossy
             && let Some(cues) = self.spatial_cues
         {
-            let plan = super::spatial_rdo::spatial_plan_from_cues(
+            populate_spatial_guidance(
+                &mut params,
                 cues,
                 self.width,
                 self.height,
                 self.spatial_cue_strength,
             )?;
-            if plan.is_active() {
-                params.spatial_guidance = Some(plan);
-            }
         }
 
         match self.source {
@@ -1886,6 +1883,23 @@ impl<'a> EncodeRequest<'a> {
             }
         }
     }
+}
+
+/// Build 1-pass spatial RDO guidance from [`zenpsy_api::cues::PrecomputedCues`]
+/// out-of-line so `SpatialMbPlan` stack temporaries do not bloat `encode_inner_into`.
+#[inline(never)]
+fn populate_spatial_guidance(
+    params: &mut EncoderParams,
+    cues: &zenpsy_api::cues::PrecomputedCues,
+    width: u32,
+    height: u32,
+    strength: f32,
+) -> EncodeResult<()> {
+    let plan = super::spatial_rdo::spatial_plan_from_cues(cues, width, height, strength)?;
+    if plan.is_active() {
+        params.spatial_guidance = Some(alloc::boxed::Box::new(plan));
+    }
+    Ok(())
 }
 
 /// Resolve an optional stride specification to a validated byte stride.
