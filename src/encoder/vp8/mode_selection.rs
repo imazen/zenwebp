@@ -222,13 +222,13 @@ pub(super) struct UvWinnerCarry {
 
 /// m6-only trellis arm of the I4 candidate evaluation, kept out-of-line so
 /// the hot m0-m5 loop body stays small in the instruction cache. Returns
-/// (has_nz, dequantized-natural) exactly like the fused arm.
+/// `(has_nz, dequantized_natural)` — caller runs IDCT only when `has_nz` is
+/// true (using direct in-arcane SIMD on x86_64).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn i4_trellis_quantize_recon(
+fn i4_trellis_quantize(
     residual: &[i16; 16],
     quantized_zigzag: &mut [i16; 16],
-    quantized_natural: &mut [i16; 16],
     y1_matrix: &crate::encoder::quantize::VP8Matrix,
     lambda: u32,
     nz_top: bool,
@@ -250,13 +250,6 @@ fn i4_trellis_quantize_recon(
         ctx0,
         psy_config,
     );
-    for n in 0..16 {
-        let j = ZIGZAG[n] as usize;
-        quantized_natural[j] = quantized_zigzag[n];
-    }
-    // `work` now holds the dequantized values (natural order); IDCT it for
-    // the reconstruction the SSE scorer needs.
-    crate::common::transform::idct4x4_i16(&mut work);
     (nz, work)
 }
 
@@ -337,23 +330,26 @@ fn evaluate_i4_modes_sse2(
 
         // Quantize - use trellis if enabled, otherwise fused quantize+dequantize
         let mut quantized_zigzag = [0i16; 16];
-        let mut quantized_natural = [0i16; 16];
         let (has_nz, dequantized) = if let Some(lambda) = trellis_lambda_i4 {
             // Trellis quantization: m6-only, out-of-line so the hot m0-m5
             // candidate loop stays small in the instruction cache.
-            i4_trellis_quantize_recon(
+            let (nz, mut dequant_natural) = i4_trellis_quantize(
                 &residual,
                 &mut quantized_zigzag,
-                &mut quantized_natural,
                 y1_matrix,
                 lambda,
                 nz_top,
                 nz_left,
                 level_costs,
                 psy_config,
-            )
+            );
+            if nz {
+                crate::common::transform::idct4x4_i16_sse2(_token, &mut dequant_natural);
+            }
+            (nz, dequant_natural)
         } else {
             // Fused quantize+dequantize using direct SIMD call
+            let mut quantized_natural = [0i16; 16];
             let mut dequant_natural = [0i16; 16];
             let nz = crate::encoder::quantize::quantize_dequantize_block_sse2(
                 _token,
@@ -571,13 +567,11 @@ fn evaluate_i4_modes_wasm(
 
         // Quantize - use trellis if enabled, otherwise fused quantize+dequantize
         let mut quantized_zigzag = [0i16; 16];
-        let mut quantized_natural = [0i16; 16];
         let (has_nz, dequantized) = if let Some(lambda) = trellis_lambda_i4 {
             // Trellis quantization (scalar, called from arcane context is fine)
-            let nz = i4_trellis_quantize_recon(
+            let (nz, mut dequant_natural) = i4_trellis_quantize(
                 &residual,
                 &mut quantized_zigzag,
-                &mut quantized_natural,
                 y1_matrix,
                 lambda,
                 nz_top,
@@ -585,9 +579,13 @@ fn evaluate_i4_modes_wasm(
                 level_costs,
                 psy_config,
             );
-            (nz.0, nz.1)
+            if nz {
+                transform::idct4x4_i16(&mut dequant_natural);
+            }
+            (nz, dequant_natural)
         } else {
             // Fused quantize+dequantize using direct SIMD call
+            let mut quantized_natural = [0i16; 16];
             let mut dequant_natural = [0i16; 16];
             let nz = crate::common::simd_wasm::quantize_dequantize_block_wasm(
                 _token,
@@ -2610,8 +2608,10 @@ impl<'a> super::Vp8Encoder<'a> {
             // downstream cost/reconstruction paths see the same storage
             // convention as the simple-quant branch.
             let mut natural = [0i16; 16];
-            for n in 1..16 {
-                natural[crate::encoder::tables::VP8_ZIGZAG[n]] = zigzag_levels[n];
+            if has_nz {
+                for n in 1..16 {
+                    natural[crate::encoder::tables::VP8_ZIGZAG[n]] = zigzag_levels[n];
+                }
             }
             y1_quant[block_idx] = natural;
             // trellis_quantize_block leaves dequantized values in `coeffs`
@@ -3016,12 +3016,10 @@ impl<'a> super::Vp8Encoder<'a> {
             let residual = crate::common::transform::ftransform_from_u8_4x4(src_block, pred);
 
             let mut quantized_zigzag = [0i16; 16];
-            let mut quantized_natural = [0i16; 16];
             let (has_nz, dequantized) = if let Some(lambda) = trellis_lambda_i4 {
-                let nz = i4_trellis_quantize_recon(
+                let (nz, mut dequant_natural) = i4_trellis_quantize(
                     &residual,
                     &mut quantized_zigzag,
-                    &mut quantized_natural,
                     y1_matrix,
                     lambda,
                     nz_top,
@@ -3029,8 +3027,12 @@ impl<'a> super::Vp8Encoder<'a> {
                     &self.level_costs,
                     &segment.psy_config,
                 );
-                (nz.0, nz.1)
+                if nz {
+                    transform::idct4x4_i16(&mut dequant_natural);
+                }
+                (nz, dequant_natural)
             } else {
+                let mut quantized_natural = [0i16; 16];
                 let mut dequant_natural = [0i16; 16];
                 let nz = crate::encoder::quantize::quantize_dequantize_block_simd(
                     &residual,

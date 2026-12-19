@@ -177,6 +177,25 @@ impl LevelCosts {
         fixed + variable
     }
 
+    /// Per-ctype (level_cost, eob_cost, init_cost) table triple for the trellis
+    /// DP — hoists the outer `[ctype]` indexing out of its inner loop.
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn ctype_trellis_tables(
+        &self,
+        ctype: usize,
+    ) -> (
+        &[[LevelCostArray; NUM_CTX]; NUM_BANDS],
+        &[[u16; NUM_CTX]; NUM_BANDS],
+        &[[u16; NUM_CTX]; NUM_BANDS],
+    ) {
+        (
+            &self.level_cost[ctype],
+            &self.eob_cost[ctype],
+            &self.init_cost[ctype],
+        )
+    }
+
     /// Per-ctype (remapped, level_cost) table pair for callers that walk
     /// many positions of one coefficient type (the trellis DP) — hoists the
     /// outer `[ctype]` indexing out of their inner loops.
