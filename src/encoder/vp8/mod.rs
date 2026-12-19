@@ -1231,12 +1231,15 @@ impl<'a> Vp8Encoder<'a> {
                 || params.sharp_yuv == Some(zenyuv::SharpYuvConfig::default()))
         {
             if width >= 4 && height >= 4 {
+                let early_out_iter0 =
+                    params.cost_model != super::api::CostModel::StrictLibwebpParity;
                 crate::encoder::sharpyuv::convert_image_sharp_libwebp_strided_bytes(
                     data,
                     color,
                     width,
                     height,
                     stride_bytes,
+                    early_out_iter0,
                     stop,
                 )
                 .map_err(|e| at!(EncodeError::from(e)))?

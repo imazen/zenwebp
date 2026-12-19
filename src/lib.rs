@@ -289,6 +289,7 @@ pub mod __expert {
             usize::from(width),
             usize::from(height),
             usize::from(width) * 3,
+            false,
             None,
         )
         .expect("infallible when stop is None")

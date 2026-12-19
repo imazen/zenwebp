@@ -309,7 +309,26 @@ fn evaluate_i4_modes_sse2(
     let mut best: Option<I4BlockResult> = None;
     let mut best_block_score = u64::MAX;
 
+    // Lower bound on residual rate cost for this subblock context (libwebp ad9b75133):
+    // an all-zero block costs vp8_bit_cost(false, p0), and any non-zero block costs
+    // at least vp8_bit_cost(true, p0) + 256 (fixed sign bit cost for level >= 1).
+    let ctx0 = (nz_top as usize) + (nz_left as usize);
+    let p0 = probs[3][0][ctx0][0]; // CTYPE_I4_AC = 3, band 0, ctx0, prob 0
+    let r_zero = u32::from(crate::encoder::cost::vp8_bit_cost(false, p0));
+    let r_nz = u32::from(crate::encoder::cost::vp8_bit_cost(true, p0)) + 256;
+    let min_r = r_zero.min(r_nz);
+    let lambda_i4_u64 = u64::from(lambda_i4);
+
     for &(_, mode_idx) in mode_sse_order[..max_modes].iter() {
+        // Early exit #0 (libwebp ad9b75133): distortion, spectral distortion,
+        // psy cost, and flatness penalty are all non-negative, so a mode whose
+        // header + minimum possible residual rate already cannot beat
+        // best_block_score can never win. Bit-identical.
+        let mode_cost = mode_costs[mode_idx];
+        if (u64::from(mode_cost) + u64::from(min_r)) * lambda_i4_u64 >= best_block_score {
+            continue;
+        }
+
         let pred = preds.get(mode_idx);
 
         // Fused residual + DCT using direct SIMD call
@@ -344,13 +363,15 @@ fn evaluate_i4_modes_sse2(
                 &mut quantized_natural,
                 &mut dequant_natural,
             );
-            // Convert natural to zigzag for cost estimation
-            for n in 0..16 {
-                let j = ZIGZAG[n] as usize;
-                quantized_zigzag[n] = quantized_natural[j];
+            if nz {
+                // Convert natural to zigzag for cost estimation
+                for n in 0..16 {
+                    let j = ZIGZAG[n] as usize;
+                    quantized_zigzag[n] = quantized_natural[j];
+                }
+                // IDCT the dequantized values (direct sse2, skip token re-summon)
+                crate::common::transform::idct4x4_i16_sse2(_token, &mut dequant_natural);
             }
-            // IDCT the dequantized values (direct sse2, skip token re-summon)
-            crate::common::transform::idct4x4_i16_sse2(_token, &mut dequant_natural);
             (nz, dequant_natural)
         };
 
@@ -362,14 +383,16 @@ fn evaluate_i4_modes_sse2(
             &dequantized,
         );
 
-        // Flatness penalty for non-DC modes (cheap SIMD check)
+        // Flatness penalty for non-DC modes (all-zero blocks are always flat)
         let flatness_penalty: u32 = if mode_idx > 0 {
-            if crate::encoder::cost::distortion::is_flat_coeffs_sse2(
-                _token,
-                &quantized_zigzag,
-                1,
-                FLATNESS_LIMIT_I4,
-            ) {
+            if !has_nz
+                || crate::encoder::cost::distortion::is_flat_coeffs_sse2(
+                    _token,
+                    &quantized_zigzag,
+                    1,
+                    FLATNESS_LIMIT_I4,
+                )
+            {
                 FLATNESS_PENALTY
             } else {
                 0
@@ -378,27 +401,35 @@ fn evaluate_i4_modes_sse2(
             0
         };
 
-        // Early exit #1 (libwebp-style): check score WITHOUT coefficient cost.
-        // Since coeff_cost >= 0 and spectral_disto >= 0, the actual score can
-        // only be >= this lower bound. Skip expensive residual_cost if hopeless.
-        let mode_cost = mode_costs[mode_idx];
-        let lower_bound =
-            crate::encoder::cost::rd_score_full(sse, 0, mode_cost, flatness_penalty, lambda_i4)
-                as u64;
+        // Early exit #1 (libwebp-style + exact min_coeff_cost lower bound):
+        // since coeff_cost >= min_coeff_cost and spectral/psy >= 0, skip
+        // expensive residual_cost if hopeless.
+        let min_coeff_cost = if has_nz { r_nz } else { r_zero };
+        let lower_bound = crate::encoder::cost::rd_score_full(
+            sse,
+            0,
+            mode_cost,
+            flatness_penalty + min_coeff_cost,
+            lambda_i4,
+        ) as u64;
         if lower_bound >= best_block_score {
             continue;
         }
 
-        // Get coefficient cost using direct SIMD call (expensive)
-        let ctx0 = (nz_top as usize) + (nz_left as usize);
-        let res = Residual::new(&quantized_zigzag, 3, 0); // CTYPE_I4_AC=3, first=0
-        let coeff_cost = crate::encoder::residual_cost::get_residual_cost_entry(
-            _token,
-            ctx0,
-            &res,
-            level_costs,
-            probs,
-        );
+        // Get coefficient cost using direct SIMD call (expensive); for all-zero
+        // blocks the exact cost is r_zero.
+        let coeff_cost = if has_nz {
+            let res = Residual::new(&quantized_zigzag, 3, 0); // CTYPE_I4_AC=3, first=0
+            crate::encoder::residual_cost::get_residual_cost_entry(
+                _token,
+                ctx0,
+                &res,
+                level_costs,
+                probs,
+            )
+        } else {
+            r_zero
+        };
 
         // Early exit #2: check with coefficient cost but without spectral/psy.
         // Skip spectral distortion and psy-rd computation if already losing.
@@ -519,7 +550,19 @@ fn evaluate_i4_modes_wasm(
     let mut best: Option<I4BlockResult> = None;
     let mut best_block_score = u64::MAX;
 
+    let ctx0 = (nz_top as usize) + (nz_left as usize);
+    let p0 = probs[3][0][ctx0][0];
+    let r_zero = u32::from(crate::encoder::cost::vp8_bit_cost(false, p0));
+    let r_nz = u32::from(crate::encoder::cost::vp8_bit_cost(true, p0)) + 256;
+    let min_r = r_zero.min(r_nz);
+    let lambda_i4_u64 = u64::from(lambda_i4);
+
     for &(_, mode_idx) in mode_sse_order[..max_modes].iter() {
+        let mode_cost = mode_costs[mode_idx];
+        if (u64::from(mode_cost) + u64::from(min_r)) * lambda_i4_u64 >= best_block_score {
+            continue;
+        }
+
         let pred = preds.get(mode_idx);
 
         // Fused residual + DCT using direct SIMD call
@@ -554,13 +597,15 @@ fn evaluate_i4_modes_wasm(
                 &mut quantized_natural,
                 &mut dequant_natural,
             );
-            // Convert natural to zigzag for cost estimation
-            for n in 0..16 {
-                let j = ZIGZAG[n] as usize;
-                quantized_zigzag[n] = quantized_natural[j];
+            if nz {
+                // Convert natural to zigzag for cost estimation
+                for n in 0..16 {
+                    let j = ZIGZAG[n] as usize;
+                    quantized_zigzag[n] = quantized_natural[j];
+                }
+                // IDCT the dequantized values
+                transform::idct4x4_i16(&mut dequant_natural);
             }
-            // IDCT the dequantized values
-            transform::idct4x4_i16(&mut dequant_natural);
             (nz, dequant_natural)
         };
 
@@ -572,15 +617,16 @@ fn evaluate_i4_modes_wasm(
             &dequantized,
         );
 
-        // Flatness penalty for non-DC modes (cheap SIMD check)
+        // Flatness penalty for non-DC modes (all-zero blocks are always flat)
         let flatness_penalty: u32 = if mode_idx > 0 {
-            let levels_i16: [i16; 16] = core::array::from_fn(|k| quantized_zigzag[k]);
-            if crate::common::simd_wasm::is_flat_coeffs_wasm(
-                _token,
-                &levels_i16,
-                1,
-                FLATNESS_LIMIT_I4,
-            ) {
+            if !has_nz
+                || crate::common::simd_wasm::is_flat_coeffs_wasm(
+                    _token,
+                    &quantized_zigzag,
+                    1,
+                    FLATNESS_LIMIT_I4,
+                )
+            {
                 FLATNESS_PENALTY
             } else {
                 0
@@ -589,27 +635,31 @@ fn evaluate_i4_modes_wasm(
             0
         };
 
-        // Early exit #1 (libwebp-style): check score WITHOUT coefficient cost.
-        // Since coeff_cost >= 0 and spectral_disto >= 0, the actual score can
-        // only be >= this lower bound. Skip expensive residual_cost if hopeless.
-        let mode_cost = mode_costs[mode_idx];
-        let lower_bound =
-            crate::encoder::cost::rd_score_full(sse, 0, mode_cost, flatness_penalty, lambda_i4)
-                as u64;
+        let min_coeff_cost = if has_nz { r_nz } else { r_zero };
+        let lower_bound = crate::encoder::cost::rd_score_full(
+            sse,
+            0,
+            mode_cost,
+            flatness_penalty + min_coeff_cost,
+            lambda_i4,
+        ) as u64;
         if lower_bound >= best_block_score {
             continue;
         }
 
         // Get coefficient cost using direct SIMD call (expensive)
-        let ctx0 = (nz_top as usize) + (nz_left as usize);
-        let res = Residual::new(&quantized_zigzag, 3, 0); // CTYPE_I4_AC=3, first=0
-        let coeff_cost = crate::encoder::residual_cost::get_residual_cost_wasm(
-            _token,
-            ctx0,
-            &res,
-            level_costs,
-            probs,
-        );
+        let coeff_cost = if has_nz {
+            let res = Residual::new(&quantized_zigzag, 3, 0); // CTYPE_I4_AC=3, first=0
+            crate::encoder::residual_cost::get_residual_cost_wasm(
+                _token,
+                ctx0,
+                &res,
+                level_costs,
+                probs,
+            )
+        } else {
+            r_zero
+        };
 
         // Early exit #2: check with coefficient cost but without spectral/psy.
         // Skip spectral distortion and psy-rd computation if already losing.
@@ -2948,7 +2998,19 @@ impl<'a> super::Vp8Encoder<'a> {
             mode_sse = LIBWEBP_I4_ORDER.map(|i| (0u32, i));
         }
 
+        let ctx0 = (nz_top as usize) + (nz_left as usize);
+        let p0 = probs[3][0][ctx0][0];
+        let r_zero = u32::from(crate::encoder::cost::vp8_bit_cost(false, p0));
+        let r_nz = u32::from(crate::encoder::cost::vp8_bit_cost(true, p0)) + 256;
+        let min_r = r_zero.min(r_nz);
+        let lambda_i4_u64 = u64::from(lambda_i4);
+
         for &(_, mode_idx) in mode_sse[..max_modes_to_try].iter() {
+            let mode_cost = mode_costs[mode_idx];
+            if (u64::from(mode_cost) + u64::from(min_r)) * lambda_i4_u64 >= *best_block_score {
+                continue;
+            }
+
             let pred = preds.get(mode_idx);
 
             let residual = crate::common::transform::ftransform_from_u8_4x4(src_block, pred);
@@ -2977,21 +3039,22 @@ impl<'a> super::Vp8Encoder<'a> {
                     &mut quantized_natural,
                     &mut dequant_natural,
                 );
-                for n in 0..16 {
-                    let j = ZIGZAG[n] as usize;
-                    quantized_zigzag[n] = quantized_natural[j];
+                if nz {
+                    for n in 0..16 {
+                        let j = ZIGZAG[n] as usize;
+                        quantized_zigzag[n] = quantized_natural[j];
+                    }
+                    transform::idct4x4_i16(&mut dequant_natural);
                 }
-                transform::idct4x4_i16(&mut dequant_natural);
                 (nz, dequant_natural)
             };
 
             // Compute SSE (cheap, needed for early exit)
             let sse = sse4x4_with_residual_dispatch(src_block, pred, &dequantized);
 
-            // Flatness penalty for non-DC modes (cheap check)
+            // Flatness penalty for non-DC modes (all-zero blocks are always flat)
             let flatness_penalty: u32 = if mode_idx > 0 {
-                let levels_i16: [i16; 16] = core::array::from_fn(|k| quantized_zigzag[k]);
-                if is_flat_coeffs(&levels_i16, 1, FLATNESS_LIMIT_I4) {
+                if !has_nz || is_flat_coeffs(&quantized_zigzag, 1, FLATNESS_LIMIT_I4) {
                     FLATNESS_PENALTY
                 } else {
                     0
@@ -3000,20 +3063,24 @@ impl<'a> super::Vp8Encoder<'a> {
                 0
             };
 
-            // Early exit #1 (libwebp-style): check score WITHOUT coefficient cost.
-            // Since coeff_cost >= 0 and spectral_disto >= 0, the actual score can
-            // only be >= this lower bound. Skip expensive residual_cost if hopeless.
-            let mode_cost = mode_costs[mode_idx];
-            let lower_bound =
-                crate::encoder::cost::rd_score_full(sse, 0, mode_cost, flatness_penalty, lambda_i4)
-                    as u64;
+            let min_coeff_cost = if has_nz { r_nz } else { r_zero };
+            let lower_bound = crate::encoder::cost::rd_score_full(
+                sse,
+                0,
+                mode_cost,
+                flatness_penalty + min_coeff_cost,
+                lambda_i4,
+            ) as u64;
             if lower_bound >= *best_block_score {
                 continue;
             }
 
-            // Compute coefficient cost (expensive)
-            let (coeff_cost_val, _) =
-                get_cost_luma4(&quantized_zigzag, nz_top, nz_left, &self.level_costs, probs);
+            // Compute coefficient cost (expensive); exact cost for all-zero blocks is r_zero.
+            let coeff_cost_val = if has_nz {
+                get_cost_luma4(&quantized_zigzag, nz_top, nz_left, &self.level_costs, probs).0
+            } else {
+                r_zero
+            };
 
             // Early exit #2: check with coefficient cost but without spectral/psy.
             let total_rate_cost = coeff_cost_val + flatness_penalty;
