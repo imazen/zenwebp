@@ -14,7 +14,7 @@
 #   free functions                             23
 #   inherent methods                            1
 #   struct fields                              35
-#   trait roster entries (type × trait)         7
+#   trait roster entries (type × trait)        11
 #   auto-trait-complete types                   2
 #
 # per-module pub lines:
@@ -80,8 +80,8 @@ pub fn zencodec::WebpDecodeJob::inventory(&self, &[u8]) -> core::result::Result<
 
 ## trait impls (2 types)
 
-decoder::Vp8lMainImageInfo: Clone, Debug, Default
-encoder::analysis::classifier::ZenanalyzeDiag: Clone, Copy, Debug, Default
+decoder::Vp8lMainImageInfo: Clone, Debug, Default, Forget, Move
+encoder::analysis::classifier::ZenanalyzeDiag: Clone, Copy, Debug, Default, Forget, Move
 
 ## auto traits
 

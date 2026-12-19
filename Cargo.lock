@@ -2335,9 +2335,9 @@ dependencies = [
 
 [[package]]
 name = "zenpsy-api"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15ad4a5cc9a2bbc2ff4f3078db9b92b99d8836ef876e982554da531e6377697f"
+checksum = "daa785df9bd403ca91cb35d4eaf7ad1a9d8c07cf57f3760b6f922f6cedf6a3f1"
 dependencies = [
  "enough",
  "how-far",

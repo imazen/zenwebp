@@ -53,6 +53,8 @@ pub(crate) mod resolved_state;
 pub(crate) mod search;
 /// Exact port of libwebp's SharpYUV RGB→YUV420 converter (#38).
 pub(crate) mod sharpyuv;
+/// Spatial RDO guidance from `zenpsy-api` cues and perceptual error maps.
+pub(crate) mod spatial_rdo;
 /// Codec lookup tables.
 #[doc(hidden)]
 pub mod tables;

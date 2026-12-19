@@ -946,3 +946,487 @@ fn psy_target_handles_strided_and_bgr8_inputs() {
     assert!(res_bgr.target_met());
     assert_eq!(res_bgr.bytes(), res_strided.bytes());
 }
+
+// ============================================================================
+// zenpsy-api spatial RDO tests (1-pass PrecomputedCues + 2-pass MapView)
+// ============================================================================
+
+#[test]
+fn vp8_spatial_cues_one_pass_improves_roi_and_lossless_ignores() {
+    use zenpsy_api::MapGrid;
+    use zenpsy_api::cues::{CueKind, CueSpec, PrecomputedCues};
+
+    let (w, h) = (256u32, 256u32);
+    let rgb = make_textured_rgb(w, h);
+
+    // Highlight top-left 128x128 quadrant as high-importance ROI (1.0), rest 0.05.
+    let mut cue_vals = vec![0.05f32; (w * h) as usize];
+    for y in 0..128 {
+        for x in 0..128 {
+            cue_vals[(y * w + x) as usize] = 1.0;
+        }
+    }
+    let cues = PrecomputedCues::new(w, h)
+        .with_cue_f32(
+            CueSpec::new(CueKind::Saliency),
+            w,
+            h,
+            MapGrid::new(w, h).unwrap(),
+            cue_vals,
+        )
+        .unwrap();
+
+    let cfg = LossyConfig::new().with_quality(55.0).with_method(4);
+    let base = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .encode()
+        .unwrap();
+    let zero_strength = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .with_spatial_cues(&cues)
+        .with_spatial_cue_strength(0.0)
+        .encode()
+        .unwrap();
+    assert_eq!(
+        base, zero_strength,
+        "strength=0.0 must be byte-identical to unguided encode"
+    );
+
+    let guided = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .with_spatial_cues(&cues)
+        .with_spatial_cue_strength(0.9)
+        .encode()
+        .unwrap();
+    assert_ne!(base, guided, "spatial cues must steer VP8 encoding");
+
+    let (dec_base, bw, bh) = zenwebp::oneshot::decode_rgb(&base).unwrap();
+    let (dec_guided, gw, gh) = zenwebp::oneshot::decode_rgb(&guided).unwrap();
+    assert_eq!((bw, bh), (w, h));
+    assert_eq!((gw, gh), (w, h));
+
+    let region_mse = |dec: &[u8], x0: u32, y0: u32, x1: u32, y1: u32| -> f64 {
+        let mut sse = 0u64;
+        let mut n = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 3) as usize;
+                for c in 0..3 {
+                    let d = rgb[i + c].abs_diff(dec[i + c]) as u64;
+                    sse += d * d;
+                    n += 1;
+                }
+            }
+        }
+        sse as f64 / n as f64
+    };
+
+    let roi_mse_base = region_mse(&dec_base, 0, 0, 128, 128);
+    let roi_mse_guided = region_mse(&dec_guided, 0, 0, 128, 128);
+    let bg_mse_base = region_mse(&dec_base, 128, 128, 256, 256);
+    let bg_mse_guided = region_mse(&dec_guided, 128, 128, 256, 256);
+    assert!(
+        roi_mse_guided < roi_mse_base,
+        "expected ROI MSE to drop with cues: guided={roi_mse_guided:.2} vs base={roi_mse_base:.2}"
+    );
+    assert!(
+        bg_mse_guided > bg_mse_base,
+        "expected background MSE to relax to keep size balanced: guided={bg_mse_guided:.2} vs base={bg_mse_base:.2}"
+    );
+
+    // Lossless ignores spatial cues cleanly without error and stays bit-exact.
+    let ll_cfg = LosslessConfig::new().with_method(2);
+    let ll_base = EncodeRequest::lossless(&ll_cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .encode()
+        .unwrap();
+    let ll_guided = EncodeRequest::lossless(&ll_cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .with_spatial_cues(&cues)
+        .encode()
+        .unwrap();
+    assert_eq!(ll_base, ll_guided);
+}
+
+/// Test metric emitting both a spatially-weighted PSNR score (giving extra
+/// weight to high-error tail regions) and a per-pixel error `MapView` when
+/// requested via `EvalOpts`.
+struct MapPsnrMetric {
+    map_requests: AtomicUsize,
+}
+
+struct MapPsnrOutput {
+    score: f64,
+    err_map: Option<(Vec<f32>, u32, u32)>,
+}
+
+static WEIGHTED_PSNR_SPEC: ScoreSpec =
+    ScoreSpec::new_with_unit("wpsnr", Direction::Higher, "dB").with_perfect(f64::INFINITY);
+static MSE_MAP_SPEC: ScoreSpec = ScoreSpec::new("mse.map", Direction::Lower).with_perfect(0.0);
+
+impl Evaluation for MapPsnrOutput {
+    fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+        core::iter::once(Score::new(&WEIGHTED_PSNR_SPEC, self.score))
+    }
+
+    fn maps(&self) -> impl Iterator<Item = zenpsy_api::MapView<'_>> {
+        self.err_map
+            .iter()
+            .map(|(vals, w, h)| zenpsy_api::MapView::from_f32(&MSE_MAP_SPEC, vals, *w, *h).unwrap())
+    }
+}
+
+fn eval_map_psnr(
+    reference: &FrameView<'_>,
+    candidate: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+    map_requests: &AtomicUsize,
+) -> MetricResult<MapPsnrOutput> {
+    opts.checkpoint()?;
+    let want_map = match opts.map_request() {
+        zenpsy_api::MapRequest::None => false,
+        zenpsy_api::MapRequest::Native => {
+            map_requests.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        zenpsy_api::MapRequest::Named("mse.map") => {
+            map_requests.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        zenpsy_api::MapRequest::Named(_) | zenpsy_api::MapRequest::NamedSet(_) | _ => {
+            return fail(
+                MetricError::new(ErrorKind::UnsupportedRequest).with_message("unknown map key"),
+            );
+        }
+    };
+
+    let (FrameView::Packed(r), FrameView::Packed(c)) = (reference, candidate) else {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput));
+    };
+    let (w, h) = (r.width(), r.height());
+    let mut err_vals = if want_map {
+        Vec::with_capacity((w * h) as usize)
+    } else {
+        Vec::new()
+    };
+
+    // Per-pixel MSE, plus an L4-like penalty on the worst 16x16 MB errors so
+    // equalizing spatial error strictly improves the score!
+    let mb_w = (w as usize).div_ceil(16);
+    let mb_h = (h as usize).div_ceil(16);
+    let mut mb_sse = vec![0.0f64; mb_w * mb_h];
+    let mut mb_cnt = vec![0u32; mb_w * mb_h];
+    for y in 0..h {
+        let rr = r.row(y);
+        let cr = c.row(y);
+        for x in 0..w {
+            let p = (x as usize) * 3;
+            let d0 = f64::from(rr[p].abs_diff(cr[p]));
+            let d1 = f64::from(rr[p + 1].abs_diff(cr[p + 1]));
+            let d2 = f64::from(rr[p + 2].abs_diff(cr[p + 2]));
+            let mse = (d0 * d0 + d1 * d1 + d2 * d2) / 3.0;
+            let mb = (y as usize / 16) * mb_w + (x as usize / 16);
+            mb_sse[mb] += mse;
+            mb_cnt[mb] += 1;
+            if want_map {
+                err_vals.push(mse as f32);
+            }
+        }
+    }
+    // Root-mean-square of per-MB MSE (L4 pixel error) rewards reducing peak-error MBs.
+    let mut sq_sum = 0.0f64;
+    for (s, c) in mb_sse.iter().zip(mb_cnt.iter()) {
+        let m = *s / f64::from((*c).max(1));
+        sq_sum += m * m;
+    }
+    let eff_mse = (sq_sum / (mb_sse.len().max(1) as f64)).sqrt();
+    let score = if eff_mse <= 1e-12 {
+        f64::INFINITY
+    } else {
+        10.0 * (255.0 * 255.0 / eff_mse).log10()
+    };
+
+    Ok(MapPsnrOutput {
+        score,
+        err_map: want_map.then_some((err_vals, w, h)),
+    })
+}
+
+impl Metric for MapPsnrMetric {
+    type Output = MapPsnrOutput;
+
+    fn id(&self) -> MetricId {
+        MetricId::new("map-psnr", implementation!(1))
+    }
+
+    fn score_specs(&self) -> &[ScoreSpec] {
+        core::slice::from_ref(&WEIGHTED_PSNR_SPEC)
+    }
+
+    fn evaluate(
+        &mut self,
+        reference: &FrameView<'_>,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        eval_map_psnr(reference, candidate, opts, &self.map_requests)
+    }
+}
+
+struct PreparedMapPsnr {
+    ref_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    map_requests: AtomicUsize,
+}
+
+impl WarmReference for PreparedMapPsnr {
+    type Output = MapPsnrOutput;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn evaluate(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        let rv = FrameView::from(
+            zenpsy_api::zenpixels::PixelView::from_bytes(
+                &self.ref_bytes,
+                self.width,
+                self.height,
+                &zenpsy_api::zenpixels::formats::RGB8_SRGB,
+            )
+            .unwrap(),
+        );
+        eval_map_psnr(&rv, candidate, opts, &self.map_requests)
+    }
+}
+
+impl PrepareReference for MapPsnrMetric {
+    type Prepared = PreparedMapPsnr;
+
+    fn warm_reference(
+        &self,
+        reference: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Prepared> {
+        opts.checkpoint()?;
+        let FrameView::Packed(p) = reference else {
+            return fail(MetricError::new(ErrorKind::UnsupportedInput));
+        };
+        let mut ref_bytes = Vec::with_capacity(p.width() as usize * p.height() as usize * 3);
+        for y in 0..p.height() {
+            ref_bytes.extend_from_slice(p.row(y));
+        }
+        Ok(PreparedMapPsnr {
+            ref_bytes,
+            width: p.width(),
+            height: p.height(),
+            map_requests: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[test]
+fn psy_target_closed_loop_spatial_rdo_with_map_view() {
+    use zenpsy_api::MapGrid;
+    use zenpsy_api::cues::{CueKind, CueSpec, PrecomputedCues};
+
+    // High spatial contrast: left half smooth gradient, right half busy high-contrast texture.
+    let (w, h) = (256u32, 256u32);
+    let textured = make_textured_rgb(w, h);
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 3) as usize;
+            if x < w / 2 {
+                rgb[i] = (x as u8).saturating_add(40);
+                rgb[i + 1] = (y as u8).saturating_div(2).saturating_add(60);
+                rgb[i + 2] = 120;
+            } else {
+                rgb[i] = textured[i];
+                rgb[i + 1] = textured[i + 1];
+                rgb[i + 2] = textured[i + 2];
+            }
+        }
+    }
+
+    // 1. Default PsyTarget has spatial_rdo OFF and never requests maps.
+    let target_default = PsyTarget::new(34.0).with_tolerance(0.5);
+    assert!(!target_default.spatial_rdo());
+    let mut m_default = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let res_default = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(4),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .encode_to_metric(&mut m_default, &target_default)
+    .unwrap();
+    assert_eq!(m_default.map_requests.load(Ordering::Relaxed), 0);
+    assert!(!res_default.spatial_rdo_applied());
+
+    // 2. Opt-in spatial RDO requests the map ONCE and runs refinement cleanly.
+    let mut m_rdo = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let target_rdo = PsyTarget::new(34.0)
+        .with_tolerance(0.5)
+        .with_spatial_rdo(true)
+        .with_spatial_rdo_strength(0.8);
+    let res_rdo = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(4),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .encode_to_metric(&mut m_rdo, &target_rdo)
+    .unwrap();
+    assert_eq!(
+        m_rdo.map_requests.load(Ordering::Relaxed),
+        1,
+        "map must be requested exactly once on the converged winner"
+    );
+    assert!(res_rdo.target_met());
+    let (_, dw, dh) = zenwebp::oneshot::decode_rgb(res_rdo.bytes()).unwrap();
+    assert_eq!((dw, dh), (w, h));
+    assert!(
+        res_rdo.passes() == res_default.passes() + 1,
+        "expected exactly 1 refinement pass (default={}, rdo={})",
+        res_default.passes(),
+        res_rdo.passes()
+    );
+    assert!(
+        res_rdo.score() >= res_default.score() - 1e-6
+            || res_rdo.bytes().len() < res_default.bytes().len(),
+        "refinement must not regress baseline winner: rdo=({:.2} dB, {} B) vs default=({:.2} dB, {} B)",
+        res_rdo.score(),
+        res_rdo.bytes().len(),
+        res_default.score(),
+        res_default.bytes().len(),
+    );
+
+    // 3. Works through PrepareReference + explicit map key + PrecomputedCues.
+    let mut cue_vals = vec![0.2f32; (w * h) as usize];
+    for y in 0..h {
+        for x in (w / 2)..w {
+            cue_vals[(y * w + x) as usize] = 1.0;
+        }
+    }
+    let cues = PrecomputedCues::new(w, h)
+        .with_cue_f32(
+            CueSpec::new(CueKind::Saliency),
+            w,
+            h,
+            MapGrid::new(w, h).unwrap(),
+            cue_vals,
+        )
+        .unwrap();
+    let m_prep = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let res_prep = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(4),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .with_spatial_cues(&cues)
+    .encode_to_preparable_metric(
+        &m_prep,
+        &PsyTarget::new(34.0)
+            .with_tolerance(0.5)
+            .with_spatial_rdo(true)
+            .with_map_key("mse.map"),
+    )
+    .unwrap();
+    assert!(res_prep.target_met());
+    let (_, pw, ph) = zenwebp::oneshot::decode_rgb(res_prep.bytes()).unwrap();
+    assert_eq!((pw, ph), (w, h));
+}
+
+#[test]
+fn psy_target_spatial_rdo_graceful_fallback_and_missing_key() {
+    /// Score-only metric that refuses map requests with `UnsupportedRequest`.
+    struct ScoreOnlyRefusingMetric;
+
+    impl Metric for ScoreOnlyRefusingMetric {
+        type Output = PsnrOutput;
+
+        fn id(&self) -> MetricId {
+            MetricId::new("psnr-nomap", implementation!(1))
+        }
+
+        fn score_specs(&self) -> &[ScoreSpec] {
+            static SPECS: [ScoreSpec; 1] =
+                [ScoreSpec::new_with_unit("psnr", Direction::Higher, "dB")
+                    .with_perfect(f64::INFINITY)];
+            &SPECS
+        }
+
+        fn evaluate(
+            &mut self,
+            reference: &FrameView<'_>,
+            candidate: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            if opts.diagnostics() {
+                return fail(
+                    MetricError::new(ErrorKind::UnsupportedRequest)
+                        .with_message("maps not supported"),
+                );
+            }
+            compute_psnr_mae(reference, candidate, opts)
+        }
+    }
+
+    let (w, h) = (128u32, 128u32);
+    let rgb = make_textured_rgb(w, h);
+
+    // 1. Metric refuses default native map -> graceful fallback to score-only winner.
+    let mut m = ScoreOnlyRefusingMetric;
+    let res = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(4),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .encode_to_metric(
+        &mut m,
+        &PsyTarget::new(35.0)
+            .with_tolerance(0.5)
+            .with_spatial_rdo(true),
+    )
+    .unwrap();
+    assert!(res.target_met());
+    assert!(!res.spatial_rdo_applied());
+
+    // 2. Explicit unknown map key returns EncodeError::Metric instead of silently succeeding.
+    let mut m_map = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let err = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(4),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .encode_to_metric(
+        &mut m_map,
+        &PsyTarget::new(35.0)
+            .with_tolerance(0.5)
+            .with_spatial_rdo(true)
+            .with_map_key("does.not.exist"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err.error(), EncodeError::Metric(_)),
+        "expected EncodeError::Metric for missing explicit map key, got {:?}",
+        err.error()
+    );
+}

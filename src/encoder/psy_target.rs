@@ -31,6 +31,7 @@ use super::api::{
     alloc_failed_error, alpha_is_opaque, encode_alpha_lossless, write_webp_container,
 };
 use super::search::{BracketedSearch, ScaledProgress, vp8l_near_lossless_bands};
+use super::spatial_rdo::{SpatialMbPlan, refine_spatial_plan_from_map};
 use super::vp8::PreparedLossyFrame;
 use crate::decoder::{DecodeConfig, DecodeError, DecodeRequest, Limits};
 
@@ -52,6 +53,9 @@ pub struct PsyTarget {
     max_bytes: Option<u32>,
     strict: bool,
     coarse_warm_start: bool,
+    spatial_rdo: bool,
+    spatial_rdo_strength: f32,
+    map_key: Option<Cow<'static, str>>,
 }
 
 impl PsyTarget {
@@ -73,6 +77,9 @@ impl PsyTarget {
             max_bytes: None,
             strict: false,
             coarse_warm_start: false,
+            spatial_rdo: false,
+            spatial_rdo_strength: 0.5,
+            map_key: None,
         }
     }
 
@@ -201,6 +208,62 @@ impl PsyTarget {
     pub const fn coarse_warm_start(&self) -> bool {
         self.coarse_warm_start
     }
+
+    /// Enable closed-loop spatial RDO refinement using the metric's per-pixel
+    /// error [`zenpsy_api::MapView`] (opt-in, default `false`).
+    ///
+    /// When enabled on lossy VP8, after quality search converges, requests the
+    /// metric's native error map (or [`Self::with_map_key`]), optionally weights
+    /// it with [`EncodeRequest::with_spatial_cues`](super::api::EncodeRequest::with_spatial_cues),
+    /// and runs one refinement pass modulating per-macroblock `lambda` and VP8's
+    /// 4 quantization segments. Keeps the refined bitstream only when it improves
+    /// on the baseline winner.
+    ///
+    /// Score-only metrics that refuse diagnostic maps fall back cleanly with
+    /// [`PsyEncodeResult::spatial_rdo_applied`] set to `false` unless an explicit
+    /// [`Self::with_map_key`] was requested.
+    #[must_use]
+    pub const fn with_spatial_rdo(mut self, enabled: bool) -> Self {
+        self.spatial_rdo = enabled;
+        self
+    }
+
+    /// Whether closed-loop `MapView` spatial RDO refinement is enabled.
+    #[must_use]
+    pub const fn spatial_rdo(&self) -> bool {
+        self.spatial_rdo
+    }
+
+    /// Set the spatial RDO modulation strength (`0.0..=1.0`, default `0.5`).
+    #[must_use]
+    pub fn with_spatial_rdo_strength(mut self, strength: f32) -> Self {
+        self.spatial_rdo_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self
+    }
+
+    /// Configured spatial RDO strength (`0.0..=1.0`).
+    #[must_use]
+    pub const fn spatial_rdo_strength(&self) -> f32 {
+        self.spatial_rdo_strength
+    }
+
+    /// Select a named error [`zenpsy_api::MapView`] key for [`Self::with_spatial_rdo`]
+    /// instead of the metric's primary native map.
+    #[must_use]
+    pub fn with_map_key(mut self, key: impl Into<Cow<'static, str>>) -> Self {
+        self.map_key = Some(key.into());
+        self
+    }
+
+    /// Configured named error map key, or `None` for the metric's primary map.
+    #[must_use]
+    pub fn map_key(&self) -> Option<&str> {
+        self.map_key.as_deref()
+    }
 }
 
 /// Output of closed-loop perceptual targeting.
@@ -215,6 +278,7 @@ pub struct PsyEncodeResult {
     near_lossless: Option<u8>,
     passes: u8,
     target_met: bool,
+    spatial_rdo_applied: bool,
     stats: EncodeStats,
 }
 
@@ -274,6 +338,13 @@ impl PsyEncodeResult {
         self.target_met
     }
 
+    /// Whether closed-loop [`zenpsy_api::MapView`] spatial RDO refinement ran
+    /// and produced the returned bitstream.
+    #[must_use]
+    pub const fn spatial_rdo_applied(&self) -> bool {
+        self.spatial_rdo_applied
+    }
+
     /// Encoder statistics for the selected bitstream.
     #[must_use]
     pub const fn stats(&self) -> &EncodeStats {
@@ -294,12 +365,27 @@ pub(crate) struct PsyEncodeInput<'a> {
     pub(crate) icc_profile: &'a [u8],
     pub(crate) exif_metadata: &'a [u8],
     pub(crate) xmp_metadata: &'a [u8],
+    pub(crate) spatial_cues: Option<&'a zenpsy_api::cues::PrecomputedCues>,
+    pub(crate) spatial_cue_strength: f32,
 }
 
 struct MeasuredScore {
     value: f64,
     key: Cow<'static, str>,
     direction: Direction,
+    spatial_plan: Option<SpatialMbPlan>,
+}
+
+/// Parameters for extracting a [`SpatialMbPlan`] from a metric's [`zenpsy_api::MapView`].
+#[derive(Clone, Copy)]
+struct SpatialMapRequest<'a> {
+    map_key: Option<&'a str>,
+    cues: Option<&'a zenpsy_api::cues::PrecomputedCues>,
+    cue_strength: f32,
+    width: u32,
+    height: u32,
+    num_segments: usize,
+    rdo_strength: f32,
 }
 
 struct MetricScaleHint {
@@ -318,6 +404,7 @@ struct TrialCandidate {
     near_lossless: Option<u8>,
     stats: EncodeStats,
     under_byte_cap: bool,
+    spatial_rdo_applied: bool,
 }
 
 /// Map a `zenpsy-api` error into `At<EncodeError>`, preserving cancellation
@@ -514,7 +601,33 @@ fn extract_score(
         value: score.value,
         key: Cow::Owned(score.spec.key().into()),
         direction,
+        spatial_plan: None,
     })
+}
+
+/// Extract a [`SpatialMbPlan`] from an evaluation's requested (or primary) `MapView`.
+fn extract_spatial_plan_from_map(
+    map: Option<zenpsy_api::MapView<'_>>,
+    req: SpatialMapRequest<'_>,
+) -> EncodeResult<Option<SpatialMbPlan>> {
+    let Some(map_view) = map else {
+        if let Some(key) = req.map_key {
+            return Err(at!(EncodeError::Metric(format!(
+                "metric did not emit requested error map key `{key}`"
+            ))));
+        }
+        return Ok(None);
+    };
+    let plan = refine_spatial_plan_from_map(
+        &map_view,
+        req.cues,
+        req.cue_strength,
+        req.width,
+        req.height,
+        req.num_segments,
+        req.rdo_strength,
+    )?;
+    Ok(plan.is_active().then_some(plan))
 }
 
 /// Compute signed quality margin (`>= 0.0` means target met; monotonically
@@ -611,7 +724,9 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
 }
 
 /// Decode a candidate WebP bitstream into `decode_buf` (reused across all trials)
-/// and score it via `score_fn`.
+/// and score it via `score_fn`, optionally extracting a [`SpatialMbPlan`] from the
+/// metric's error map.
+#[allow(clippy::too_many_arguments)]
 fn decode_and_score<F>(
     webp: &[u8],
     width: u32,
@@ -619,10 +734,15 @@ fn decode_and_score<F>(
     has_alpha: bool,
     decode_buf: &mut [u8],
     stop: &dyn enough::Stop,
+    spatial_req: Option<SpatialMapRequest<'_>>,
     score_fn: &mut F,
 ) -> EncodeResult<MeasuredScore>
 where
-    F: FnMut(&FrameView<'_>, EvalOpts<'_>) -> EncodeResult<MeasuredScore>,
+    F: FnMut(
+        &FrameView<'_>,
+        EvalOpts<'_>,
+        Option<SpatialMapRequest<'_>>,
+    ) -> EncodeResult<MeasuredScore>,
 {
     let dec_cfg = DecodeConfig::default().limits(Limits::none());
     let req = DecodeRequest::new(&dec_cfg, webp).stop(stop);
@@ -645,8 +765,14 @@ where
     // `opts.checkpoint()` without creating nested `how_far::Stages` completions on
     // our caller's outer `Pulse`.
     let stop_pulse = how_far::StopOnly::borrowed(stop);
-    let eval_opts = EvalOpts::new().with_pulse(&stop_pulse);
-    score_fn(&candidate, eval_opts)
+    let base_opts = EvalOpts::new().with_pulse(&stop_pulse);
+    match spatial_req {
+        Some(sreq) => match sreq.map_key {
+            Some(key) => score_fn(&candidate, base_opts.with_map(key), Some(sreq)),
+            None => score_fn(&candidate, base_opts.with_native_map(), Some(sreq)),
+        },
+        None => score_fn(&candidate, base_opts, None),
+    }
 }
 
 /// Update `best_meeting` (smallest file meeting target & byte cap) and
@@ -701,6 +827,7 @@ fn finalize_result(
             near_lossless: winner.near_lossless,
             passes,
             target_met: true,
+            spatial_rdo_applied: winner.spatial_rdo_applied,
             stats: winner.stats,
         });
     }
@@ -730,6 +857,7 @@ fn finalize_result(
         near_lossless: fallback.near_lossless,
         passes,
         target_met: false,
+        spatial_rdo_applied: fallback.spatial_rdo_applied,
         stats: fallback.stats,
     })
 }
@@ -746,7 +874,11 @@ fn run_psy_search<F>(
     mut score_fn: F,
 ) -> EncodeResult<PsyEncodeResult>
 where
-    F: FnMut(&FrameView<'_>, EvalOpts<'_>) -> EncodeResult<MeasuredScore>,
+    F: FnMut(
+        &FrameView<'_>,
+        EvalOpts<'_>,
+        Option<SpatialMapRequest<'_>>,
+    ) -> EncodeResult<MeasuredScore>,
 {
     if !target.target_score.is_finite() {
         return Err(at!(EncodeError::Metric(
@@ -801,7 +933,11 @@ fn run_vp8_psy_search<F>(
     score_fn: &mut F,
 ) -> EncodeResult<PsyEncodeResult>
 where
-    F: FnMut(&FrameView<'_>, EvalOpts<'_>) -> EncodeResult<MeasuredScore>,
+    F: FnMut(
+        &FrameView<'_>,
+        EvalOpts<'_>,
+        Option<SpatialMapRequest<'_>>,
+    ) -> EncodeResult<MeasuredScore>,
 {
     // Pre-encode the lossless ALPH chunk ONCE if the image actually carries
     // non-opaque alpha, then reuse it across every trial container wrap.
@@ -916,6 +1052,7 @@ where
                 ref_has_alpha,
                 decode_buf,
                 stop,
+                None,
                 score_fn,
             )?;
             let margin = signed_margin(measured.value, target.target_score, measured.direction);
@@ -985,6 +1122,7 @@ where
                     ref_has_alpha,
                     decode_buf,
                     stop,
+                    None,
                     score_fn,
                 )?;
                 let margin = signed_margin(measured.value, target.target_score, measured.direction);
@@ -1001,6 +1139,7 @@ where
                         near_lossless: None,
                         stats,
                         under_byte_cap: false,
+                        spatial_rdo_applied: false,
                     },
                 );
             }
@@ -1020,6 +1159,7 @@ where
             ref_has_alpha,
             decode_buf,
             stop,
+            None,
             score_fn,
         )?;
         let margin = signed_margin(measured.value, target.target_score, measured.direction);
@@ -1036,12 +1176,112 @@ where
                 near_lossless: None,
                 stats,
                 under_byte_cap: true,
+                spatial_rdo_applied: false,
             },
         );
 
         match search.next_q(q, margin) {
             Some(next) => q = next,
             None => break,
+        }
+    }
+
+    // Optional closed-loop MapView spatial RDO refinement pass on the converged
+    // winner: requests the metric's error map ONCE, derives per-MB lambda +
+    // 4-segment spatial guidance (incorporating `spatial_cues` when attached),
+    // encodes one refinement pass at the winning quality, and keeps it when it
+    // improves on the baseline winner.
+    if target.spatial_rdo && target.spatial_rdo_strength > 0.0 {
+        let base_winner = best_meeting.as_ref().or(best_fallback.as_ref());
+        if let Some(winner) = base_winner {
+            let winner_q = winner.quality;
+            let winner_webp_len = winner.webp.len();
+            let sreq = SpatialMapRequest {
+                map_key: target.map_key(),
+                cues: input.spatial_cues,
+                cue_strength: input.spatial_cue_strength,
+                width: input.width,
+                height: input.height,
+                num_segments: prepared.effective_num_segments(),
+                rdo_strength: target.spatial_rdo_strength,
+            };
+            let map_eval = decode_and_score(
+                &winner.webp,
+                input.width,
+                input.height,
+                ref_has_alpha,
+                decode_buf,
+                stop,
+                Some(sreq),
+                score_fn,
+            )?;
+            if let Some(plan) = map_eval.spatial_plan {
+                let p = ScaledProgress::for_pass(
+                    progress,
+                    usize::from(total_passes),
+                    usize::from(total_passes) + 1,
+                );
+                total_passes = total_passes.saturating_add(1);
+                let (vp8_frame, mut stats) =
+                    prepared.encode_trial_with_spatial(winner_q as u8, &plan, stop, &p)?;
+                let mut webp = Vec::with_capacity(vp8_frame.len() + 64);
+                stats.coded_size = write_webp_container(
+                    &mut webp,
+                    input.width,
+                    input.height,
+                    b"VP8 ",
+                    &vp8_frame,
+                    pre_encoded_alpha.as_deref(),
+                    lossy_with_alpha,
+                    input.icc_profile,
+                    input.exif_metadata,
+                    input.xmp_metadata,
+                );
+                let under_byte_cap = target
+                    .max_bytes
+                    .is_none_or(|cap| webp.len() <= cap as usize);
+                if under_byte_cap {
+                    let refined = decode_and_score(
+                        &webp,
+                        input.width,
+                        input.height,
+                        ref_has_alpha,
+                        decode_buf,
+                        stop,
+                        None,
+                        score_fn,
+                    )?;
+                    let margin =
+                        signed_margin(refined.value, target.target_score, refined.direction);
+                    let refined_cand = TrialCandidate {
+                        webp,
+                        score: refined.value,
+                        score_key: refined.key,
+                        direction: refined.direction,
+                        margin,
+                        quality: winner_q,
+                        near_lossless: None,
+                        stats,
+                        under_byte_cap: true,
+                        spatial_rdo_applied: true,
+                    };
+                    // Prefer the spatial-RDO bitstream whenever it beats the
+                    // baseline under `record_candidate`, OR when both meet the
+                    // target and spatial RDO achieves strictly better score at
+                    // <= baseline bytes.
+                    let strictly_better_at_same_or_smaller = if let Some(ref prev) = best_meeting {
+                        refined_cand.margin > prev.margin
+                            && refined_cand.webp.len() <= winner_webp_len
+                    } else {
+                        false
+                    };
+                    if strictly_better_at_same_or_smaller {
+                        best_meeting = Some(refined_cand);
+                    } else {
+                        record_candidate(&mut best_meeting, &mut best_fallback, refined_cand);
+                    }
+                }
+            }
         }
     }
 
@@ -1064,7 +1304,11 @@ fn run_vp8l_psy_search<F>(
     score_fn: &mut F,
 ) -> EncodeResult<PsyEncodeResult>
 where
-    F: FnMut(&FrameView<'_>, EvalOpts<'_>) -> EncodeResult<MeasuredScore>,
+    F: FnMut(
+        &FrameView<'_>,
+        EvalOpts<'_>,
+        Option<SpatialMapRequest<'_>>,
+    ) -> EncodeResult<MeasuredScore>,
 {
     let w = input.width as usize;
     let h = input.height as usize;
@@ -1157,6 +1401,7 @@ where
                         ref_has_alpha,
                         decode_buf,
                         stop,
+                        None,
                         score_fn,
                     )?;
                     let margin =
@@ -1174,6 +1419,7 @@ where
                             near_lossless: Some(nl),
                             stats,
                             under_byte_cap: false,
+                            spatial_rdo_applied: false,
                         },
                     );
                 }
@@ -1190,6 +1436,7 @@ where
             ref_has_alpha,
             decode_buf,
             stop,
+            None,
             score_fn,
         )?;
         let margin = signed_margin(measured.value, target.target_score, measured.direction);
@@ -1206,6 +1453,7 @@ where
                 near_lossless: Some(nl),
                 stats,
                 under_byte_cap: true,
+                spatial_rdo_applied: false,
             },
         );
 
@@ -1248,10 +1496,31 @@ pub(crate) fn encode_to_metric<M: Metric + ?Sized>(
         hint,
         stop,
         progress,
-        |candidate, eval_opts| {
-            let eval = zenpsy_api::score(metric, &reference, candidate, eval_opts)
-                .map_err(map_metric_error)?;
-            extract_score(&eval, requested_key)
+        |candidate, eval_opts, spatial_req| {
+            let eval = match zenpsy_api::score(metric, &reference, candidate, eval_opts) {
+                Ok(e) => e,
+                Err(err)
+                    if spatial_req.is_some_and(|r| r.map_key.is_none())
+                        && err.error().kind() == ErrorKind::UnsupportedRequest =>
+                {
+                    return Ok(MeasuredScore {
+                        value: 0.0,
+                        key: Cow::Borrowed(""),
+                        direction: Direction::Higher,
+                        spatial_plan: None,
+                    });
+                }
+                Err(err) => return Err(map_metric_error(err)),
+            };
+            let mut measured = extract_score(&eval, requested_key)?;
+            if let Some(sreq) = spatial_req {
+                let map = match sreq.map_key {
+                    Some(k) => eval.map(k),
+                    None => eval.primary_map(),
+                };
+                measured.spatial_plan = extract_spatial_plan_from_map(map, sreq)?;
+            }
+            Ok(measured)
         },
     )
 }
@@ -1311,38 +1580,61 @@ fn encode_to_prepared_with_hint<P: WarmReference>(
         hint,
         stop,
         progress,
-        |candidate, eval_opts| {
+        |candidate, eval_opts, spatial_req| {
             let mut extracted: Option<EncodeResult<MeasuredScore>> = None;
-            prepared
-                .with_evaluation(candidate, eval_opts, &mut |view| -> MetricResult<()> {
-                    let score = match requested_key {
-                        Some(key) => view.score(key).ok_or_else(|| {
-                            at!(EncodeError::Metric(format!(
-                                "metric did not emit requested score key `{key}`"
-                            )))
-                        }),
-                        None => view
-                            .primary_score()
-                            .ok_or_else(|| at!(EncodeError::Metric("metric emitted no scores".into()))),
+            let res = prepared.with_evaluation(candidate, eval_opts, &mut |view| -> MetricResult<()> {
+                let score = match requested_key {
+                    Some(key) => view.score(key).ok_or_else(|| {
+                        at!(EncodeError::Metric(format!(
+                            "metric did not emit requested score key `{key}`"
+                        )))
+                    }),
+                    None => view
+                        .primary_score()
+                        .ok_or_else(|| at!(EncodeError::Metric("metric emitted no scores".into()))),
+                }
+                .and_then(|s| {
+                    let direction = s.spec.direction();
+                    if !matches!(direction, Direction::Higher | Direction::Lower) {
+                        return Err(at!(EncodeError::Metric(format!(
+                            "score `{}` has non-ordered direction ({direction:?}) and cannot be targeted",
+                            s.spec.key()
+                        ))));
                     }
-                    .and_then(|s| {
-                        let direction = s.spec.direction();
-                        if !matches!(direction, Direction::Higher | Direction::Lower) {
-                            return Err(at!(EncodeError::Metric(format!(
-                                "score `{}` has non-ordered direction ({direction:?}) and cannot be targeted",
-                                s.spec.key()
-                            ))));
-                        }
-                        Ok(MeasuredScore {
-                            value: s.value,
-                            key: Cow::Owned(s.spec.key().into()),
-                            direction,
-                        })
+                    let spatial_plan = if let Some(sreq) = spatial_req {
+                        let map = match sreq.map_key {
+                            Some(k) => view.map(k),
+                            None => view.primary_map(),
+                        };
+                        extract_spatial_plan_from_map(map, sreq)?
+                    } else {
+                        None
+                    };
+                    Ok(MeasuredScore {
+                        value: s.value,
+                        key: Cow::Owned(s.spec.key().into()),
+                        direction,
+                        spatial_plan,
+                    })
+                });
+                extracted = Some(score);
+                Ok(())
+            });
+            match res {
+                Ok(()) => {}
+                Err(err)
+                    if spatial_req.is_some_and(|r| r.map_key.is_none())
+                        && err.error().kind() == ErrorKind::UnsupportedRequest =>
+                {
+                    return Ok(MeasuredScore {
+                        value: 0.0,
+                        key: Cow::Borrowed(""),
+                        direction: Direction::Higher,
+                        spatial_plan: None,
                     });
-                    extracted = Some(score);
-                    Ok(())
-                })
-                .map_err(map_metric_error)?;
+                }
+                Err(err) => return Err(map_metric_error(err)),
+            }
             extracted
                 .unwrap_or_else(|| Err(at!(EncodeError::Metric("metric emitted no scores".into()))))
         },

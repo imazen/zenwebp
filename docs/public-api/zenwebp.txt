@@ -6,24 +6,24 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1101 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 940 lines (1126 hidden + 260 excluded-feature)
+# files: zenwebp.txt 1125 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 927 lines (1151 hidden + 286 excluded-feature)
 
 ## summary
 #
 #   pub modules                                17
 #   pub types (struct/enum/trait/alias)        90
-#   pub consts/statics                         70
+#   pub consts/statics                         78
 #   free functions                             78
-#   inherent methods                          339
+#   inherent methods                          349
 #   struct fields                             280
 #   enum variants                             199
 #   re-exports                                 19
-#   trait roster entries (type × trait)       195
+#   trait roster entries (type × trait)       315
 #   auto-trait-complete types                  45
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          415
+#   (root)                          433
 #   decoder                          97
 #   detect                           25
 #   encoder                         293
@@ -34,7 +34,7 @@
 #   pixel                            11
 #   zencodec                         57
 
-## items (1024 lines)
+## items (1038 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -72,7 +72,7 @@ pub decoder::DecodeError::InvalidChunkSize
 pub decoder::DecodeError::InvalidColorCacheBits(u8)
 pub decoder::DecodeError::InvalidCompressionMethod
 pub decoder::DecodeError::InvalidParameter(alloc::string::String)
-pub decoder::DecodeError::IoError(std::io::error::Error)
+pub decoder::DecodeError::IoError(core::io::error::Error)
 pub decoder::DecodeError::LosslessSignatureInvalid(u8)
 pub decoder::DecodeError::LumaPredictionModeInvalid(i8)
 pub decoder::DecodeError::MemoryLimitExceeded
@@ -402,7 +402,7 @@ pub encoder::EncodeError::Cancelled(enough::reason::StopReason)
 pub encoder::EncodeError::IccSynthesisUnavailable(alloc::string::String)
 pub encoder::EncodeError::InvalidBufferSize(alloc::string::String)
 pub encoder::EncodeError::InvalidDimensions
-pub encoder::EncodeError::IoError(std::io::error::Error)
+pub encoder::EncodeError::IoError(core::io::error::Error)
 pub encoder::EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
 pub encoder::EncodeError::Metric(alloc::string::String)
 pub encoder::EncodeError::Partition0Overflow
@@ -479,7 +479,7 @@ pub encoder::ClassifierDiag::low_frac: f32
 pub encoder::ClassifierDiag::uniformity: f32
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
-pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to_metric<M: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_preparable_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
@@ -495,6 +495,8 @@ pub fn EncodeRequest<'a>::with_icc_profile(self, &'a [u8]) -> Self
 pub fn EncodeRequest<'a>::with_metadata(self, ImageMetadata<'a>) -> Self
 pub fn EncodeRequest<'a>::with_progress(self, &'a dyn encoder::EncodeProgress) -> Self
 pub fn EncodeRequest<'a>::with_pulse(self, &'a dyn how_far::pulse::Pulse) -> Self
+pub fn EncodeRequest<'a>::with_spatial_cue_strength(self, f32) -> Self
+pub fn EncodeRequest<'a>::with_spatial_cues(self, &'a zenpsy_api::cues::PrecomputedCues) -> Self
 pub fn EncodeRequest<'a>::with_stop(self, &'a dyn enough::Stop) -> Self
 pub fn EncodeRequest<'a>::with_stride(self, usize) -> Self
 pub fn EncodeRequest<'a>::with_xmp(self, &'a [u8]) -> Self
@@ -534,23 +536,30 @@ pub const fn PsyEncodeResult::passes(&self) -> u8 [also: (root)]
 pub const fn PsyEncodeResult::quality(&self) -> f32 [also: (root)]
 pub const fn PsyEncodeResult::score(&self) -> f64 [also: (root)]
 pub fn PsyEncodeResult::score_key(&self) -> &str
+pub const fn PsyEncodeResult::spatial_rdo_applied(&self) -> bool [also: (root)]
 pub const fn PsyEncodeResult::stats(&self) -> &encoder::EncodeStats [also: (root)]
 pub const fn PsyEncodeResult::target_met(&self) -> bool [also: (root)]
 pub const fn PsyTarget::coarse_warm_start(&self) -> bool [also: (root)]
+pub fn PsyTarget::map_key(&self) -> core::option::Option<&str>
 pub const fn PsyTarget::max_bytes(&self) -> core::option::Option<u32> [also: (root)]
 pub const fn PsyTarget::max_passes(&self) -> u8 [also: (root)]
 pub const fn PsyTarget::max_quality(&self) -> f32 [also: (root)]
 pub const fn PsyTarget::min_quality(&self) -> f32 [also: (root)]
 pub const fn PsyTarget::new(f64) -> Self [also: (root)]
 pub fn PsyTarget::score_key(&self) -> core::option::Option<&str>
+pub const fn PsyTarget::spatial_rdo(&self) -> bool [also: (root)]
+pub const fn PsyTarget::spatial_rdo_strength(&self) -> f32 [also: (root)]
 pub const fn PsyTarget::strict(&self) -> bool [also: (root)]
 pub const fn PsyTarget::target_score(&self) -> f64 [also: (root)]
 pub const fn PsyTarget::tolerance(&self) -> core::option::Option<f64> [also: (root)]
 pub const fn PsyTarget::with_coarse_warm_start(self, bool) -> Self [also: (root)]
+pub fn PsyTarget::with_map_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
 pub const fn PsyTarget::with_max_bytes(self, u32) -> Self [also: (root)]
 pub fn PsyTarget::with_max_passes(self, u8) -> Self
 pub fn PsyTarget::with_quality_range(self, f32, f32) -> Self
 pub fn PsyTarget::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
+pub const fn PsyTarget::with_spatial_rdo(self, bool) -> Self [also: (root)]
+pub fn PsyTarget::with_spatial_rdo_strength(self, f32) -> Self
 pub const fn PsyTarget::with_strict(self, bool) -> Self [also: (root)]
 pub fn PsyTarget::with_tolerance(self, f64) -> Self
 pub trait encoder::EncodeProgress: core::marker::Send + core::marker::Sync
@@ -841,7 +850,7 @@ pub DecodeError::InvalidChunkSize
 pub DecodeError::InvalidColorCacheBits(u8)
 pub DecodeError::InvalidCompressionMethod
 pub DecodeError::InvalidParameter(alloc::string::String)
-pub DecodeError::IoError(std::io::error::Error)
+pub DecodeError::IoError(core::io::error::Error)
 pub DecodeError::LosslessSignatureInvalid(u8)
 pub DecodeError::LumaPredictionModeInvalid(i8)
 pub DecodeError::MemoryLimitExceeded
@@ -859,7 +868,7 @@ pub EncodeError::Cancelled(enough::reason::StopReason)
 pub EncodeError::IccSynthesisUnavailable(alloc::string::String)
 pub EncodeError::InvalidBufferSize(alloc::string::String)
 pub EncodeError::InvalidDimensions
-pub EncodeError::IoError(std::io::error::Error)
+pub EncodeError::IoError(core::io::error::Error)
 pub EncodeError::LimitExceeded(zencodec::limits::LimitKind, alloc::string::String)
 pub EncodeError::Metric(alloc::string::String)
 pub EncodeError::Partition0Overflow
@@ -950,7 +959,7 @@ pub fn DecodeRequest<'a>::stride(self, u32) -> Self
 pub struct EncodeRequest<'a> [also: encoder]
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
-pub fn EncodeRequest<'a>::encode_to<W: std::io::Write>(self, W) -> EncodeResult<()>
+pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to_metric<M: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_preparable_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
@@ -966,6 +975,8 @@ pub fn EncodeRequest<'a>::with_icc_profile(self, &'a [u8]) -> Self
 pub fn EncodeRequest<'a>::with_metadata(self, ImageMetadata<'a>) -> Self
 pub fn EncodeRequest<'a>::with_progress(self, &'a dyn encoder::EncodeProgress) -> Self
 pub fn EncodeRequest<'a>::with_pulse(self, &'a dyn how_far::pulse::Pulse) -> Self
+pub fn EncodeRequest<'a>::with_spatial_cue_strength(self, f32) -> Self
+pub fn EncodeRequest<'a>::with_spatial_cues(self, &'a zenpsy_api::cues::PrecomputedCues) -> Self
 pub fn EncodeRequest<'a>::with_stop(self, &'a dyn enough::Stop) -> Self
 pub fn EncodeRequest<'a>::with_stride(self, usize) -> Self
 pub fn EncodeRequest<'a>::with_xmp(self, &'a [u8]) -> Self
@@ -1015,10 +1026,13 @@ pub fn PsyEncodeResult::bytes(&self) -> &[u8]
 pub fn PsyEncodeResult::into_bytes(self) -> alloc::vec::Vec<u8>
 pub fn PsyEncodeResult::score_key(&self) -> &str
 #[non_exhaustive] pub struct PsyTarget [also: encoder]
+pub fn PsyTarget::map_key(&self) -> core::option::Option<&str>
 pub fn PsyTarget::score_key(&self) -> core::option::Option<&str>
+pub fn PsyTarget::with_map_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
 pub fn PsyTarget::with_max_passes(self, u8) -> Self
 pub fn PsyTarget::with_quality_range(self, f32, f32) -> Self
 pub fn PsyTarget::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
+pub fn PsyTarget::with_spatial_rdo_strength(self, f32) -> Self
 pub fn PsyTarget::with_tolerance(self, f64) -> Self
 pub struct StreamingDecoder [also: decoder]
 pub fn StreamingDecoder::append(&mut self, &[u8]) -> core::result::Result<decoder::StreamStatus, whereat::at::At<DecodeError>>
@@ -1061,50 +1075,59 @@ pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Op
 pub type DecodeResult<T> = core::result::Result<T, whereat::at::At<DecodeError>> [also: decoder]
 pub type EncodeResult<T> = core::result::Result<T, whereat::at::At<EncodeError>> [also: encoder]
 
-## trait impls (61 types)
+## trait impls (71 types)
 
-CostModel: Clone, Copy, Debug, Default, Eq, PartialEq
-DecodeConfig: Clone, Debug, Default, PartialEq
-DecodeError: Debug, Display, Error, From<enough::reason::StopReason>, From<std::io::error::Error>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
-EncodeError: Debug, Display, Error, From<enough::reason::StopReason>, From<std::io::error::Error>, From<zencodec::capabilities::UnsupportedOperation>, zencodec::error::CategorizedError
-ImageInfo: Clone, Debug
-ImageMetadata<'a>: Clone, Copy, Debug, Default
-Limits: Clone, Debug, Default, PartialEq
-PixelLayout: Clone, Copy, Debug, Display, Eq, PartialEq
-Preset: Clone, Copy, Debug, Default, Display, Eq, PartialEq
-PsyEncodeResult: Clone, Debug
-PsyTarget: Clone, Debug
-StreamingDecoder: Default
-decoder::BitstreamFormat: Clone, Copy, Debug, Default, Display, Eq, PartialEq
-decoder::LoopCount: Clone, Copy, Debug, Display, Eq, From<u16>, PartialEq
-decoder::StreamStatus: Clone, Copy, Debug, Eq, PartialEq
-decoder::UpsamplingMethod: Clone, Copy, Debug, Default, Eq, PartialEq
-decoder::YuvPlanes: Clone, Debug
-detect::BitstreamType: Clone, Debug
-detect::ProbeError: Clone, Debug, Display, Eq, Error, PartialEq, zencodec::error::CategorizedError
-detect::WebPProbe: Clone, Debug, zencodec::detect::SourceEncodingDetails
-encoder::EncodeStats: Clone, Debug, Default
-encoder::NoProgress: encoder::EncodeProgress
-encoder::analysis::DctHistogram: Clone, Copy, Default
-encoder::analysis::MbModeHint: Clone, Copy, Debug, Eq, PartialEq
-encoder::analysis::classifier::ClassifierDiag: Clone, Copy, Debug
-encoder::analysis::classifier::ImageContentType: Clone, Copy, Debug, Eq, PartialEq
-encoder::validation::ValidationError: Clone, Debug, Display, Error, zencodec::error::CategorizedError
-heuristics::DecodeEstimate: Clone, Copy, Debug
-heuristics::EncodeEstimate: Clone, Copy, Debug
-mux::AnimFrame: Clone, Debug
-mux::AnimationConfig: Clone, Debug, Default
+CostModel: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+DecodeConfig: Clone, Debug, Default, Forget, Move, PartialEq
+DecodeError: Debug, Display, Error, Forget, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, Move, zencodec::error::CategorizedError
+DecodeRequest<'a>: Forget, Move
+EncodeError: Debug, Display, Error, Forget, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, Move, zencodec::error::CategorizedError
+EncodeRequest<'a>: Forget, Move
+ImageInfo: Clone, Debug, Forget, Move
+ImageMetadata<'a>: Clone, Copy, Debug, Default, Forget, Move
+Limits: Clone, Debug, Default, Forget, Move, PartialEq
+PixelLayout: Clone, Copy, Debug, Display, Eq, Forget, Move, PartialEq
+Preset: Clone, Copy, Debug, Default, Display, Eq, Forget, Move, PartialEq
+PsyEncodeResult: Clone, Debug, Forget, Move
+PsyTarget: Clone, Debug, Forget, Move
+StreamingDecoder: Default, Forget, Move
+WebPDecoder<'a>: Forget, Move
+decoder::BitstreamFormat: Clone, Copy, Debug, Default, Display, Eq, Forget, Move, PartialEq
+decoder::LoopCount: Clone, Copy, Debug, Display, Eq, Forget, From<u16>, Move, PartialEq
+decoder::StreamStatus: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+decoder::UpsamplingMethod: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
+decoder::YuvPlanes: Clone, Debug, Forget, Move
+detect::BitstreamType: Clone, Debug, Forget, Move
+detect::ProbeError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq, zencodec::error::CategorizedError
+detect::WebPProbe: Clone, Debug, Forget, Move, zencodec::detect::SourceEncodingDetails
+encoder::EncodeStats: Clone, Debug, Default, Forget, Move
+encoder::NoProgress: Forget, Move, encoder::EncodeProgress
+encoder::analysis::AnalysisResult: Forget, Move
+encoder::analysis::DctHistogram: Clone, Copy, Default, Forget, Move
+encoder::analysis::MbModeHint: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+encoder::analysis::classifier::ClassifierDiag: Clone, Copy, Debug, Forget, Move
+encoder::analysis::classifier::ImageContentType: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+encoder::analysis::iterator::AnalysisIterator: Forget, Move
+encoder::validation::ValidationError: Clone, Debug, Display, Error, Forget, Move, zencodec::error::CategorizedError
+heuristics::DecodeEstimate: Clone, Copy, Debug, Forget, Move
+heuristics::EncodeEstimate: Clone, Copy, Debug, Forget, Move
+mux::AnimFrame: Clone, Debug, Forget, Move
+mux::AnimationConfig: Clone, Debug, Default, Forget, Move
 mux::AnimationDecoder<'_>: Iterator
-mux::AnimationInfo: Clone, Debug
-mux::BlendMethod: Clone, Copy, Debug, Eq, PartialEq
-mux::DemuxFrame<'a>: Clone, Debug
+mux::AnimationDecoder<'a>: Forget, Move
+mux::AnimationEncoder: Forget, Move
+mux::AnimationInfo: Clone, Debug, Forget, Move
+mux::BlendMethod: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+mux::DemuxFrame<'a>: Clone, Debug, Forget, Move
 mux::DemuxFrameIter<'_, '_>: ExactSizeIterator
-mux::DemuxFrameIter<'a, 'b>: Iterator
-mux::DisposeMethod: Clone, Copy, Debug, Eq, PartialEq
-mux::FrameInfo: Clone, Copy, Debug
-mux::MuxError: Debug, Display, Error, From<DecodeError>, From<EncodeError>, zencodec::error::CategorizedError
-mux::MuxFrame: Clone, Debug
-mux::MuxOptions: Clone, Debug, Default, Eq, PartialEq
+mux::DemuxFrameIter<'a, 'b>: Forget, Iterator, Move
+mux::DisposeMethod: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
+mux::FrameInfo: Clone, Copy, Debug, Forget, Move
+mux::MuxError: Debug, Display, Error, Forget, From<DecodeError>, From<EncodeError>, Move, zencodec::error::CategorizedError
+mux::MuxFrame: Clone, Debug, Forget, Move
+mux::MuxOptions: Clone, Debug, Default, Eq, Forget, Move, PartialEq
+mux::WebPDemuxer<'a>: Forget, Move
+mux::WebPMux: Forget, Move
 rgb::formats::argb::Argb<u8>: pixel::EncodePixel
 rgb::formats::bgr::Bgr<u8>: pixel::DecodePixel, pixel::EncodePixel
 rgb::formats::bgra::Bgra<u8>: pixel::DecodePixel, pixel::EncodePixel
@@ -1113,17 +1136,18 @@ rgb::formats::gray_alpha::GrayAlpha_v08<u8>: pixel::EncodePixel
 rgb::formats::rgb::Rgb<u8>: pixel::DecodePixel, pixel::EncodePixel
 rgb::formats::rgba::Rgba<u8>: pixel::DecodePixel, pixel::EncodePixel
 whereat::at::At<zencodec::error::CodecError>: From<DecodeError>, From<EncodeError>
-zencodec::WebpAnimationFrameDecoder: zencodec::traits::decoder::AnimationFrameDecoder
-zencodec::WebpAnimationFrameEncoder: zencodec::traits::encoder::AnimationFrameEncoder
-zencodec::WebpCustomParams: Clone, Debug, Default, Eq, PartialEq, zencodec::operating_point::CustomCodecParams
-zencodec::WebpDecodeJob: Clone, zencodec::traits::decoding::DecodeJob<'a>
+zencodec::WebpAnimationFrameDecoder: Forget, Move, zencodec::traits::decoder::AnimationFrameDecoder
+zencodec::WebpAnimationFrameEncoder: Forget, Move, zencodec::traits::encoder::AnimationFrameEncoder
+zencodec::WebpCustomParams: Clone, Debug, Default, Eq, Forget, Move, PartialEq, zencodec::operating_point::CustomCodecParams
+zencodec::WebpDecodeJob: Clone, Forget, Move, zencodec::traits::decoding::DecodeJob<'a>
 zencodec::WebpDecoder<'_>: zencodec::traits::decoder::Decode
-zencodec::WebpDecoderConfig: Clone, Debug, Default, zencodec::traits::decoding::DecoderConfig
-zencodec::WebpEncodeJob: zencodec::traits::encoding::EncodeJob
-zencodec::WebpEncoder: zencodec::traits::encoder::Encoder
-zencodec::WebpEncoderConfig: Clone, Debug, zencodec::traits::encoding::EncoderConfig
-zencodec::WebpRowEncoder: zencodec::traits::encoder::RowEncoder
-zencodec::WebpStreamingDecoder: zencodec::traits::decoder::StreamingDecode
+zencodec::WebpDecoder<'a>: Forget, Move
+zencodec::WebpDecoderConfig: Clone, Debug, Default, Forget, Move, zencodec::traits::decoding::DecoderConfig
+zencodec::WebpEncodeJob: Forget, Move, zencodec::traits::encoding::EncodeJob
+zencodec::WebpEncoder: Forget, Move, zencodec::traits::encoder::Encoder
+zencodec::WebpEncoderConfig: Clone, Debug, Forget, Move, zencodec::traits::encoding::EncoderConfig
+zencodec::WebpRowEncoder: Forget, Move, zencodec::traits::encoder::RowEncoder
+zencodec::WebpStreamingDecoder: Forget, Move, zencodec::traits::decoder::StreamingDecode
 
 ## auto traits
 
