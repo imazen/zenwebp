@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::color_cache::ColorCache;
 use super::cost_model::trace_backwards_optimize;
-use super::entropy::estimate_histogram_bits;
+use super::entropy::estimate_histogram_bits_with_parity;
 use super::hash_chain::HashChain;
 use super::histogram::Histogram;
 use super::types::{
@@ -483,6 +483,7 @@ fn calculate_best_cache_size(
     quality: u8,
     refs: &BackwardRefs,
     cache_bits_max: u8,
+    parity: bool,
     stop: &dyn enough::Stop,
 ) -> Result<u8, enough::StopReason> {
     // may_stop collapses Unstoppable: checks below are a None-test.
@@ -587,7 +588,7 @@ fn calculate_best_cache_size(
     let mut best_entropy = u64::MAX;
 
     for i in 0..=cache_bits_max {
-        let entropy = estimate_histogram_bits(&histos[i as usize]);
+        let entropy = estimate_histogram_bits_with_parity(&histos[i as usize], parity);
         if entropy < best_entropy {
             best_entropy = entropy;
             best_bits = i;
@@ -786,12 +787,14 @@ fn get_backward_references_inner(
             };
             let mut cached = refs.clone();
             apply_cache_to_refs(argb, bits, &mut cached, &stop)?;
-            let cost_without = estimate_histogram_bits(&Histogram::from_refs_with_plane_codes(
-                &refs, 0, width, &stop,
-            )?);
-            let cost_with = estimate_histogram_bits(&Histogram::from_refs_with_plane_codes(
-                &cached, bits, width, &stop,
-            )?);
+            let cost_without = estimate_histogram_bits_with_parity(
+                &Histogram::from_refs_with_plane_codes(&refs, 0, width, &stop)?,
+                parity,
+            );
+            let cost_with = estimate_histogram_bits_with_parity(
+                &Histogram::from_refs_with_plane_codes(&cached, bits, width, &stop)?,
+                parity,
+            );
             if cost_with < cost_without {
                 refs = cached;
                 cache_bits = bits;
@@ -841,7 +844,7 @@ fn get_backward_references_inner(
         let mut cost_no_cache = None;
         if do_no_cache {
             histo = Histogram::from_refs_with_plane_codes(&refs_tmp, 0, width, &stop)?;
-            let bit_cost = estimate_histogram_bits(&histo);
+            let bit_cost = estimate_histogram_bits_with_parity(&histo, parity);
             cost_no_cache = Some(bit_cost);
             if bit_cost < *best_nc_cost {
                 *best_nc_cost = bit_cost;
@@ -854,7 +857,7 @@ fn get_backward_references_inner(
         let mut cache_bits = cache_bits_max;
         if cache_bits > 0 {
             cache_bits =
-                calculate_best_cache_size(argb, quality, &refs_tmp, cache_bits_max, &stop)?;
+                calculate_best_cache_size(argb, quality, &refs_tmp, cache_bits_max, parity, &stop)?;
         }
         let mut refs_with_cache = refs_tmp;
         if cache_bits > 0 {
@@ -871,7 +874,7 @@ fn get_backward_references_inner(
                     width,
                     &stop,
                 )?;
-                estimate_histogram_bits(&histo)
+                estimate_histogram_bits_with_parity(&histo, parity)
             }
         };
 
@@ -965,7 +968,7 @@ fn get_backward_references_inner(
 
         // Compare TraceBackwards result against current best
         histo = Histogram::from_refs_with_plane_codes(&optimized, cache_bits_best, width, &stop)?;
-        let cost_trace = estimate_histogram_bits(&histo);
+        let cost_trace = estimate_histogram_bits_with_parity(&histo, parity);
 
         if cost_trace < best_cost {
             best_refs = optimized;
@@ -994,7 +997,7 @@ fn get_backward_references_inner(
         )?;
 
         histo = Histogram::from_refs_with_plane_codes(&optimized, 0, width, &stop)?;
-        let cost_trace = estimate_histogram_bits(&histo);
+        let cost_trace = estimate_histogram_bits_with_parity(&histo, parity);
 
         if cost_trace < best_nc_cost {
             best_nc_refs = optimized;

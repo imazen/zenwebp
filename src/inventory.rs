@@ -1768,10 +1768,13 @@ impl Walker<'_, '_> {
             }
             let after_alph = i == 1 && subs[0].fourcc == *b"ALPH";
             let (mut d, mut n): (Disposition, String) = if still {
-                (
-                    Disposition::Skipped,
-                    "animation flag is clear: read_frame never runs".to_string(),
-                )
+                let note = if i == 0 {
+                    "animation flag is clear: read_frame never runs; read_data reads its header \
+                     and files it (used if decode() falls back to WebPDecoder)"
+                } else {
+                    "animation flag is clear: read_frame never runs"
+                };
+                (Disposition::Skipped, note.to_string())
             } else if !reachable {
                 (Disposition::Skipped, "frame is not reachable".to_string())
             } else {

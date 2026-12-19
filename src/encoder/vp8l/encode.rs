@@ -707,6 +707,55 @@ fn hash_pix(pix: u32) -> u8 {
     ((h & 0xffffffff) >> 24) as u8
 }
 
+/// Fast path for 1-color lossless images (libwebp 5c32b3455 / 0a5b7aef1).
+/// Skips entropy analysis, LZ77, and histogram clustering, emitting the 5
+/// minimal single-symbol Huffman trees directly (28..32 bytes with headers).
+fn encode_single_color_vp8l(
+    color: u32,
+    width: usize,
+    height: usize,
+    has_alpha: bool,
+    config: &Vp8lConfig,
+) -> Vec<u8> {
+    let mut writer = BitWriter::with_capacity(32);
+
+    if !config.omit_headers {
+        writer.write_bits(0x2f, 8);
+        writer.write_bits((width - 1) as u64, 14);
+        writer.write_bits((height - 1) as u64, 14);
+        writer.write_bit(has_alpha);
+        writer.write_bits(0, 3);
+    }
+
+    let g = (color >> 8) & 0xff;
+    let r = (color >> 16) & 0xff;
+    let b = color & 0xff;
+    let c = if config.use_subtract_green && r == g && b == g && g > 1 {
+        // SubtractGreen zeroes R and B to save 11 bits on gray with G > 1.
+        writer.write_bit(true);
+        writer.write_bits(2, 2); // SubtractGreen = 2
+        color & 0xff00_ff00
+    } else {
+        color
+    };
+
+    writer.write_bit(false); // No more transforms.
+    writer.write_bit(false); // No color cache.
+    writer.write_bit(false); // No histogram image.
+
+    // 4 single-symbol trees (G, R, B, A) + empty distance tree, 0 data bits.
+    for shift in [8u32, 16, 0, 24] {
+        let sym = u64::from((c >> shift) & 0xff);
+        if sym <= 1 {
+            writer.write_bits(0x01 | (sym << 3), 4);
+        } else {
+            writer.write_bits(0x05 | (sym << 3), 11);
+        }
+    }
+    writer.write_bits(0x01, 4); // Empty distance tree.
+    writer.finish()
+}
+
 /// Encode ARGB pixels (internal). Orchestrates multi-config testing for high
 /// quality/method settings, keeping the smallest output.
 pub(crate) fn encode_argb(
@@ -720,6 +769,22 @@ pub(crate) fn encode_argb(
 ) -> EncodeResult<Vec<u8>> {
     // may_stop collapses Unstoppable: checks below are a None-test.
     let stop = stop.may_stop().then_some(stop);
+
+    // 1-color fast path (libwebp 5c32b3455): when all pixels are identical,
+    // emit 5 minimal single-symbol Huffman trees directly.
+    if !config.parity
+        && config.use_palette
+        && let Some(&first) = argb.first()
+        && argb.iter().all(|&p| p == first)
+    {
+        progress
+            .on_progress(100)
+            .map_err(|e| at!(EncodeError::from(e)))?;
+        return Ok(encode_single_color_vp8l(
+            first, width, height, has_alpha, config,
+        ));
+    }
+
     // Determine if palette is available (needed for config generation)
     let palette_candidate = if config.use_palette {
         can_use_palette(argb)
@@ -1489,6 +1554,7 @@ fn encode_image_data(
             cache_bits,
             config.quality.quality,
             config.quality.method == 0,
+            config.parity,
             &stop,
         )?
     } else {
@@ -2094,7 +2160,7 @@ fn encode_image_no_huffman(
     use super::backward_refs::{
         apply_2d_locality, backward_references_lz77, backward_references_rle,
     };
-    use super::entropy::estimate_histogram_bits;
+    use super::entropy::estimate_histogram_bits_with_parity;
     use super::hash_chain::HashChain;
     use super::histogram::Histogram;
 
@@ -2121,8 +2187,8 @@ fn encode_image_no_huffman(
     let histo_lz77 = Histogram::from_refs_with_plane_codes(&refs_lz77, cache_bits, width, &stop)?;
     let histo_rle = Histogram::from_refs_with_plane_codes(&refs_rle, cache_bits, width, &stop)?;
 
-    let cost_lz77 = estimate_histogram_bits(&histo_lz77);
-    let cost_rle = estimate_histogram_bits(&histo_rle);
+    let cost_lz77 = estimate_histogram_bits_with_parity(&histo_lz77, parity);
+    let cost_rle = estimate_histogram_bits_with_parity(&histo_rle, parity);
 
     let mut best_refs = if cost_rle < cost_lz77 {
         refs_rle
@@ -2607,6 +2673,61 @@ mod tests {
         // Both should be valid VP8L
         assert_eq!(result_md[0], 0x2f);
         assert_eq!(result_lex[0], 0x2f);
+    }
+
+    #[test]
+    fn test_single_color_fast_path() {
+        let w = 37usize;
+        let h = 29usize;
+        // (r, g, b, a, expected_vp8l_payload_bytes)
+        // libwebp 5c32b3455 sizes include 20-byte RIFF/VP8L container; raw VP8L
+        // stream is 20 bytes smaller (8..12 bytes).
+        let cases = [
+            ([0u8, 0, 0, 0], 8usize),
+            ([1, 1, 1, 255], 10),
+            ([128, 128, 128, 255], 10),
+            ([0x12, 0x34, 0x56, 255], 12),
+        ];
+        for (rgba, max_stream_len) in cases {
+            let mut pixels = Vec::with_capacity(w * h * 4);
+            for _ in 0..(w * h) {
+                pixels.extend_from_slice(&rgba);
+            }
+            for &(method, quality, near_lossless) in
+                &[(0u8, 75u8, 100u8), (6, 100, 100), (4, 75, 60)]
+            {
+                let mut config = Vp8lConfig::default();
+                config.quality.method = method;
+                config.quality.quality = quality;
+                config.near_lossless = near_lossless;
+                config.exact = true;
+                let stream = encode_vp8l(
+                    &pixels,
+                    w as u32,
+                    h as u32,
+                    true,
+                    &config,
+                    &enough::Unstoppable,
+                )
+                .unwrap();
+                assert!(
+                    stream.len() <= max_stream_len,
+                    "rgba={rgba:?} m={method}: got {} bytes, expected <= {max_stream_len}",
+                    stream.len()
+                );
+                let (decoded, layout) = decode_stream(&stream);
+                let bpp = layout.bytes_per_pixel();
+                assert_eq!(decoded.len(), w * h * bpp);
+                for px in decoded.chunks_exact(bpp) {
+                    assert_eq!(px[0], rgba[0]);
+                    assert_eq!(px[1], rgba[1]);
+                    assert_eq!(px[2], rgba[2]);
+                    if bpp == 4 {
+                        assert_eq!(px[3], rgba[3]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
