@@ -4,6 +4,14 @@
 //! for accurate histogram cost estimation used in clustering.
 
 use super::histogram::Histogram;
+use archmage::prelude::*;
+
+#[cfg(target_arch = "aarch64")]
+use archmage::intrinsics::aarch64 as simd_mem;
+#[cfg(target_arch = "x86")]
+use archmage::intrinsics::x86 as simd_mem;
+#[cfg(target_arch = "x86_64")]
+use archmage::intrinsics::x86_64 as simd_mem;
 
 // === Instrumentation counters for tracing call counts ===
 #[cfg(feature = "std")]
@@ -84,7 +92,7 @@ mod trace {
 }
 
 /// Fixed-point precision for entropy calculations (matching libwebp).
-const LOG_2_PRECISION_BITS: u32 = 23;
+pub(super) const LOG_2_PRECISION_BITS: u32 = 23;
 
 /// Constants matching libwebp's lossless_common.h.
 const LOG_2_RECIPROCAL_FIXED: u64 = 12102203;
@@ -220,19 +228,42 @@ fn fast_slog2_slow(v: u32) -> u64 {
     }
 }
 
-/// RLE streak statistics matching libwebp's VP8LStreaks.
+/// Lookup table for Huffman header bits emitted for a contiguous run of `gap`
+/// zero code lengths (codes 0, 17, or 18 in VP8L compressed Huffman trees).
+/// Matches libwebp `kVP8LZeroGapBits` (8764adbde):
+/// gap == 0 -> 0, 1 -> 2, 2 -> 4, 3..=10 -> 6, 11..=138 -> 10.
+const K_ZERO_GAP_BITS: [u8; 139] = {
+    let mut t = [10u8; 139];
+    t[0] = 0;
+    t[1] = 2;
+    t[2] = 4;
+    let mut i = 3;
+    while i <= 10 {
+        t[i] = 6;
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn zero_gap_header_bits(gap: u32) -> u32 {
+    if gap <= 138 {
+        K_ZERO_GAP_BITS[gap as usize] as u32
+    } else {
+        10 * ((gap + 137) / 138)
+    }
+}
+
+/// Legacy RLE streak statistics (libwebp <= 1.6.0 `VP8LStreaks`), retained
+/// solely for `StrictLibwebpParity` ALPH byte-exactness against libwebp 1.6.
 #[derive(Debug, Default, Clone)]
 struct Streaks {
-    /// counts[0] = # of zero streaks > 3, counts[1] = # of nonzero streaks > 3
     counts: [u32; 2],
-    /// streaks[is_nonzero][is_long]: total length of streaks
-    /// [0][0] = zero streak length ≤3, [0][1] = zero streak length >3
-    /// [1][0] = nonzero streak length ≤3, [1][1] = nonzero streak length >3
     streaks: [[u32; 2]; 2],
 }
 
 /// Bit entropy result matching libwebp's VP8LBitEntropy.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct BitEntropy {
     entropy: u64,
     sum: u32,
@@ -241,190 +272,439 @@ struct BitEntropy {
     nonzero_code: u16,
 }
 
-/// Process a run-length streak (matches libwebp's GetEntropyUnrefinedHelper).
+/// Accumulator for zero-gap Huffman header bits and bit entropy
+/// (matching libwebp `VP8L_VISIT_NONZERO`, 8764adbde).
+struct EntropyAcc {
+    prev_nz: isize,
+    zbits: u32,
+    sum: u32,
+    nonzeros: u32,
+    max_val: u32,
+    nonzero_code: u16,
+    entropy: u64,
+}
+
+impl EntropyAcc {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            prev_nz: -1,
+            zbits: 0,
+            sum: 0,
+            nonzeros: 0,
+            max_val: 0,
+            nonzero_code: 0,
+            entropy: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn visit(&mut self, idx: usize, val: u32) {
+        let gap = (idx as isize - self.prev_nz - 1) as u32;
+        self.zbits += zero_gap_header_bits(gap);
+        self.prev_nz = idx as isize;
+        self.sum += val;
+        self.nonzeros += 1;
+        self.nonzero_code = idx as u16;
+        self.entropy += fast_slog2(val);
+        if self.max_val < val {
+            self.max_val = val;
+        }
+    }
+
+    #[inline(always)]
+    fn finish(self) -> (BitEntropy, u32) {
+        (
+            BitEntropy {
+                entropy: fast_slog2(self.sum).saturating_sub(self.entropy),
+                sum: self.sum,
+                nonzeros: self.nonzeros,
+                max_val: self.max_val,
+                nonzero_code: self.nonzero_code,
+            },
+            self.zbits,
+        )
+    }
+}
+
+/// Calculate bit entropy and zero-gap Huffman header bits for a single
+/// distribution, using SIMD zero-skipping (matching libwebp 8764adbde).
+fn get_entropy_unrefined(x: &[u32]) -> (BitEntropy, u32) {
+    incant!(
+        get_entropy_unrefined_impl(x),
+        [v3, v1, neon, wasm128, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn get_entropy_unrefined_impl_v3(_token: X64V3Token, x: &[u32]) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = _mm256_setzero_si256();
+    let (chunks, rem) = x.as_chunks::<8>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        let vx = simd_mem::_mm256_loadu_si256(chunk);
+        let mut mask =
+            (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vx, zero))) as u32) ^ 0xff;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            acc.visit(i + k, chunk[k]);
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    for (k, &v) in rem.iter().enumerate() {
+        if v != 0 {
+            acc.visit(i + k, v);
+        }
+    }
+    acc.finish()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn get_entropy_unrefined_impl_v1(_token: X64V1Token, x: &[u32]) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = _mm_setzero_si128();
+    let (chunks, rem) = x.as_chunks::<4>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        let vx = simd_mem::_mm_loadu_si128(chunk);
+        let mut mask = (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vx, zero))) as u32) ^ 0xf;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            acc.visit(i + k, chunk[k]);
+            mask &= mask - 1;
+        }
+        i += 4;
+    }
+    for (k, &v) in rem.iter().enumerate() {
+        if v != 0 {
+            acc.visit(i + k, v);
+        }
+    }
+    acc.finish()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn get_entropy_unrefined_impl_neon(_token: NeonToken, x: &[u32]) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let (chunks, rem) = x.as_chunks::<4>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        let vx = simd_mem::vld1q_u32(chunk);
+        let or2 = vorr_u32(vget_low_u32(vx), vget_high_u32(vx));
+        if (vget_lane_u32::<0>(or2) | vget_lane_u32::<1>(or2)) != 0 {
+            for (k, &v) in chunk.iter().enumerate() {
+                if v != 0 {
+                    acc.visit(i + k, v);
+                }
+            }
+        }
+        i += 4;
+    }
+    for (k, &v) in rem.iter().enumerate() {
+        if v != 0 {
+            acc.visit(i + k, v);
+        }
+    }
+    acc.finish()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn get_entropy_unrefined_impl_wasm128(_token: Wasm128Token, x: &[u32]) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = u32x4_splat(0);
+    let (chunks, rem) = x.as_chunks::<4>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        let vx = u32x4(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let mut mask = (i32x4_bitmask(u32x4_eq(vx, zero)) as u32) ^ 0xf;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            acc.visit(i + k, chunk[k]);
+            mask &= mask - 1;
+        }
+        i += 4;
+    }
+    for (k, &v) in rem.iter().enumerate() {
+        if v != 0 {
+            acc.visit(i + k, v);
+        }
+    }
+    acc.finish()
+}
+
+fn get_entropy_unrefined_impl_scalar(_token: ScalarToken, x: &[u32]) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let (chunks, rem) = x.as_chunks::<4>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        if (chunk[0] | chunk[1] | chunk[2] | chunk[3]) != 0 {
+            for (k, &v) in chunk.iter().enumerate() {
+                if v != 0 {
+                    acc.visit(i + k, v);
+                }
+            }
+        }
+        i += 4;
+    }
+    for (k, &v) in rem.iter().enumerate() {
+        if v != 0 {
+            acc.visit(i + k, v);
+        }
+    }
+    acc.finish()
+}
+
+/// Calculate combined bit entropy and zero-gap Huffman header bits for TWO
+/// distributions without merging them (matches libwebp 8764adbde).
+fn get_combined_entropy_unrefined(x: &[u32], y: &[u32]) -> (BitEntropy, u32) {
+    debug_assert_eq!(x.len(), y.len());
+    let len = x.len().min(y.len());
+    incant!(
+        get_combined_entropy_unrefined_impl(&x[..len], &y[..len]),
+        [v3, v1, neon, wasm128, scalar]
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn get_combined_entropy_unrefined_impl_v3(
+    _token: X64V3Token,
+    x: &[u32],
+    y: &[u32],
+) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = _mm256_setzero_si256();
+    let (x_chunks, x_rem) = x.as_chunks::<8>();
+    let (y_chunks, y_rem) = y.as_chunks::<8>();
+    let mut i = 0usize;
+    for (xc, yc) in x_chunks.iter().zip(y_chunks.iter()) {
+        let vx = simd_mem::_mm256_loadu_si256(xc);
+        let vy = simd_mem::_mm256_loadu_si256(yc);
+        let mut mask = (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
+            _mm256_or_si256(vx, vy),
+            zero,
+        ))) as u32)
+            ^ 0xff;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            acc.visit(i + k, xc[k] + yc[k]);
+            mask &= mask - 1;
+        }
+        i += 8;
+    }
+    for (k, (&xv, &yv)) in x_rem.iter().zip(y_rem.iter()).enumerate() {
+        let xy = xv + yv;
+        if xy != 0 {
+            acc.visit(i + k, xy);
+        }
+    }
+    acc.finish()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn get_combined_entropy_unrefined_impl_v1(
+    _token: X64V1Token,
+    x: &[u32],
+    y: &[u32],
+) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = _mm_setzero_si128();
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (y_chunks, y_rem) = y.as_chunks::<4>();
+    let mut i = 0usize;
+    for (xc, yc) in x_chunks.iter().zip(y_chunks.iter()) {
+        let vx = simd_mem::_mm_loadu_si128(xc);
+        let vy = simd_mem::_mm_loadu_si128(yc);
+        let mut mask = (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(
+            _mm_or_si128(vx, vy),
+            zero,
+        ))) as u32)
+            ^ 0xf;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            acc.visit(i + k, xc[k] + yc[k]);
+            mask &= mask - 1;
+        }
+        i += 4;
+    }
+    for (k, (&xv, &yv)) in x_rem.iter().zip(y_rem.iter()).enumerate() {
+        let xy = xv + yv;
+        if xy != 0 {
+            acc.visit(i + k, xy);
+        }
+    }
+    acc.finish()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn get_combined_entropy_unrefined_impl_neon(
+    _token: NeonToken,
+    x: &[u32],
+    y: &[u32],
+) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (y_chunks, y_rem) = y.as_chunks::<4>();
+    let mut i = 0usize;
+    for (xc, yc) in x_chunks.iter().zip(y_chunks.iter()) {
+        let vx = simd_mem::vld1q_u32(xc);
+        let vy = simd_mem::vld1q_u32(yc);
+        let or_xy = vorrq_u32(vx, vy);
+        let or2 = vorr_u32(vget_low_u32(or_xy), vget_high_u32(or_xy));
+        if (vget_lane_u32::<0>(or2) | vget_lane_u32::<1>(or2)) != 0 {
+            for k in 0..4 {
+                let xy = xc[k] + yc[k];
+                if xy != 0 {
+                    acc.visit(i + k, xy);
+                }
+            }
+        }
+        i += 4;
+    }
+    for (k, (&xv, &yv)) in x_rem.iter().zip(y_rem.iter()).enumerate() {
+        let xy = xv + yv;
+        if xy != 0 {
+            acc.visit(i + k, xy);
+        }
+    }
+    acc.finish()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn get_combined_entropy_unrefined_impl_wasm128(
+    _token: Wasm128Token,
+    x: &[u32],
+    y: &[u32],
+) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = u32x4_splat(0);
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (y_chunks, y_rem) = y.as_chunks::<4>();
+    let mut i = 0usize;
+    for (xc, yc) in x_chunks.iter().zip(y_chunks.iter()) {
+        let vx = u32x4(xc[0], xc[1], xc[2], xc[3]);
+        let vy = u32x4(yc[0], yc[1], yc[2], yc[3]);
+        let mut mask = (i32x4_bitmask(u32x4_eq(v128_or(vx, vy), zero)) as u32) ^ 0xf;
+        while mask != 0 {
+            let k = mask.trailing_zeros() as usize;
+            acc.visit(i + k, xc[k] + yc[k]);
+            mask &= mask - 1;
+        }
+        i += 4;
+    }
+    for (k, (&xv, &yv)) in x_rem.iter().zip(y_rem.iter()).enumerate() {
+        let xy = xv + yv;
+        if xy != 0 {
+            acc.visit(i + k, xy);
+        }
+    }
+    acc.finish()
+}
+
+fn get_combined_entropy_unrefined_impl_scalar(
+    _token: ScalarToken,
+    x: &[u32],
+    y: &[u32],
+) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let (x_chunks, x_rem) = x.as_chunks::<4>();
+    let (y_chunks, y_rem) = y.as_chunks::<4>();
+    let mut i = 0usize;
+    for (xc, yc) in x_chunks.iter().zip(y_chunks.iter()) {
+        if (xc[0] | yc[0] | xc[1] | yc[1] | xc[2] | yc[2] | xc[3] | yc[3]) != 0 {
+            for k in 0..4 {
+                let xy = xc[k] + yc[k];
+                if xy != 0 {
+                    acc.visit(i + k, xy);
+                }
+            }
+        }
+        i += 4;
+    }
+    for (k, (&xv, &yv)) in x_rem.iter().zip(y_rem.iter()).enumerate() {
+        let xy = xv + yv;
+        if xy != 0 {
+            acc.visit(i + k, xy);
+        }
+    }
+    acc.finish()
+}
+
+/// Legacy RLE streak helper for `StrictLibwebpParity` (libwebp 1.6.0).
 #[inline(always)]
-fn entropy_unrefined_helper(
-    val: u32,
+fn entropy_unrefined_helper_legacy(
+    val_prev: u32,
     i: usize,
-    val_prev: &mut u32,
-    i_prev: &mut usize,
+    i_prev: usize,
     bit_entropy: &mut BitEntropy,
     stats: &mut Streaks,
 ) {
-    let streak = (i - *i_prev) as u32;
-
-    if *val_prev != 0 {
-        bit_entropy.sum += *val_prev * streak;
-        bit_entropy.nonzeros += streak;
-        bit_entropy.nonzero_code = *i_prev as u16;
-        bit_entropy.entropy += fast_slog2(*val_prev) * streak as u64;
-        if bit_entropy.max_val < *val_prev {
-            bit_entropy.max_val = *val_prev;
-        }
-    }
-
-    let is_nonzero = (*val_prev != 0) as usize;
+    let streak = (i - i_prev) as u32;
     let is_long = (streak > 3) as usize;
-    stats.counts[is_nonzero] += is_long as u32;
-    stats.streaks[is_nonzero][is_long] += streak;
-
-    *val_prev = val;
-    *i_prev = i;
+    if val_prev != 0 {
+        bit_entropy.sum += val_prev * streak;
+        bit_entropy.nonzeros += streak;
+        bit_entropy.nonzero_code = i_prev as u16;
+        bit_entropy.entropy += fast_slog2(val_prev) * streak as u64;
+        if bit_entropy.max_val < val_prev {
+            bit_entropy.max_val = val_prev;
+        }
+        stats.counts[1] += is_long as u32;
+        stats.streaks[1][is_long] += streak;
+    } else {
+        stats.counts[0] += is_long as u32;
+        stats.streaks[0][is_long] += streak;
+    }
 }
 
-/// Calculate entropy + streak stats for a single distribution (matches VP8LGetEntropyUnrefined).
-///
-/// Simple loop matching libwebp's GetEntropyUnrefined_C exactly.
-/// Uses iterator to eliminate bounds checks.
-fn get_entropy_unrefined(x: &[u32]) -> (BitEntropy, Streaks) {
+fn get_entropy_unrefined_legacy(x: &[u32]) -> (BitEntropy, Streaks) {
     let mut bit_entropy = BitEntropy::default();
     let mut stats = Streaks::default();
-
     if x.is_empty() {
         return (bit_entropy, stats);
     }
-
-    let len = x.len();
     let mut i_prev = 0usize;
     let mut x_prev = x[0];
-
     for (i, &xv) in x.iter().enumerate().skip(1) {
         if xv != x_prev {
-            entropy_unrefined_helper(
-                xv,
-                i,
-                &mut x_prev,
-                &mut i_prev,
-                &mut bit_entropy,
-                &mut stats,
-            );
+            entropy_unrefined_helper_legacy(x_prev, i, i_prev, &mut bit_entropy, &mut stats);
+            x_prev = xv;
+            i_prev = i;
         }
     }
-
-    entropy_unrefined_helper(
-        0,
-        len,
-        &mut x_prev,
-        &mut i_prev,
-        &mut bit_entropy,
-        &mut stats,
-    );
-
+    entropy_unrefined_helper_legacy(x_prev, x.len(), i_prev, &mut bit_entropy, &mut stats);
     bit_entropy.entropy = fast_slog2(bit_entropy.sum).saturating_sub(bit_entropy.entropy);
-
     (bit_entropy, stats)
 }
 
-/// Calculate combined entropy for TWO distributions without merging them.
-/// Matches libwebp's GetCombinedEntropyUnrefined_C.
-///
-/// Optimized with batch zero-skipping: for contiguous zero regions in both x
-/// and y, skips chunks of 8 elements at a time using a single OR-reduction test.
-/// Since histograms are typically 90%+ sparse, this avoids most per-element work.
-fn get_combined_entropy_unrefined(x: &[u32], y: &[u32]) -> (BitEntropy, Streaks) {
-    debug_assert_eq!(x.len(), y.len());
+fn get_combined_entropy_unrefined_legacy(x: &[u32], y: &[u32]) -> (BitEntropy, Streaks) {
     let mut bit_entropy = BitEntropy::default();
     let mut stats = Streaks::default();
-
-    if x.is_empty() {
+    let len = x.len().min(y.len());
+    if len == 0 {
         return (bit_entropy, stats);
     }
-
-    let len = x.len().min(y.len());
     let mut i_prev = 0usize;
     let mut xy_prev = x[0] + y[0];
-
-    // Process in chunks of 8 with batch zero-skipping.
-    // When all 16 values (8 from x + 8 from y) OR to zero, the chunk is entirely
-    // zero. If we're already in a zero streak, we can skip the entire chunk.
-    let x = &x[..len];
-    let y = &y[..len];
-    let chunks_end = 1 + ((len.saturating_sub(2)) / 8) * 8;
-    let mut i = 1usize;
-
-    while i < chunks_end {
-        let or_all = x[i]
-            | x[i + 1]
-            | x[i + 2]
-            | x[i + 3]
-            | x[i + 4]
-            | x[i + 5]
-            | x[i + 6]
-            | x[i + 7]
-            | y[i]
-            | y[i + 1]
-            | y[i + 2]
-            | y[i + 3]
-            | y[i + 4]
-            | y[i + 5]
-            | y[i + 6]
-            | y[i + 7];
-
-        if or_all == 0 {
-            if xy_prev == 0 {
-                // Zero streak continues - skip entire chunk
-                i += 8;
-                continue;
-            }
-            // Transition from nonzero to zero at first element
-            entropy_unrefined_helper(
-                0,
-                i,
-                &mut xy_prev,
-                &mut i_prev,
-                &mut bit_entropy,
-                &mut stats,
-            );
-            i += 8;
-            continue;
-        }
-
-        // Chunk has nonzero elements - process individually
-        let end = i + 8;
-        while i < end {
-            let xy = x[i] + y[i];
-            if xy != xy_prev {
-                entropy_unrefined_helper(
-                    xy,
-                    i,
-                    &mut xy_prev,
-                    &mut i_prev,
-                    &mut bit_entropy,
-                    &mut stats,
-                );
-            }
-            i += 1;
-        }
-    }
-
-    // Tail: remaining elements
-    while i < len {
+    for i in 1..len {
         let xy = x[i] + y[i];
         if xy != xy_prev {
-            entropy_unrefined_helper(
-                xy,
-                i,
-                &mut xy_prev,
-                &mut i_prev,
-                &mut bit_entropy,
-                &mut stats,
-            );
+            entropy_unrefined_helper_legacy(xy_prev, i, i_prev, &mut bit_entropy, &mut stats);
+            xy_prev = xy;
+            i_prev = i;
         }
-        i += 1;
     }
-
-    // Final flush
-    entropy_unrefined_helper(
-        0,
-        len,
-        &mut xy_prev,
-        &mut i_prev,
-        &mut bit_entropy,
-        &mut stats,
-    );
-
+    entropy_unrefined_helper_legacy(xy_prev, len, i_prev, &mut bit_entropy, &mut stats);
     bit_entropy.entropy = fast_slog2(bit_entropy.sum).saturating_sub(bit_entropy.entropy);
-
     (bit_entropy, stats)
 }
 
@@ -498,25 +778,33 @@ fn bits_entropy_refine(entropy: &BitEntropy) -> u64 {
     }
 }
 
-/// Initial Huffman tree encoding cost (matches libwebp's InitialHuffmanCost).
-fn initial_huffman_cost() -> u64 {
+/// Estimates the Huffman table header size emitted by StoreHuffmanCode()
+/// (matches libwebp 8764adbde `FinalHuffmanCost`).
+#[inline]
+fn final_huffman_cost(bit_entropy: &BitEntropy, zero_bits: u32) -> u64 {
+    if bit_entropy.nonzeros == 0 || (bit_entropy.nonzeros <= 2 && bit_entropy.nonzero_code < 256) {
+        return 48u64 << LOG_2_PRECISION_BITS;
+    }
+    (48u64 + zero_bits as u64 + 3u64 * bit_entropy.nonzeros as u64) << LOG_2_PRECISION_BITS
+}
+
+/// Legacy InitialHuffmanCost (libwebp 1.6.0, parity-only).
+fn initial_huffman_cost_legacy() -> u64 {
     const CODE_LENGTH_CODES: u64 = 19;
-    let base = CODE_LENGTH_CODES * 3; // 57 bits for the code length codes
+    let base = CODE_LENGTH_CODES * 3;
     (base << LOG_2_PRECISION_BITS) - div_round(91u64 << LOG_2_PRECISION_BITS, 10)
 }
 
-/// Huffman tree cost from RLE stats (matches libwebp's FinalHuffmanCost).
+/// Legacy FinalHuffmanCost from RLE streaks (libwebp 1.6.0, parity-only).
 #[inline]
-fn final_huffman_cost(stats: &Streaks) -> u64 {
-    let mut retval = initial_huffman_cost();
-
+fn final_huffman_cost_legacy(stats: &Streaks) -> u64 {
+    let mut retval = initial_huffman_cost_legacy();
     let retval_extra: u32 = stats.counts[0] * 1600
         + 240 * stats.streaks[0][1]
         + stats.counts[1] * 2640
         + 720 * stats.streaks[1][1]
         + 1840 * stats.streaks[0][0]
         + 3360 * stats.streaks[1][0];
-
     retval += (retval_extra as u64) << (LOG_2_PRECISION_BITS - 10);
     retval
 }
@@ -530,34 +818,53 @@ fn div_round(num: u64, den: u64) -> u64 {
 /// Bits entropy for a distribution (entropy only, no Huffman tree cost).
 /// Matches libwebp's VP8LBitsEntropy.
 pub fn vp8l_bits_entropy(population: &[u32]) -> u64 {
-    let (bit_entropy, _stats) = get_entropy_unrefined(population);
+    let (bit_entropy, _zero_bits) = get_entropy_unrefined(population);
     bits_entropy_refine(&bit_entropy)
 }
 
 /// Cost to encode a single population (entropy + Huffman tree cost).
 /// Returns (cost, trivial_sym, is_used).
 pub fn population_cost(population: &[u32]) -> (u64, Option<u16>, bool) {
-    trace::inc_population_cost();
-    let (bit_entropy, stats) = get_entropy_unrefined(population);
+    population_cost_with_parity(population, false)
+}
 
+/// Like [`population_cost`], selecting the legacy 1.6.0 streak model when
+/// `parity` is true (`StrictLibwebpParity` ALPH streams).
+pub fn population_cost_with_parity(population: &[u32], parity: bool) -> (u64, Option<u16>, bool) {
+    trace::inc_population_cost();
+    if parity {
+        let (bit_entropy, stats) = get_entropy_unrefined_legacy(population);
+        let trivial_sym = if bit_entropy.nonzeros == 1 {
+            Some(bit_entropy.nonzero_code)
+        } else {
+            None
+        };
+        let is_used = bit_entropy.nonzeros != 0;
+        let cost = bits_entropy_refine(&bit_entropy) + final_huffman_cost_legacy(&stats);
+        return (cost, trivial_sym, is_used);
+    }
+
+    let (bit_entropy, zero_bits) = get_entropy_unrefined(population);
     let trivial_sym = if bit_entropy.nonzeros == 1 {
         Some(bit_entropy.nonzero_code)
     } else {
         None
     };
-
-    let is_used = stats.streaks[1][0] != 0 || stats.streaks[1][1] != 0;
-    let cost = bits_entropy_refine(&bit_entropy) + final_huffman_cost(&stats);
-
+    let is_used = bit_entropy.nonzeros != 0;
+    let cost = bits_entropy_refine(&bit_entropy) + final_huffman_cost(&bit_entropy, zero_bits);
     (cost, trivial_sym, is_used)
 }
 
 /// Cost to encode two populations combined (without modifying them).
 #[inline]
-fn combined_entropy(x: &[u32], y: &[u32]) -> u64 {
+fn combined_entropy(x: &[u32], y: &[u32], parity: bool) -> u64 {
     trace::inc_combined_entropy(x.len() as u64);
-    let (bit_entropy, stats) = get_combined_entropy_unrefined(x, y);
-    bits_entropy_refine(&bit_entropy) + final_huffman_cost(&stats)
+    if parity {
+        let (bit_entropy, stats) = get_combined_entropy_unrefined_legacy(x, y);
+        return bits_entropy_refine(&bit_entropy) + final_huffman_cost_legacy(&stats);
+    }
+    let (bit_entropy, zero_bits) = get_combined_entropy_unrefined(x, y);
+    bits_entropy_refine(&bit_entropy) + final_huffman_cost(&bit_entropy, zero_bits)
 }
 
 /// Per-type cost info cached in histogram.
@@ -596,12 +903,16 @@ fn extra_cost(population: &[u32]) -> u64 {
 /// This is the per-type PopulationCost sum used by histogram clustering.
 /// Does NOT include ExtraCost (that's only in estimate_histogram_bits).
 pub fn compute_histogram_cost(h: &Histogram) -> HistogramCosts {
+    compute_histogram_cost_with_parity(h, false)
+}
+
+pub fn compute_histogram_cost_with_parity(h: &Histogram, parity: bool) -> HistogramCosts {
     trace::inc_compute_histogram_cost();
-    let (lit_cost, lit_triv, lit_used) = population_cost(&h.literal);
-    let (red_cost, red_triv, red_used) = population_cost(&h.red);
-    let (blue_cost, blue_triv, blue_used) = population_cost(&h.blue);
-    let (alpha_cost, alpha_triv, alpha_used) = population_cost(&h.alpha);
-    let (dist_cost, dist_triv, dist_used) = population_cost(&h.distance);
+    let (lit_cost, lit_triv, lit_used) = population_cost_with_parity(&h.literal, parity);
+    let (red_cost, red_triv, red_used) = population_cost_with_parity(&h.red, parity);
+    let (blue_cost, blue_triv, blue_used) = population_cost_with_parity(&h.blue, parity);
+    let (alpha_cost, alpha_triv, alpha_used) = population_cost_with_parity(&h.alpha, parity);
+    let (dist_cost, dist_triv, dist_used) = population_cost_with_parity(&h.distance, parity);
 
     HistogramCosts {
         total: lit_cost + red_cost + blue_cost + alpha_cost + dist_cost,
@@ -620,6 +931,7 @@ fn get_combined_cost_for_type(
     h2: &Histogram,
     h2_costs: &HistogramCosts,
     type_idx: usize,
+    parity: bool,
 ) -> u64 {
     trace::inc_get_combined_cost_for_type();
     let h1_used = h1_costs.is_used[type_idx];
@@ -639,7 +951,7 @@ fn get_combined_cost_for_type(
 
     // Full calculation: combine populations
     let (x, y) = get_populations_for_type(h1, h2, type_idx);
-    combined_entropy(x, y)
+    combined_entropy(x, y, parity)
 }
 
 /// Get population arrays for a given type index.
@@ -667,6 +979,17 @@ pub fn get_combined_histogram_cost(
     h2_costs: &HistogramCosts,
     cost_threshold: u64,
 ) -> Option<u64> {
+    get_combined_histogram_cost_with_parity(h1, h1_costs, h2, h2_costs, cost_threshold, false)
+}
+
+pub fn get_combined_histogram_cost_with_parity(
+    h1: &Histogram,
+    h1_costs: &HistogramCosts,
+    h2: &Histogram,
+    h2_costs: &HistogramCosts,
+    cost_threshold: u64,
+    parity: bool,
+) -> Option<u64> {
     trace::inc_get_combined_histogram_cost();
     if cost_threshold == 0 {
         return None;
@@ -674,7 +997,7 @@ pub fn get_combined_histogram_cost(
 
     let mut cost = 0u64;
     for i in 0..5 {
-        cost += get_combined_cost_for_type(h1, h1_costs, h2, h2_costs, i);
+        cost += get_combined_cost_for_type(h1, h1_costs, h2, h2_costs, i, parity);
         if cost >= cost_threshold {
             return None; // Early bail-out
         }
@@ -692,6 +1015,7 @@ pub fn get_combined_histogram_cost_with_detail(
     h2: &Histogram,
     h2_costs: &HistogramCosts,
     cost_threshold: u64,
+    parity: bool,
 ) -> Option<(u64, [u64; 5])> {
     if cost_threshold == 0 {
         return None;
@@ -700,7 +1024,7 @@ pub fn get_combined_histogram_cost_with_detail(
     let mut cost = 0u64;
     let mut per_type = [0u64; 5];
     for i in 0..5 {
-        let c = get_combined_cost_for_type(h1, h1_costs, h2, h2_costs, i);
+        let c = get_combined_cost_for_type(h1, h1_costs, h2, h2_costs, i, parity);
         per_type[i] = c;
         cost += c;
         if cost >= cost_threshold {
@@ -742,9 +1066,13 @@ pub fn costs_from_merge(
 /// Includes PopulationCost for all 5 types plus ExtraCost for prefix-coded
 /// length and distance values. Used for strategy/cache comparison.
 pub fn estimate_histogram_bits(h: &Histogram) -> u64 {
+    estimate_histogram_bits_with_parity(h, false)
+}
+
+pub fn estimate_histogram_bits_with_parity(h: &Histogram, parity: bool) -> u64 {
     use super::types::{NUM_DISTANCE_CODES, NUM_LENGTH_CODES, NUM_LITERAL_CODES};
 
-    let costs = compute_histogram_cost(h);
+    let costs = compute_histogram_cost_with_parity(h, parity);
 
     // Add extra bits for prefix-coded length and distance values
     let length_extra = extra_cost(&h.literal[NUM_LITERAL_CODES..][..NUM_LENGTH_CODES]);
@@ -840,5 +1168,71 @@ mod tests {
         // With 0 threshold, should fail
         let result = get_combined_histogram_cost(&h1, &c1, &h2, &c2, 0);
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_zero_gap_entropy_simd_matches_scalar() {
+        let mut rng = 0x1234_5678u32;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        for &len in &[0usize, 1, 3, 7, 8, 9, 15, 17, 40, 280, 300] {
+            for mode in 0..4 {
+                let mut x = alloc::vec![0u32; len];
+                let mut y = alloc::vec![0u32; len];
+                for i in 0..len {
+                    match mode {
+                        0 => {} // all zeros
+                        1 => {
+                            // Leading/trailing zeros + gap > 138 when len == 300.
+                            if i == 2 || (len > 2 && i == len - 2) {
+                                x[i] = 1 + (next_u32() % 1000);
+                            }
+                            if len > 2 && i == len - 2 {
+                                y[i] = 1 + (next_u32() % 1000);
+                            }
+                        }
+                        2 => {
+                            // Sparse random
+                            if next_u32() % 5 == 0 {
+                                x[i] = 1 + (next_u32() % 1000);
+                            }
+                            if next_u32() % 5 == 0 {
+                                y[i] = 1 + (next_u32() % 1000);
+                            }
+                        }
+                        _ => {
+                            // Dense random
+                            x[i] = next_u32() % 1000;
+                            y[i] = next_u32() % 1000;
+                        }
+                    }
+                }
+
+                let (e_ref, z_ref) = get_entropy_unrefined_impl_scalar(ScalarToken, &x);
+                let (e_simd, z_simd) = get_entropy_unrefined(&x);
+                assert_eq!(
+                    e_simd, e_ref,
+                    "single entropy mismatch len={len} mode={mode}"
+                );
+                assert_eq!(z_simd, z_ref, "single zbits mismatch len={len} mode={mode}");
+
+                let (ce_ref, cz_ref) =
+                    get_combined_entropy_unrefined_impl_scalar(ScalarToken, &x, &y);
+                let (ce_simd, cz_simd) = get_combined_entropy_unrefined(&x, &y);
+                assert_eq!(
+                    ce_simd, ce_ref,
+                    "combined entropy mismatch len={len} mode={mode}"
+                );
+                assert_eq!(
+                    cz_simd, cz_ref,
+                    "combined zbits mismatch len={len} mode={mode}"
+                );
+            }
+        }
     }
 }

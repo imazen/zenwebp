@@ -9,8 +9,8 @@ use alloc::vec::Vec;
 
 use super::encode::{MAX_HUFFMAN_BITS, MIN_HUFFMAN_BITS};
 use super::entropy::{
-    HistogramCosts, compute_histogram_cost, costs_from_merge, get_combined_histogram_cost,
-    get_combined_histogram_cost_with_detail,
+    HistogramCosts, LOG_2_PRECISION_BITS, compute_histogram_cost_with_parity, costs_from_merge,
+    get_combined_histogram_cost_with_detail, get_combined_histogram_cost_with_parity,
 };
 use super::histogram::Histogram;
 use super::types::{BackwardRefs, PixOrCopy, subsample_size};
@@ -353,6 +353,7 @@ impl HistoQueue {
         idx1: usize,
         idx2: usize,
         threshold: i64,
+        parity: bool,
     ) -> i64 {
         if self.queue.len() >= self.max_size {
             return 0;
@@ -371,6 +372,7 @@ impl HistoQueue {
             &histos[idx2],
             &costs[idx2],
             cost_threshold as u64,
+            parity,
         ) {
             let cost_diff = cost_combo as i64 - sum_cost;
             #[cfg(feature = "mode_debug")]
@@ -402,6 +404,7 @@ impl HistoQueue {
         costs: &[HistogramCosts],
         idx1: usize,
         idx2: usize,
+        parity: bool,
     ) {
         let sum_cost = costs[idx1].total as i64 + costs[idx2].total as i64;
         // Threshold = sum_cost (only accept if combined < sum)
@@ -415,6 +418,7 @@ impl HistoQueue {
             &histos[idx2],
             &costs[idx2],
             sum_cost as u64,
+            parity,
         ) {
             let cost_diff = cost_combo as i64 - sum_cost;
             if cost_diff >= 0 {
@@ -469,6 +473,7 @@ impl HistoQueue {
         histos: &[Histogram],
         costs: &[HistogramCosts],
         pair: &mut HistogramPair,
+        parity: bool,
     ) -> bool {
         let sum_cost = costs[pair.idx1].total as i64 + costs[pair.idx2].total as i64;
         if sum_cost <= 0 {
@@ -480,6 +485,7 @@ impl HistoQueue {
             &histos[pair.idx2],
             &costs[pair.idx2],
             sum_cost as u64,
+            parity,
         ) {
             pair.cost_diff = cost_combo as i64 - sum_cost;
             pair.cost_combo = cost_combo;
@@ -499,8 +505,11 @@ struct ClusterState {
 }
 
 impl ClusterState {
-    fn from_tiles(tile_histos: Vec<Histogram>) -> Self {
-        let costs: Vec<HistogramCosts> = tile_histos.iter().map(compute_histogram_cost).collect();
+    fn from_tiles(tile_histos: Vec<Histogram>, parity: bool) -> Self {
+        let costs: Vec<HistogramCosts> = tile_histos
+            .iter()
+            .map(|h| compute_histogram_cost_with_parity(h, parity))
+            .collect();
         // libwebp's HistogramAnalyzeInPlace drops completely empty tile
         // histograms (tiles fully covered by LZ77 copies that started in an
         // earlier tile) BEFORE clustering. Tile 0 always carries pixel (0, 0).
@@ -676,6 +685,7 @@ fn entropy_bin_combine_phase(
     quality: u8,
     bin_ids: &[usize],
     low_effort: bool,
+    parity: bool,
     compact: &mut Compact,
     stop: &dyn enough::Stop,
 ) -> Result<(), enough::StopReason> {
@@ -737,6 +747,7 @@ fn entropy_bin_combine_phase(
             &state.histos[i],
             &state.costs[i],
             cost_thresh_val,
+            parity,
         );
         #[cfg(feature = "mode_debug")]
         if std::env::var("HISTDBG").is_ok() {
@@ -789,7 +800,7 @@ fn entropy_bin_combine_phase(
         // "for low_effort case, update the final cost when everything is
         // merged" loop in HistogramCombineEntropyBin.
         for &i in &compact.order {
-            state.costs[i] = compute_histogram_cost(&state.histos[i]);
+            state.costs[i] = compute_histogram_cost_with_parity(&state.histos[i], parity);
         }
     }
     Ok(())
@@ -801,6 +812,7 @@ fn entropy_bin_combine_phase(
 fn stochastic_combine_phase(
     state: &mut ClusterState,
     target_size: usize,
+    parity: bool,
     compact: &mut Compact,
     stop: &dyn enough::Stop,
 ) -> Result<bool, enough::StopReason> {
@@ -871,8 +883,14 @@ fn stochastic_combine_phase(
             let idx2 = compact.order[hi];
 
             pair_evals_this_iter += 1;
-            let curr_cost =
-                histo_queue.push(&state.histos, &state.costs, idx1, idx2, best_cost.min(0));
+            let curr_cost = histo_queue.push(
+                &state.histos,
+                &state.costs,
+                idx1,
+                idx2,
+                best_cost.min(0),
+                parity,
+            );
             if curr_cost < 0 {
                 best_cost = curr_cost;
                 if histo_queue.queue.len() >= histo_queue.max_size {
@@ -907,6 +925,7 @@ fn stochastic_combine_phase(
             &state.costs,
             best_idx1,
             merge_idx2,
+            parity,
             compact,
         );
 
@@ -925,6 +944,7 @@ fn update_queue_after_stochastic_merge(
     costs: &[HistogramCosts],
     best_idx1: usize,
     merge_idx2: usize,
+    parity: bool,
     compact: &Compact,
 ) {
     let mut j = 0usize;
@@ -944,7 +964,7 @@ fn update_queue_after_stochastic_merge(
             HistoQueue::fix_pair_idx(&mut histo_queue.queue[j], merge_idx2, best_idx1, compact);
             // Re-evaluate cost
             cluster_trace::inc_stochastic_queue_updates();
-            if !HistoQueue::update_pair(histos, costs, &mut histo_queue.queue[j]) {
+            if !HistoQueue::update_pair(histos, costs, &mut histo_queue.queue[j], parity) {
                 histo_queue.pop_at(j);
                 continue;
             }
@@ -966,6 +986,7 @@ fn update_queue_after_stochastic_merge(
 /// is small enough (typically after stochastic has reached target_size).
 fn greedy_combine_phase(
     state: &mut ClusterState,
+    parity: bool,
     compact: &mut Compact,
     stop: &dyn enough::Stop,
 ) -> Result<(), enough::StopReason> {
@@ -988,6 +1009,7 @@ fn greedy_combine_phase(
                 &state.costs,
                 compact.order[ai],
                 compact.order[aj],
+                parity,
             );
         }
     }
@@ -1033,7 +1055,7 @@ fn greedy_combine_phase(
             }
             new_pairs += 1;
             let (a, b) = compact.ordered(best_idx1, i);
-            histo_queue.push_greedy(&state.histos, &state.costs, a, b);
+            histo_queue.push_greedy(&state.histos, &state.costs, a, b, parity);
         }
         cluster_trace::add_greedy_new_pairs(new_pairs);
     }
@@ -1054,6 +1076,7 @@ fn remap_tiles_streaming(
     cache_bits: u8,
     clusters: &[Histogram],
     cluster_costs: &[HistogramCosts],
+    parity: bool,
     stop: &dyn enough::Stop,
 ) -> Result<(Vec<Histogram>, Vec<u16>), enough::StopReason> {
     let stop = stop.may_stop().then_some(stop);
@@ -1117,7 +1140,7 @@ fn remap_tiles_streaming(
         }
         for (tx, h) in row_histos.iter().enumerate() {
             let i = ty * histo_xsize + tx;
-            let tile_cost = compute_histogram_cost(h);
+            let tile_cost = compute_histogram_cost_with_parity(h, parity);
             if !tile_cost.is_used.iter().any(|&u| u) {
                 debug_assert!(i > 0);
                 symbols[i] = symbols[i - 1];
@@ -1135,12 +1158,13 @@ fn remap_tiles_streaming(
                     }
                     thresh as u64
                 };
-                if let Some(combined_cost) = get_combined_histogram_cost(
+                if let Some(combined_cost) = get_combined_histogram_cost_with_parity(
                     &clusters[k],
                     &cluster_costs[k],
                     h,
                     &tile_cost,
                     cost_threshold,
+                    parity,
                 ) {
                     let cost = combined_cost as i64 - cluster_costs[k].total as i64;
                     if cost < best_bits {
@@ -1208,13 +1232,14 @@ fn build_final_histograms(
     (final_histos, symbols)
 }
 
-/// Run clustering phases (entropy bin + stochastic + greedy)
+/// Run clustering phases (entropy bin + stochastic + greedy + k->1 collapse)
 /// on `tile_histos`, taking ownership to avoid duplicating the full tile set.
 /// Returns the surviving clusters and their costs (before streaming remap).
 fn run_clustering_phases(
     tile_histos: Vec<Histogram>,
     quality: u8,
     low_effort: bool,
+    parity: bool,
     stop: &dyn enough::Stop,
 ) -> Result<(Vec<Histogram>, Vec<HistogramCosts>), enough::StopReason> {
     let stop = stop.may_stop().then_some(stop);
@@ -1223,11 +1248,14 @@ fn run_clustering_phases(
     cluster_trace::add_initial_histograms(n as u64);
 
     if n <= 1 {
-        let costs = tile_histos.iter().map(compute_histogram_cost).collect();
+        let costs = tile_histos
+            .iter()
+            .map(|h| compute_histogram_cost_with_parity(h, parity))
+            .collect();
         return Ok((tile_histos, costs));
     }
 
-    let mut state = ClusterState::from_tiles(tile_histos);
+    let mut state = ClusterState::from_tiles(tile_histos, parity);
     let mut compact = Compact::new(&state.active);
 
     // Phase 1+2: Entropy binning + bin-internal merging.
@@ -1246,6 +1274,7 @@ fn run_clustering_phases(
             quality,
             &bin_ids,
             low_effort,
+            parity,
             &mut compact,
             &stop,
         )?;
@@ -1262,7 +1291,7 @@ fn run_clustering_phases(
         cluster_trace::set_post_entropy_bin_count(num_active_pre_stochastic as u64);
 
         let do_greedy = if num_active_pre_stochastic > target_size {
-            stochastic_combine_phase(&mut state, target_size, &mut compact, &stop)?
+            stochastic_combine_phase(&mut state, target_size, parity, &mut compact, &stop)?
         } else {
             true
         };
@@ -1274,12 +1303,52 @@ fn run_clustering_phases(
 
         cluster_trace::set_post_stochastic_count(state.count_active() as u64);
         if do_greedy && state.count_active() > 1 {
-            greedy_combine_phase(&mut state, &mut compact, &stop)?;
+            greedy_combine_phase(&mut state, parity, &mut compact, &stop)?;
             zhist_phase("greedy", state.count_active(), format_args!(""));
         }
     } else {
         cluster_trace::set_post_entropy_bin_count(state.count_active() as u64);
         cluster_trace::set_post_stochastic_count(state.count_active() as u64);
+    }
+
+    // Account for histogram_image sub-stream overhead on 2..=MAX_HISTO_GREEDY
+    // clusters (libwebp c0eab7b9f + 8764adbde). Merging to 1 omits the
+    // histogram_image header (~33 bits for k=2, ~48+3*k for k>=3, plus ~0.25
+    // bits/tile) and skips HistogramRemapStreaming().
+    let k = compact.len();
+    if !parity && (2..=MAX_HISTO_GREEDY).contains(&k) {
+        let himg_overhead =
+            (((if k == 2 { 33 } else { 48 + 3 * k }) + n / 4) as u64) << LOG_2_PRECISION_BITS;
+        if k == 2 {
+            let i0 = compact.order[0];
+            let i1 = compact.order[1];
+            let thresh = state.costs[i0]
+                .total
+                .saturating_add(state.costs[i1].total)
+                .saturating_add(himg_overhead);
+            if let Some((combined_cost, per_type)) = get_combined_histogram_cost_with_detail(
+                &state.histos[i0],
+                &state.costs[i0],
+                &state.histos[i1],
+                &state.costs[i1],
+                thresh,
+                false,
+            ) {
+                state.merge_pair(i0, i1, combined_cost, per_type);
+                compact.remove(i1);
+            }
+        } else {
+            let mut merged = state.histos[compact.order[0]].clone();
+            let mut sum_cost = state.costs[compact.order[0]].total;
+            for &idx in &compact.order[1..] {
+                sum_cost += state.costs[idx].total;
+                merged.add(&state.histos[idx]);
+            }
+            let merged_costs = compute_histogram_cost_with_parity(&merged, false);
+            if merged_costs.total < sum_cost.saturating_add(himg_overhead) {
+                return Ok((vec![merged], vec![merged_costs]));
+            }
+        }
     }
 
     // Extract surviving clusters in compact order, moving histograms out so
@@ -1322,6 +1391,7 @@ pub fn build_meta_huffman(
     cache_bits: u8,
     quality: u8,
     low_effort: bool,
+    parity: bool,
     stop: &dyn enough::Stop,
 ) -> Result<MetaHuffmanInfo, enough::StopReason> {
     // may_stop collapses Unstoppable: checks below are a None-test.
@@ -1341,7 +1411,8 @@ pub fn build_meta_huffman(
     // Build per-tile histograms directly, moving ownership into clustering
     // (no duplicate orig_histo copy, libwebp bf6d7ec63).
     let tile_histos = build_tile_histograms(refs, width, height, histo_bits, cache_bits, &stop)?;
-    let (clusters, cluster_costs) = run_clustering_phases(tile_histos, quality, low_effort, &stop)?;
+    let (clusters, cluster_costs) =
+        run_clustering_phases(tile_histos, quality, low_effort, parity, &stop)?;
 
     let (histograms, symbols) = if clusters.len() <= 1 {
         (clusters, vec![0u16; num_tiles])
@@ -1355,13 +1426,17 @@ pub fn build_meta_huffman(
             cache_bits,
             &clusters,
             &cluster_costs,
+            parity,
             &stop,
         )?
     };
     zhist_phase("remap", histograms.len(), format_args!(""));
 
     // Compute final costs
-    let costs = histograms.iter().map(compute_histogram_cost).collect();
+    let costs = histograms
+        .iter()
+        .map(|h| compute_histogram_cost_with_parity(h, parity))
+        .collect();
 
     Ok(MetaHuffmanInfo {
         histo_bits,
@@ -1384,7 +1459,7 @@ pub fn build_single_histogram(
     // may_stop collapses Unstoppable: checks below are a None-test.
     let stop = stop.may_stop().then_some(stop);
     let histogram = Histogram::from_refs(refs, cache_bits, &stop)?;
-    let costs = vec![compute_histogram_cost(&histogram)];
+    let costs = vec![compute_histogram_cost_with_parity(&histogram, false)];
 
     Ok(MetaHuffmanInfo {
         histo_bits: 0,
@@ -1433,7 +1508,7 @@ mod tests {
             h2.add_literal(make_argb(255, 128, 64, 32));
         }
         let (groups, _) =
-            run_clustering_phases(vec![h1, h2], 75, false, &enough::Unstoppable).unwrap();
+            run_clustering_phases(vec![h1, h2], 75, false, false, &enough::Unstoppable).unwrap();
         assert_eq!(groups.len(), 1);
     }
 
@@ -1539,12 +1614,15 @@ mod histo_bits_range_tests {
         for i in 0..64u32 {
             refs.push(PixOrCopy::literal(make_argb(255, i as u8, 0, 0)));
         }
-        let info = build_meta_huffman(&refs, 8, 8, 9, 0, 75, false, &enough::Unstoppable).unwrap();
+        let info =
+            build_meta_huffman(&refs, 8, 8, 9, 0, 75, false, false, &enough::Unstoppable).unwrap();
         assert_eq!(info.histo_bits, 9);
         // And the range is still clamped at both ends.
-        let info = build_meta_huffman(&refs, 8, 8, 12, 0, 75, false, &enough::Unstoppable).unwrap();
+        let info =
+            build_meta_huffman(&refs, 8, 8, 12, 0, 75, false, false, &enough::Unstoppable).unwrap();
         assert_eq!(info.histo_bits, MAX_HUFFMAN_BITS);
-        let info = build_meta_huffman(&refs, 8, 8, 0, 0, 75, false, &enough::Unstoppable).unwrap();
+        let info =
+            build_meta_huffman(&refs, 8, 8, 0, 0, 75, false, false, &enough::Unstoppable).unwrap();
         assert_eq!(info.histo_bits, MIN_HUFFMAN_BITS);
     }
 }
