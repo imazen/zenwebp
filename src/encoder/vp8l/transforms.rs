@@ -999,10 +999,9 @@ fn predict_sub_image_row_impl_scalar(
 /// is tried (methods above 4 pass min_bits < max_bits) and the winner is the
 /// level with the lowest mode-usage entropy plus per-plane entropy of the
 /// accumulated best-mode residuals; the winning mode image is then coarsened
-/// via `optimize_sampling` when repetitive. libwebp shares the per-pixel
-/// residual work across levels through Z-order super-tile histogram
-/// aggregation; we rerun the per-tile selection per level instead — the
-/// per-tile scoring work, which dominates, is the same either way.
+/// via `optimize_sampling` when repetitive. Per-mode residuals are computed
+/// once per `max_bits` super-tile at full SIMD width and reused across all
+/// levels in Z-order.
 ///
 /// When `max_quantization <= 1` (exact lossless), pixels are processed in
 /// reverse order so neighbors remain as original values.
@@ -1081,26 +1080,15 @@ pub(crate) fn apply_predictor_transform_with_stop(
 
     let min_bits = min_bits.min(max_bits);
     let (diff_mask, min_mode) = get_plane_diff_mask(pixels, max_quantization);
-    let mut best: Option<(Vec<u32>, u8, u64)> = None;
-    for bits in min_bits..=max_bits {
-        stop.check()?;
-        let (modes, accumulated, usage) =
-            select_predictor_modes(pixels, width, height, bits, min_mode, diff_mask, &stop)?;
-        if min_bits == max_bits {
-            best = Some((modes, bits, 0));
-            break;
-        }
-        let mut cost = shannon_entropy(&usage);
-        for (plane_idx, plane) in accumulated.iter().enumerate() {
-            if (diff_mask >> plane_idx) & 1 != 0 {
-                cost += shannon_entropy(plane);
-            }
-        }
-        if best.as_ref().is_none_or(|b| cost < b.2) {
-            best = Some((modes, bits, cost));
-        }
-    }
-    let (mut predictor_data, bits, _) = best.expect("bits range is non-empty");
+    let (mut predictor_data, bits) = if min_bits == max_bits {
+        let (modes, _, _) =
+            select_predictor_modes(pixels, width, height, min_bits, min_mode, diff_mask, &stop)?;
+        (modes, min_bits)
+    } else {
+        select_predictor_modes_multiscale(
+            pixels, width, height, min_bits, max_bits, min_mode, diff_mask, &stop,
+        )?
+    };
 
     // Coarsen the mode image when it is repetitive (VP8LOptimizeSampling).
     let final_bits =
@@ -1225,29 +1213,268 @@ impl AccumulatedHisto {
 
     /// Add `delta` into `self` and zero `delta` in a single pass, updating
     /// cached `slog2` values only for bins where `delta[i] > 0`.
+    /// Skips all-zero 8-bin chunks in bulk for sparse tiles.
     #[inline]
     fn merge_and_clear(&mut self, delta: &mut [u32; 256]) {
-        for i in 0..256 {
-            let d = delta[i];
-            if d != 0 {
-                delta[i] = 0;
-                let new_c = self.counts[i] + d;
-                self.counts[i] = new_c;
-                self.sum += d;
-                let old_s = self.slog2[i];
-                let new_s = fast_slog2(new_c);
-                self.slog2[i] = new_s;
-                self.slog2_total = self.slog2_total + new_s - old_s;
+        let mut i = 0usize;
+        while i < 256 {
+            let any = delta[i]
+                | delta[i + 1]
+                | delta[i + 2]
+                | delta[i + 3]
+                | delta[i + 4]
+                | delta[i + 5]
+                | delta[i + 6]
+                | delta[i + 7];
+            if any != 0 {
+                for j in i..i + 8 {
+                    let d = delta[j];
+                    if d != 0 {
+                        delta[j] = 0;
+                        let new_c = self.counts[j] + d;
+                        self.counts[j] = new_c;
+                        self.sum += d;
+                        let old_s = self.slog2[j];
+                        let new_s = fast_slog2(new_c);
+                        self.slog2[j] = new_s;
+                        self.slog2_total = self.slog2_total + new_s - old_s;
+                    }
+                }
             }
+            i += 8;
         }
+    }
+
+    /// Exact `combined_shannon_entropy(tile, &self.counts)` when the caller
+    /// already precomputed `sum_slog2 = fast_slog2(sum_x) + fast_slog2(sum_x + self.sum)`.
+    #[inline]
+    fn combined_entropy_with_sum(&self, tile: &[u32; 256], sum_slog2: u64) -> u64 {
+        combined_shannon_entropy_sparse(
+            tile,
+            &self.counts,
+            &self.slog2,
+            sum_slog2,
+            self.slog2_total,
+        )
     }
 
     /// Exact `combined_shannon_entropy(tile, &self.counts)` visiting only
     /// nonzero bins of `tile`.
+    #[cfg(test)]
     #[inline]
     fn combined_entropy(&self, tile: &[u32; 256]) -> u64 {
-        combined_shannon_entropy_sparse(tile, &self.counts, &self.slog2, self.sum, self.slog2_total)
+        let sum_x: u32 = tile.iter().copied().sum();
+        let sum_slog2 = fast_slog2(sum_x) + fast_slog2(sum_x + self.sum);
+        self.combined_entropy_with_sum(tile, sum_slog2)
     }
+}
+
+/// Multi-scale Z-order predictor mode selection across `min_bits..=max_bits`.
+///
+/// Computes per-mode residuals ONCE per `max_bits` super-tile (at full SIMD
+/// width, avoiding scalar fallback on `4x4` tiles) into a single L1/L2-hot
+/// buffer, then scores all sub-tiles across `min_bits..=max_bits` in super-tile
+/// Z-order (matching libwebp's `GetBestPredictorsAndSubSampling` traversal so
+/// left/above neighbor modes are always populated at every scale).
+#[allow(clippy::too_many_arguments)]
+fn select_predictor_modes_multiscale(
+    pixels: &[u32],
+    width: usize,
+    height: usize,
+    min_bits: u8,
+    max_bits: u8,
+    min_mode: usize,
+    diff_mask: u8,
+    stop: &dyn enough::Stop,
+) -> Result<(Vec<u32>, u8), enough::StopReason> {
+    let stop = stop.may_stop().then_some(stop);
+    let num_levels = (max_bits - min_bits + 1) as usize;
+    let all_modes = PredictorMode::all();
+    let num_modes = all_modes.len() - min_mode;
+
+    struct LevelState {
+        bits: u8,
+        blocks_x: usize,
+        blocks_y: usize,
+        predictor_data: Vec<u32>,
+        accumulated: Box<[AccumulatedHisto; 4]>,
+        usage: [u32; 14],
+    }
+
+    let mut levels: Vec<LevelState> = (min_bits..=max_bits)
+        .map(|bits| {
+            let blocks_x = subsample_size(width as u32, bits) as usize;
+            let blocks_y = subsample_size(height as u32, bits) as usize;
+            LevelState {
+                bits,
+                blocks_x,
+                blocks_y,
+                predictor_data: vec![0u32; blocks_x * blocks_y],
+                accumulated: AccumulatedHisto::new_boxed_4(),
+                usage: [0u32; 14],
+            }
+        })
+        .collect();
+
+    let super_size = 1usize << max_bits;
+    let super_blocks_x = subsample_size(width as u32, max_bits) as usize;
+    let super_blocks_y = subsample_size(height as u32, max_bits) as usize;
+
+    let mut super_residuals = vec![0u32; num_modes * super_size * super_size];
+    let mut tile_histo: Box<[[u32; 256]; 4]> = Box::new([[0u32; 256]; 4]);
+    let mut best_histo: Box<[[u32; 256]; 4]> = Box::new([[0u32; 256]; 4]);
+    // First active plane index for reading `accumulated[p].sum` (all active
+    // planes share identical pixel counts).
+    let first_plane = (0..4).find(|&p| (diff_mask >> p) & 1 != 0).unwrap_or(0);
+
+    for sy in 0..super_blocks_y {
+        stop.check()?;
+        let sy_start = sy * super_size;
+        let sy_end = (sy_start + super_size).min(height);
+        let sh = sy_end - sy_start;
+
+        for sx in 0..super_blocks_x {
+            let sx_start = sx * super_size;
+            let sx_end = (sx_start + super_size).min(width);
+            let sw = sx_end - sx_start;
+            let slen = sw * sh;
+
+            // Compute residuals ONCE for this super-tile across all candidate modes.
+            for (mi, &mode) in all_modes[min_mode..].iter().enumerate() {
+                let dst = &mut super_residuals[mi * slen..(mi + 1) * slen];
+                predict_sub_tile(mode, pixels, width, sx_start, sy_start, sx_end, sy_end, dst);
+            }
+
+            // Score every scale's sub-tiles inside this super-tile in Z-order.
+            for level in &mut levels {
+                let bits = level.bits;
+                let step = 1usize << (max_bits - bits);
+                let by0 = sy * step;
+                let by1 = (by0 + step).min(level.blocks_y);
+                let bx0 = sx * step;
+                let bx1 = (bx0 + step).min(level.blocks_x);
+                let block_size = 1usize << bits;
+
+                for by in by0..by1 {
+                    let y_start = by * block_size;
+                    let y_end = (y_start + block_size).min(height);
+                    let ry0 = y_start - sy_start;
+                    let rh = y_end - y_start;
+
+                    for bx in bx0..bx1 {
+                        let x_start = bx * block_size;
+                        let x_end = (x_start + block_size).min(width);
+                        let rx0 = x_start - sx_start;
+                        let rw = x_end - x_start;
+                        let tile_len = rw * rh;
+
+                        let left_mode = if bx > 0 {
+                            argb_green(level.predictor_data[by * level.blocks_x + bx - 1])
+                        } else {
+                            0xff
+                        };
+                        let above_mode = if by > 0 {
+                            argb_green(level.predictor_data[(by - 1) * level.blocks_x + bx])
+                        } else {
+                            0xff
+                        };
+
+                        let acc_sum = level.accumulated[first_plane].sum;
+                        let sum_slog2 =
+                            fast_slog2(tile_len as u32) + fast_slog2(tile_len as u32 + acc_sum);
+
+                        let mut best_mode = all_modes[min_mode];
+                        let mut best_cost = i64::MAX;
+                        let mut has_best = false;
+                        let contiguous = rw == sw;
+
+                        for (mi, &mode) in all_modes[min_mode..].iter().enumerate() {
+                            let mode_buf = &super_residuals[mi * slen..(mi + 1) * slen];
+                            if contiguous {
+                                let slice = &mode_buf[ry0 * sw..(ry0 + rh) * sw];
+                                update_histo_slice(&mut tile_histo, slice, diff_mask);
+                            } else {
+                                update_histo_rect(
+                                    &mut tile_histo,
+                                    mode_buf,
+                                    sw,
+                                    rx0,
+                                    ry0,
+                                    rw,
+                                    rh,
+                                    diff_mask,
+                                );
+                            }
+
+                            let cost = prediction_cost_spatial_histogram(
+                                &level.accumulated,
+                                &tile_histo,
+                                mode as u8,
+                                left_mode,
+                                above_mode,
+                                diff_mask,
+                                sum_slog2,
+                            );
+
+                            if cost < best_cost {
+                                best_cost = cost;
+                                best_mode = mode;
+                                core::mem::swap(&mut tile_histo, &mut best_histo);
+                                if has_best {
+                                    clear_histo_dense(&mut tile_histo, diff_mask);
+                                }
+                                has_best = true;
+                            } else if tile_len >= 128 {
+                                clear_histo_dense(&mut tile_histo, diff_mask);
+                            } else if contiguous {
+                                let slice = &mode_buf[ry0 * sw..(ry0 + rh) * sw];
+                                clear_histo_slice(&mut tile_histo, slice, diff_mask);
+                            } else {
+                                clear_histo_rect(
+                                    &mut tile_histo,
+                                    mode_buf,
+                                    sw,
+                                    rx0,
+                                    ry0,
+                                    rw,
+                                    rh,
+                                    diff_mask,
+                                );
+                            }
+                        }
+
+                        for plane in 0..4 {
+                            if (diff_mask >> plane) & 1 != 0 {
+                                level.accumulated[plane].merge_and_clear(&mut best_histo[plane]);
+                            }
+                        }
+
+                        level.usage[best_mode as usize] += 1;
+                        level.predictor_data[by * level.blocks_x + bx] =
+                            0xff000000 | ((best_mode as u32) << 8);
+                    }
+                }
+            }
+        }
+    }
+
+    debug_assert_eq!(levels.len(), num_levels);
+    let mut best_idx = 0usize;
+    let mut best_cost = u64::MAX;
+    for (idx, level) in levels.iter().enumerate() {
+        let mut cost = shannon_entropy(&level.usage);
+        for plane_idx in 0..4 {
+            if (diff_mask >> plane_idx) & 1 != 0 {
+                cost += shannon_entropy(&level.accumulated[plane_idx].counts);
+            }
+        }
+        if cost < best_cost {
+            best_cost = cost;
+            best_idx = idx;
+        }
+    }
+    let winner = levels.swap_remove(best_idx);
+    Ok((winner.predictor_data, winner.bits))
 }
 
 fn select_predictor_modes(
@@ -1600,6 +1827,9 @@ fn choose_best_predictor(
     let mut best_mode = all_modes[min_mode];
     let mut best_cost = i64::MAX;
     let mut has_best = false;
+    let first_plane = (0..4).find(|&p| (diff_mask >> p) & 1 != 0).unwrap_or(0);
+    let sum_slog2 =
+        fast_slog2(tile_len as u32) + fast_slog2(tile_len as u32 + accumulated[first_plane].sum);
 
     for &mode in &all_modes[min_mode..] {
         predict_sub_tile(
@@ -1622,6 +1852,7 @@ fn choose_best_predictor(
             left_mode,
             above_mode,
             diff_mask,
+            sum_slog2,
         );
 
         if cost < best_cost {
@@ -1678,7 +1909,8 @@ fn fast_slog2(v: u32) -> u64 {
 }
 
 /// Exact `combined_shannon_entropy(x, y)` using cached `y_slog2[i] = fast_slog2(y[i])`,
-/// `sum_y = sum(y)`, and `y_slog2_total = sum(y_slog2)`.
+/// precomputed `sum_slog2 = fast_slog2(sum(x)) + fast_slog2(sum(x) + sum(y))`,
+/// and `y_slog2_total = sum(y_slog2)`.
 ///
 /// Only scans nonzero bins of `x` (the sparse tile histogram), skipping all
 /// `x[i] == 0` bins where `SLog2(0) + SLog2(0 + y[i]) == SLog2(y[i])` is
@@ -1688,11 +1920,11 @@ fn combined_shannon_entropy_sparse(
     x: &[u32; 256],
     y: &[u32; 256],
     y_slog2: &[u64; 256],
-    sum_y: u32,
+    sum_slog2: u64,
     y_slog2_total: u64,
 ) -> u64 {
     incant!(
-        combined_shannon_entropy_sparse_impl(x, y, y_slog2, sum_y, y_slog2_total),
+        combined_shannon_entropy_sparse_impl(x, y, y_slog2, sum_slog2, y_slog2_total),
         [v3, v1, neon, wasm128, scalar]
     )
 }
@@ -1704,10 +1936,9 @@ fn combined_shannon_entropy_sparse_impl_v3(
     x: &[u32; 256],
     y: &[u32; 256],
     y_slog2: &[u64; 256],
-    sum_y: u32,
+    sum_slog2: u64,
     y_slog2_total: u64,
 ) -> u64 {
-    let mut sum_x: u32 = 0;
     let mut add_term: u64 = 0;
     let mut sub_term: u64 = 0;
     let zero = _mm256_setzero_si256();
@@ -1742,7 +1973,6 @@ fn combined_shannon_entropy_sparse_impl_v3(
                 let j = m.trailing_zeros() as usize;
                 let idx = i + j;
                 let xv = x[idx];
-                sum_x += xv;
                 add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
                 sub_term += y_slog2[idx];
                 m &= m - 1;
@@ -1752,7 +1982,7 @@ fn combined_shannon_entropy_sparse_impl_v3(
     }
 
     let retval = y_slog2_total + add_term - sub_term;
-    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
+    sum_slog2 - retval
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1762,10 +1992,9 @@ fn combined_shannon_entropy_sparse_impl_v1(
     x: &[u32; 256],
     y: &[u32; 256],
     y_slog2: &[u64; 256],
-    sum_y: u32,
+    sum_slog2: u64,
     y_slog2_total: u64,
 ) -> u64 {
-    let mut sum_x: u32 = 0;
     let mut add_term: u64 = 0;
     let mut sub_term: u64 = 0;
     let zero = _mm_setzero_si128();
@@ -1790,7 +2019,6 @@ fn combined_shannon_entropy_sparse_impl_v1(
             let j = m.trailing_zeros() as usize;
             let idx = i + j;
             let xv = x[idx];
-            sum_x += xv;
             add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
             sub_term += y_slog2[idx];
             m &= m - 1;
@@ -1799,7 +2027,7 @@ fn combined_shannon_entropy_sparse_impl_v1(
     }
 
     let retval = y_slog2_total + add_term - sub_term;
-    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
+    sum_slog2 - retval
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1809,10 +2037,9 @@ fn combined_shannon_entropy_sparse_impl_neon(
     x: &[u32; 256],
     y: &[u32; 256],
     y_slog2: &[u64; 256],
-    sum_y: u32,
+    sum_slog2: u64,
     y_slog2_total: u64,
 ) -> u64 {
-    let mut sum_x: u32 = 0;
     let mut add_term: u64 = 0;
     let mut sub_term: u64 = 0;
 
@@ -1839,7 +2066,6 @@ fn combined_shannon_entropy_sparse_impl_neon(
                     for (k, &xv) in lanes.iter().enumerate() {
                         if xv != 0 {
                             let idx = base + k;
-                            sum_x += xv;
                             add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
                             sub_term += y_slog2[idx];
                         }
@@ -1851,7 +2077,7 @@ fn combined_shannon_entropy_sparse_impl_neon(
     }
 
     let retval = y_slog2_total + add_term - sub_term;
-    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
+    sum_slog2 - retval
 }
 
 #[magetypes(wasm128, scalar)]
@@ -1861,14 +2087,13 @@ fn combined_shannon_entropy_sparse_impl(
     x: &[u32; 256],
     y: &[u32; 256],
     y_slog2: &[u64; 256],
-    sum_y: u32,
+    sum_slog2: u64,
     y_slog2_total: u64,
 ) -> u64 {
     use magetypes::simd::generic::u32x4 as GenericU32x4;
     #[allow(non_camel_case_types)]
     type u32x4 = GenericU32x4<Token>;
 
-    let mut sum_x: u32 = 0;
     let mut add_term: u64 = 0;
     let mut sub_term: u64 = 0;
     let zero = u32x4::zero_t(token);
@@ -1889,7 +2114,6 @@ fn combined_shannon_entropy_sparse_impl(
             let j = m.trailing_zeros() as usize;
             let idx = i + j;
             let xv = x[idx];
-            sum_x += xv;
             add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
             sub_term += y_slog2[idx];
             m &= m - 1;
@@ -1898,7 +2122,7 @@ fn combined_shannon_entropy_sparse_impl(
     }
 
     let retval = y_slog2_total + add_term - sub_term;
-    fast_slog2(sum_x) + fast_slog2(sum_x + sum_y) - retval
+    sum_slog2 - retval
 }
 
 /// Combined Shannon entropy of distributions X and X+Y (matching libwebp).
@@ -2155,30 +2379,142 @@ fn combined_shannon_entropy_sse2(_token: X64V1Token, x: &[u32; 256], y: &[u32; 2
     fast_slog2(sum_x) + fast_slog2(sum_xy) - retval
 }
 
-/// Rounding division matching libwebp's DivRound.
+/// Precompute the 15 exponential decay weights for `prediction_cost_bias` at
+/// compile time, matching `exp_val = div_round(6 * exp_val, 10)` exactly.
+const fn make_bias_weights(exp_val_init: u64) -> [u64; 15] {
+    let mut weights = [0u64; 15];
+    let mut exp_val = exp_val_init << LOG_2_PRECISION_BITS;
+    let mut i = 0usize;
+    while i < 15 {
+        weights[i] = exp_val;
+        exp_val = (6 * exp_val + 5) / 10;
+        i += 1;
+    }
+    weights
+}
+
+const SPATIAL_BIAS_WEIGHTS: [u64; 15] = make_bias_weights(94);
+const CROSS_COLOR_BIAS_WEIGHTS: [u64; 15] = make_bias_weights(240);
+
+/// Prediction cost bias favoring values near 0 (matching libwebp) with
+/// precomputed weights, unsigned multiply-shift division, and zero-skipping.
 #[inline]
-fn div_round(a: i64, b: i64) -> i64 {
-    if (a < 0) == (b < 0) {
-        (a + b / 2) / b
-    } else {
-        (a - b / 2) / b
+fn prediction_cost_bias_const(counts: &[u32; 256], weight_0: u64, weights: &[u64; 15]) -> i64 {
+    let mut bits = (weight_0 * counts[0] as u64) << LOG_2_PRECISION_BITS;
+    for (idx, &w) in weights.iter().enumerate() {
+        let i = idx + 1;
+        let c = counts[i] as u64 + counts[256 - i] as u64;
+        if c != 0 {
+            bits += (w * c + 50) / 100;
+        }
+    }
+    -(((bits + 5) / 10) as i64)
+}
+
+/// Update active channel histograms from a sub-rectangle `(rx0, ry0, rw, rh)`
+/// inside a strided super-tile residual buffer (`stride = sw`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn update_histo_rect(
+    histo: &mut [[u32; 256]; 4],
+    buf: &[u32],
+    stride: usize,
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    rh: usize,
+    diff_mask: u8,
+) {
+    match diff_mask {
+        0xf => {
+            for dy in 0..rh {
+                let row = &buf[(ry0 + dy) * stride + rx0..][..rw];
+                for &argb in row {
+                    histo[0][(argb >> 24) as usize] += 1;
+                    histo[1][((argb >> 16) & 0xff) as usize] += 1;
+                    histo[2][((argb >> 8) & 0xff) as usize] += 1;
+                    histo[3][(argb & 0xff) as usize] += 1;
+                }
+            }
+        }
+        0xe => {
+            for dy in 0..rh {
+                let row = &buf[(ry0 + dy) * stride + rx0..][..rw];
+                for &argb in row {
+                    histo[1][((argb >> 16) & 0xff) as usize] += 1;
+                    histo[2][((argb >> 8) & 0xff) as usize] += 1;
+                    histo[3][(argb & 0xff) as usize] += 1;
+                }
+            }
+        }
+        _ => {
+            for plane in 0..4 {
+                if (diff_mask >> plane) & 1 != 0 {
+                    let h = &mut histo[plane];
+                    let shift = (3 - plane) * 8;
+                    for dy in 0..rh {
+                        let row = &buf[(ry0 + dy) * stride + rx0..][..rw];
+                        for &argb in row {
+                            h[((argb >> shift) & 0xff) as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Prediction cost bias favoring values near 0 (matching libwebp).
-fn prediction_cost_bias(counts: &[u32; 256], weight_0: u64, mut exp_val: u64) -> i64 {
-    let significant_symbols = 256 >> 4; // 16
-    let exp_decay_factor: u64 = 6; // scaling factor 1/10
-    let mut bits = (weight_0 * counts[0] as u64) << LOG_2_PRECISION_BITS;
-    exp_val <<= LOG_2_PRECISION_BITS;
-    for i in 1..significant_symbols {
-        bits += div_round(
-            (exp_val * (counts[i] as u64 + counts[256 - i] as u64)) as i64,
-            100,
-        ) as u64;
-        exp_val = div_round((exp_decay_factor * exp_val) as i64, 10) as u64;
+/// Sparsely clear touched bins from a sub-rectangle inside a strided super-tile
+/// residual buffer (caller handles `rw * rh >= 128` via `clear_histo_dense`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn clear_histo_rect(
+    histo: &mut [[u32; 256]; 4],
+    buf: &[u32],
+    stride: usize,
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    rh: usize,
+    diff_mask: u8,
+) {
+    match diff_mask {
+        0xf => {
+            for dy in 0..rh {
+                let row = &buf[(ry0 + dy) * stride + rx0..][..rw];
+                for &argb in row {
+                    histo[0][(argb >> 24) as usize] = 0;
+                    histo[1][((argb >> 16) & 0xff) as usize] = 0;
+                    histo[2][((argb >> 8) & 0xff) as usize] = 0;
+                    histo[3][(argb & 0xff) as usize] = 0;
+                }
+            }
+        }
+        0xe => {
+            for dy in 0..rh {
+                let row = &buf[(ry0 + dy) * stride + rx0..][..rw];
+                for &argb in row {
+                    histo[1][((argb >> 16) & 0xff) as usize] = 0;
+                    histo[2][((argb >> 8) & 0xff) as usize] = 0;
+                    histo[3][(argb & 0xff) as usize] = 0;
+                }
+            }
+        }
+        _ => {
+            for plane in 0..4 {
+                if (diff_mask >> plane) & 1 != 0 {
+                    let h = &mut histo[plane];
+                    let shift = (3 - plane) * 8;
+                    for dy in 0..rh {
+                        let row = &buf[(ry0 + dy) * stride + rx0..][..rw];
+                        for &argb in row {
+                            h[((argb >> shift) & 0xff) as usize] = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
-    -div_round(bits as i64, 10)
 }
 
 /// Update active channel histograms from a slice of ARGB residuals (libwebp 56804941c).
@@ -2287,13 +2623,13 @@ fn prediction_cost_spatial_histogram(
     left_mode: u8,
     above_mode: u8,
     diff_mask: u8,
+    sum_slog2: u64,
 ) -> i64 {
     let mut retval: i64 = 0;
     for i in 0..4 {
         if (diff_mask >> i) & 1 != 0 {
-            const K_EXP_VALUE: u64 = 94;
-            retval += prediction_cost_bias(&tile[i], 1, K_EXP_VALUE);
-            retval += accumulated[i].combined_entropy(&tile[i]) as i64;
+            retval += prediction_cost_bias_const(&tile[i], 1, &SPATIAL_BIAS_WEIGHTS);
+            retval += accumulated[i].combined_entropy_with_sum(&tile[i], sum_slog2) as i64;
         }
     }
     if mode == left_mode {
@@ -2306,9 +2642,13 @@ fn prediction_cost_spatial_histogram(
 }
 
 /// Cross-color prediction cost (matching libwebp's PredictionCostCrossColor).
-fn prediction_cost_cross_color(accumulated: &AccumulatedHisto, counts: &[u32; 256]) -> i64 {
-    const K_EXP_VALUE: u64 = 240;
-    accumulated.combined_entropy(counts) as i64 + prediction_cost_bias(counts, 3, K_EXP_VALUE)
+fn prediction_cost_cross_color(
+    accumulated: &AccumulatedHisto,
+    counts: &[u32; 256],
+    sum_slog2: u64,
+) -> i64 {
+    accumulated.combined_entropy_with_sum(counts, sum_slog2) as i64
+        + prediction_cost_bias_const(counts, 3, &CROSS_COLOR_BIAS_WEIGHTS)
 }
 
 /// Collect histogram of transformed red values for a tile.
@@ -2613,6 +2953,7 @@ fn get_prediction_cost_red(
     prev_y: &CrossColorMultipliers,
     green_to_red: u8,
     accumulated_red_histo: &AccumulatedHisto,
+    sum_slog2: u64,
 ) -> i64 {
     let mut histo = [0u32; 256];
     collect_color_red_transforms(
@@ -2625,7 +2966,7 @@ fn get_prediction_cost_red(
         green_to_red,
         &mut histo,
     );
-    let mut cur_diff = prediction_cost_cross_color(accumulated_red_histo, &histo);
+    let mut cur_diff = prediction_cost_cross_color(accumulated_red_histo, &histo, sum_slog2);
     if green_to_red == prev_x.green_to_red {
         cur_diff -= 3i64 << LOG_2_PRECISION_BITS;
     }
@@ -2639,6 +2980,7 @@ fn get_prediction_cost_red(
 }
 
 /// Cost of green_to_blue + red_to_blue transform on a tile (matching libwebp).
+#[allow(clippy::too_many_arguments)]
 fn get_prediction_cost_blue(
     argb: &[u32],
     width: usize,
@@ -2651,6 +2993,7 @@ fn get_prediction_cost_blue(
     green_to_blue: u8,
     red_to_blue: u8,
     accumulated_blue_histo: &AccumulatedHisto,
+    sum_slog2: u64,
 ) -> i64 {
     let mut histo = [0u32; 256];
     collect_color_blue_transforms(
@@ -2664,7 +3007,7 @@ fn get_prediction_cost_blue(
         red_to_blue,
         &mut histo,
     );
-    let mut cur_diff = prediction_cost_cross_color(accumulated_blue_histo, &histo);
+    let mut cur_diff = prediction_cost_cross_color(accumulated_blue_histo, &histo, sum_slog2);
     if green_to_blue == prev_x.green_to_blue {
         cur_diff -= 3i64 << LOG_2_PRECISION_BITS;
     }
@@ -2700,6 +3043,8 @@ fn get_best_green_to_red(
     accumulated_red_histo: &AccumulatedHisto,
 ) -> u8 {
     let max_iters = 4 + ((7 * quality as i32) >> 8); // range [4..6]
+    let tile_len = ((end_x - start_x) * (end_y - start_y)) as u32;
+    let sum_slog2 = fast_slog2(tile_len) + fast_slog2(tile_len + accumulated_red_histo.sum);
     let mut green_to_red_best: i32 = 0;
     let mut best_diff = get_prediction_cost_red(
         argb,
@@ -2712,6 +3057,7 @@ fn get_best_green_to_red(
         prev_y,
         0,
         accumulated_red_histo,
+        sum_slog2,
     );
 
     for iter in 0..max_iters {
@@ -2729,6 +3075,7 @@ fn get_best_green_to_red(
                 prev_y,
                 green_to_red_cur as u8,
                 accumulated_red_histo,
+                sum_slog2,
             );
             if cur_diff < best_diff {
                 best_diff = cur_diff;
@@ -2772,6 +3119,8 @@ fn get_best_green_red_to_blue(
     } else {
         4
     };
+    let tile_len = ((end_x - start_x) * (end_y - start_y)) as u32;
+    let sum_slog2 = fast_slog2(tile_len) + fast_slog2(tile_len + accumulated_blue_histo.sum);
 
     let mut green_to_blue_best: i32 = 0;
     let mut red_to_blue_best: i32 = 0;
@@ -2790,6 +3139,7 @@ fn get_best_green_red_to_blue(
         0,
         0,
         accumulated_blue_histo,
+        sum_slog2,
     );
 
     for iter in 0..iters {
@@ -2813,6 +3163,7 @@ fn get_best_green_red_to_blue(
                 green_to_blue_cur as u8,
                 red_to_blue_cur as u8,
                 accumulated_blue_histo,
+                sum_slog2,
             );
             if cur_diff < best_diff {
                 best_diff = cur_diff;
@@ -3830,6 +4181,48 @@ mod tests {
             let mut got = pixels;
             apply_select_residuals(&mut got, w, h, &enough::Unstoppable).unwrap();
             assert_eq!(got, expected, "apply_select_residuals mismatch for {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn test_prediction_cost_bias_const_exact() {
+        fn ref_div_round(a: i64, b: i64) -> i64 {
+            if (a < 0) == (b < 0) {
+                (a + b / 2) / b
+            } else {
+                (a - b / 2) / b
+            }
+        }
+        fn ref_bias(counts: &[u32; 256], weight_0: u64, mut exp_val: u64) -> i64 {
+            let mut bits = (weight_0 * counts[0] as u64) << LOG_2_PRECISION_BITS;
+            exp_val <<= LOG_2_PRECISION_BITS;
+            for i in 1..16 {
+                bits += ref_div_round(
+                    (exp_val * (counts[i] as u64 + counts[256 - i] as u64)) as i64,
+                    100,
+                ) as u64;
+                exp_val = ref_div_round((6 * exp_val) as i64, 10) as u64;
+            }
+            -ref_div_round(bits as i64, 10)
+        }
+
+        let mut seed = 0xfeed_faceu32;
+        for _ in 0..32 {
+            let mut counts = [0u32; 256];
+            for slot in &mut counts {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if (seed >> 28) == 0 {
+                    *slot = (seed >> 16) & 0x3ff;
+                }
+            }
+            assert_eq!(
+                prediction_cost_bias_const(&counts, 1, &SPATIAL_BIAS_WEIGHTS),
+                ref_bias(&counts, 1, 94)
+            );
+            assert_eq!(
+                prediction_cost_bias_const(&counts, 3, &CROSS_COLOR_BIAS_WEIGHTS),
+                ref_bias(&counts, 3, 240)
+            );
         }
     }
 }
