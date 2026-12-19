@@ -199,9 +199,7 @@ pub(super) fn backward_references_lz77(
                 refs.push(PixOrCopy::copy(chosen_len as u16, offset as u32));
                 // Update color cache with copied pixels
                 if let Some(ref mut c) = cache {
-                    for k in 0..chosen_len {
-                        c.insert(argb[i + k]);
-                    }
+                    c.insert_slice(&argb[i..i + chosen_len]);
                 }
                 i += chosen_len;
             }
@@ -274,9 +272,7 @@ pub(super) fn backward_references_rle(
                 // Use previous row (distance=xsize)
                 refs.push(PixOrCopy::copy(prev_row_len as u16, xsize as u32));
                 if let Some(ref mut c) = cache {
-                    for k in 0..prev_row_len {
-                        c.insert(argb[i + k]);
-                    }
+                    c.insert_slice(&argb[i..i + prev_row_len]);
                 }
                 i += prev_row_len;
             } else {
@@ -637,9 +633,7 @@ pub(super) fn apply_cache_to_refs(
             }
             PixOrCopy::Copy { len, .. } => {
                 let len = *len as usize;
-                for k in 0..len {
-                    cache.insert(argb[pixel_index + k]);
-                }
+                cache.insert_slice(&argb[pixel_index..pixel_index + len]);
                 pixel_index += len;
             }
         }

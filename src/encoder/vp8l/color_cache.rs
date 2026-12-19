@@ -58,6 +58,20 @@ impl ColorCache {
         self.colors[idx] = argb;
     }
 
+    /// Insert a contiguous range of pixels into the cache (libwebp 03816d47c).
+    /// Hoists `colors` and `hash_shift` into locals and masks with `len - 1`
+    /// (colors.len() == 1 << bits) so the inner loop has no bounds checks.
+    #[inline]
+    pub fn insert_slice(&mut self, pixels: &[u32]) {
+        let colors = self.colors.as_mut_slice();
+        let mask = colors.len() - 1;
+        let hash_shift = self.hash_shift;
+        for &argb in pixels {
+            let idx = (COLOR_CACHE_MULT.wrapping_mul(argb) >> hash_shift) as usize;
+            colors[idx & mask] = argb;
+        }
+    }
+
     /// Check if a color is in the cache and return its index.
     /// Returns `None` if not found.
     #[inline]

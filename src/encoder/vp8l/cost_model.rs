@@ -706,9 +706,7 @@ pub fn trace_backwards_optimize(
             let offset = hash_chain.offset(i);
             refs.push(PixOrCopy::copy(step as u16, offset as u32));
             if let Some(ref mut c) = emit_cache {
-                for k in 0..step {
-                    c.insert(argb[i + k]);
-                }
+                c.insert_slice(&argb[i..i + step]);
             }
             i += step;
         }

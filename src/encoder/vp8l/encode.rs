@@ -390,7 +390,10 @@ enum EntropyMode {
 
 struct AnalyzeResult {
     mode: EntropyMode,
+    /// True if raw input image has R == 0 && B == 0 on every pixel (libwebp b5a422670).
     red_and_blue_always_zero: bool,
+    /// True if the chosen entropy mode's transformed R & B channels are always zero.
+    red_and_blue_transformed_always_zero: bool,
 }
 
 /// Transform combination to try during multi-config encoding.
@@ -450,13 +453,19 @@ fn generate_crunch_configs(
     // Method 6, quality 100: brute-force all viable modes
     if method >= 6 && quality >= 100 {
         let mut configs = Vec::with_capacity(8);
-        // All 4 non-palette modes
+        // All 4 non-palette modes, skipping SubtractGreen variants when input
+        // R & B are already identically zero (libwebp b5a422670).
         for &mode in &[
             CrunchMode::Direct,
             CrunchMode::Spatial,
             CrunchMode::SubGreen,
             CrunchMode::SpatialSubGreen,
         ] {
+            if matches!(mode, CrunchMode::SubGreen | CrunchMode::SpatialSubGreen)
+                && analysis.red_and_blue_always_zero
+            {
+                continue;
+            }
             configs.push(CrunchConfig {
                 mode,
                 palette_sorting: default_sorting,
@@ -519,9 +528,11 @@ fn analyze_entropy(
 ) -> AnalyzeResult {
     // Short-circuit for small palettes (always win due to pixel packing)
     if use_palette && palette_size <= 16 {
+        let rb_zero = argb.iter().all(|&p| (p & 0x00ff_00ff) == 0);
         return AnalyzeResult {
             mode: EntropyMode::Palette,
-            red_and_blue_always_zero: true,
+            red_and_blue_always_zero: rb_zero,
+            red_and_blue_transformed_always_zero: true,
         };
     }
 
@@ -662,6 +673,12 @@ fn analyze_entropy(
         _ => unreachable!(),
     };
 
+    // Every skipped pixel above equals an earlier pixel (pix_prev or
+    // prev_row[x]), so argb[0] together with HISTO_RED and HISTO_BLUE cover
+    // all distinct colors in the image (libwebp b5a422670).
+    let red_and_blue_always_zero = (argb[0] & 0x00ff_00ff) == 0
+        && (1..NUM_BUCKETS).all(|i| (histo[HISTO_RED][i] | histo[HISTO_BLUE][i]) == 0);
+
     // Check if red and blue are always zero in the chosen mode's histograms
     let (red_histo_idx, blue_histo_idx) = match best_idx {
         0 => (HISTO_RED, HISTO_BLUE),
@@ -672,12 +689,13 @@ fn analyze_entropy(
         _ => unreachable!(),
     };
 
-    let red_and_blue_always_zero =
+    let red_and_blue_transformed_always_zero =
         (1..NUM_BUCKETS).all(|i| (histo[red_histo_idx][i] | histo[blue_histo_idx][i]) == 0);
 
     AnalyzeResult {
         mode,
         red_and_blue_always_zero,
+        red_and_blue_transformed_always_zero,
     }
 }
 
@@ -713,7 +731,7 @@ pub(crate) fn encode_argb(
     // EncoderAnalyze comments "AnalyzeEntropy is somewhat slow" and hardwires
     // the single config: palette when available, else SubtractGreen+Predictor,
     // with the cheap (sorted/lexicographic) palette order.
-    let (configs, red_and_blue_always_zero) = if config.quality.method == 0 {
+    let (configs, red_and_blue_transformed_always_zero) = if config.quality.method == 0 {
         // rb_zero is unused at m0: low_effort forces cross-color off anyway
         // (libwebp leaves the flag unset on this path).
         (
@@ -775,7 +793,7 @@ pub(crate) fn encode_argb(
                 config.quality.method,
                 u8::from(palette_candidate),
                 analysis.mode,
-                u8::from(analysis.red_and_blue_always_zero),
+                u8::from(analysis.red_and_blue_transformed_always_zero),
                 configs.len(),
             );
             for (i, c) in configs.iter().enumerate() {
@@ -786,7 +804,7 @@ pub(crate) fn encode_argb(
                 );
             }
         }
-        (configs, analysis.red_and_blue_always_zero)
+        (configs, analysis.red_and_blue_transformed_always_zero)
     };
 
     progress
@@ -803,18 +821,50 @@ pub(crate) fn encode_argb(
             has_alpha,
             config,
             &configs[0],
-            red_and_blue_always_zero,
+            red_and_blue_transformed_always_zero,
+            None,
             &stop,
             &sub,
         )
     } else {
-        // Multi-config: clone original pixels, try each config, keep smallest
+        // Multi-config: clone original pixels, try each config, keep smallest.
+        // Track tested palettes per CrunchMode to skip duplicate sorted
+        // palettes without re-encoding (libwebp 59070caec).
         let original = argb.to_vec();
         let mut best_output: Option<Vec<u8>> = None;
         let total_configs = configs.len();
+        let mut tested_palettes: Vec<Vec<u32>> = Vec::new();
+        let mut last_palette_mode: Option<CrunchMode> = None;
 
         for (idx, crunch_config) in configs.iter().enumerate() {
             stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+            let prebuilt_palette = if matches!(
+                crunch_config.mode,
+                CrunchMode::Palette | CrunchMode::PaletteAndSpatial
+            ) {
+                if last_palette_mode != Some(crunch_config.mode) {
+                    tested_palettes.clear();
+                    last_palette_mode = Some(crunch_config.mode);
+                }
+                let minimize_delta =
+                    matches!(crunch_config.palette_sorting, PaletteSorting::MinimizeDelta);
+                let pt = ColorIndexTransform::try_build_with_sorting_with_stop(
+                    &original,
+                    minimize_delta,
+                    &stop,
+                )
+                .map_err(|e| at!(EncodeError::from(e)))?;
+                if let Some(ref p) = pt {
+                    if tested_palettes.iter().any(|prev| prev == &p.palette) {
+                        continue;
+                    }
+                    tested_palettes.push(p.palette.clone());
+                }
+                pt
+            } else {
+                None
+            };
+
             argb.copy_from_slice(&original);
             let start = 5u8 + ((idx * 94) / total_configs) as u8;
             let end = (5u8 + (((idx + 1) * 94) / total_configs) as u8).min(99);
@@ -826,7 +876,8 @@ pub(crate) fn encode_argb(
                 has_alpha,
                 config,
                 crunch_config,
-                red_and_blue_always_zero,
+                red_and_blue_transformed_always_zero,
+                prebuilt_palette,
                 &stop,
                 &sub,
             ) {
@@ -876,6 +927,7 @@ fn encode_argb_single_config(
     config: &Vp8lConfig,
     crunch: &CrunchConfig,
     red_and_blue_always_zero: bool,
+    prebuilt_palette: Option<ColorIndexTransform>,
     stop: &dyn enough::Stop,
     progress: &dyn EncodeProgress,
 ) -> EncodeResult<Vec<u8>> {
@@ -929,11 +981,15 @@ fn encode_argb_single_config(
         && !red_and_blue_always_zero
         && !matches!(crunch.mode, CrunchMode::PaletteAndSpatial);
 
-    // Build palette transform if needed
+    // Build palette transform if needed (reusing prebuilt palette from crunch dedup)
     let minimize_delta = matches!(crunch.palette_sorting, PaletteSorting::MinimizeDelta);
     let palette_transform = if use_palette {
-        ColorIndexTransform::try_build_with_sorting_with_stop(argb, minimize_delta, &stop)
-            .map_err(|e| at!(EncodeError::from(e)))?
+        if prebuilt_palette.is_some() {
+            prebuilt_palette
+        } else {
+            ColorIndexTransform::try_build_with_sorting_with_stop(argb, minimize_delta, &stop)
+                .map_err(|e| at!(EncodeError::from(e)))?
+        }
     } else {
         None
     };
@@ -1691,16 +1747,12 @@ fn encode_image_data(
                 }
 
                 if let Some(ref mut cache) = color_cache {
-                    for k in 0..len as usize {
-                        cache.insert(enc_argb[argb_idx + k]);
-                    }
+                    cache.insert_slice(&enc_argb[argb_idx..argb_idx + len as usize]);
                 }
-                for _ in 0..len {
-                    x += 1;
-                    if x >= enc_width {
-                        x = 0;
-                        y += 1;
-                    }
+                x += len as usize;
+                while x >= enc_width {
+                    x -= enc_width;
+                    y += 1;
                 }
                 argb_idx += len as usize;
             }
@@ -2345,6 +2397,7 @@ mod tests {
         let analysis = AnalyzeResult {
             mode: EntropyMode::SpatialSubGreen,
             red_and_blue_always_zero: false,
+            red_and_blue_transformed_always_zero: false,
         };
         let configs = generate_crunch_configs(&analysis, false, 4, 75);
         assert_eq!(configs.len(), 1);
@@ -2357,6 +2410,7 @@ mod tests {
         let analysis = AnalyzeResult {
             mode: EntropyMode::Palette,
             red_and_blue_always_zero: true,
+            red_and_blue_transformed_always_zero: true,
         };
         let configs = generate_crunch_configs(&analysis, true, 5, 75);
         assert_eq!(configs.len(), 2);
@@ -2370,6 +2424,7 @@ mod tests {
         let analysis = AnalyzeResult {
             mode: EntropyMode::Spatial,
             red_and_blue_always_zero: false,
+            red_and_blue_transformed_always_zero: false,
         };
         let configs = generate_crunch_configs(&analysis, false, 5, 75);
         assert_eq!(configs.len(), 1);
@@ -2381,6 +2436,7 @@ mod tests {
         let analysis = AnalyzeResult {
             mode: EntropyMode::Direct,
             red_and_blue_always_zero: false,
+            red_and_blue_transformed_always_zero: false,
         };
         let configs = generate_crunch_configs(&analysis, true, 6, 100);
         assert_eq!(configs.len(), 8);
@@ -2392,6 +2448,7 @@ mod tests {
         let analysis = AnalyzeResult {
             mode: EntropyMode::Direct,
             red_and_blue_always_zero: false,
+            red_and_blue_transformed_always_zero: false,
         };
         let configs = generate_crunch_configs(&analysis, false, 6, 100);
         assert_eq!(configs.len(), 4);
@@ -2477,6 +2534,7 @@ mod tests {
             &config,
             &crunch,
             false,
+            None,
             &enough::Unstoppable,
             &NoProgress,
         );
@@ -2521,6 +2579,7 @@ mod tests {
             &config,
             &crunch_md,
             false,
+            None,
             &enough::Unstoppable,
             &NoProgress,
         )
@@ -2539,6 +2598,7 @@ mod tests {
             &config,
             &crunch_lex,
             false,
+            None,
             &enough::Unstoppable,
             &NoProgress,
         )
@@ -2547,6 +2607,22 @@ mod tests {
         // Both should be valid VP8L
         assert_eq!(result_md[0], 0x2f);
         assert_eq!(result_lex[0], 0x2f);
+    }
+
+    #[test]
+    fn test_skip_subgreen_when_rb_zero() {
+        let analysis = AnalyzeResult {
+            mode: EntropyMode::Direct,
+            red_and_blue_always_zero: true,
+            red_and_blue_transformed_always_zero: true,
+        };
+        let configs = generate_crunch_configs(&analysis, false, 6, 100);
+        assert_eq!(configs.len(), 2);
+        assert!(
+            configs
+                .iter()
+                .all(|c| !matches!(c.mode, CrunchMode::SubGreen | CrunchMode::SpatialSubGreen))
+        );
     }
 }
 
