@@ -12,6 +12,8 @@ use archmage::prelude::*;
 
 use super::encode::{MAX_TRANSFORM_BITS, optimize_sampling};
 
+#[cfg(target_arch = "aarch64")]
+use archmage::intrinsics::aarch64 as simd_mem;
 #[cfg(target_arch = "x86")]
 use archmage::intrinsics::x86 as simd_mem;
 #[cfg(target_arch = "x86_64")]
@@ -469,18 +471,21 @@ pub(crate) fn apply_predictor_transform_with_stop(
     }
 
     let min_bits = min_bits.min(max_bits);
+    let (diff_mask, min_mode) = get_plane_diff_mask(pixels, max_quantization);
     let mut best: Option<(Vec<u32>, u8, u64)> = None;
     for bits in min_bits..=max_bits {
         stop.check()?;
         let (modes, accumulated, usage) =
-            select_predictor_modes(pixels, width, height, bits, &stop)?;
+            select_predictor_modes(pixels, width, height, bits, min_mode, diff_mask, &stop)?;
         if min_bits == max_bits {
             best = Some((modes, bits, 0));
             break;
         }
         let mut cost = shannon_entropy(&usage);
-        for plane in accumulated.iter() {
-            cost += shannon_entropy(plane);
+        for (plane_idx, plane) in accumulated.iter().enumerate() {
+            if (diff_mask >> plane_idx) & 1 != 0 {
+                cost += shannon_entropy(plane);
+            }
         }
         if best.as_ref().is_none_or(|b| cost < b.2) {
             best = Some((modes, bits, cost));
@@ -517,11 +522,55 @@ pub(crate) fn apply_predictor_transform_with_stop(
 /// histograms, per-mode usage counts.
 type ModeSelection = (Vec<u32>, Box<[[u32; 256]; 4]>, [u32; 14]);
 
+/// Returns `(diff_mask, min_mode)` for skipping constant planes during spatial
+/// predictor selection (libwebp 56804941c / 5d6ea6f89).
+///
+/// Bit `p` of `diff_mask` (0 = Alpha, 1 = Red, 2 = Green, 3 = Blue) is 1 iff
+/// plane `p` varies across the image. `min_mode` is 1 when a constant plane
+/// differs from `ARGB_BLACK` (`0xff000000`), skipping mode 0 so it cannot
+/// pollute that constant plane with non-zero residuals.
+fn get_plane_diff_mask(pixels: &[u32], max_quantization: u32) -> (u8, usize) {
+    if max_quantization > 1 || pixels.is_empty() {
+        return (0xf, 0);
+    }
+    let first = pixels[0];
+    let mut has_diff = 0u32;
+    for &p in &pixels[1..] {
+        has_diff |= p ^ first;
+    }
+    let mut diff_mask = 0u8;
+    if (has_diff & 0xff00_0000) != 0 {
+        diff_mask |= 1;
+    }
+    if (has_diff & 0x00ff_0000) != 0 {
+        diff_mask |= 2;
+    }
+    if (has_diff & 0x0000_ff00) != 0 {
+        diff_mask |= 4;
+    }
+    if (has_diff & 0x0000_00ff) != 0 {
+        diff_mask |= 8;
+    }
+    let mut min_mode = 0usize;
+    const ARGB_BLACK: u32 = 0xff00_0000;
+    for plane in 0..4 {
+        if ((diff_mask >> plane) & 1) == 0 {
+            let mask = 0xff00_0000u32 >> (8 * plane);
+            if (first & mask) != (ARGB_BLACK & mask) {
+                min_mode = 1;
+            }
+        }
+    }
+    (diff_mask, min_mode)
+}
+
 fn select_predictor_modes(
     pixels: &[u32],
     width: usize,
     height: usize,
     size_bits: u8,
+    min_mode: usize,
+    diff_mask: u8,
     stop: &dyn enough::Stop,
 ) -> Result<ModeSelection, enough::StopReason> {
     // may_stop collapses Unstoppable: checks below are a None-test.
@@ -567,6 +616,8 @@ fn select_predictor_modes(
                 &mut accumulated,
                 left_mode,
                 above_mode,
+                min_mode,
+                diff_mask,
                 &mut tile_histo,
                 &mut scratch,
                 &mut best_scratch,
@@ -813,6 +864,8 @@ fn choose_best_predictor(
     accumulated: &mut [[u32; 256]; 4],
     left_mode: u8,
     above_mode: u8,
+    min_mode: usize,
+    diff_mask: u8,
     tile_histo: &mut [[u32; 256]; 4],
     scratch: &mut Vec<u32>,
     best_scratch: &mut Vec<u32>,
@@ -822,10 +875,11 @@ fn choose_best_predictor(
     let x_end = (x_start + block_size).min(width);
     let y_end = (y_start + block_size).min(height);
 
-    let mut best_mode = PredictorMode::Black;
+    let all_modes = PredictorMode::all();
+    let mut best_mode = all_modes[min_mode];
     let mut best_cost = i64::MAX;
 
-    for mode in PredictorMode::all() {
+    for &mode in &all_modes[min_mode..] {
         scratch.clear();
         for y in y_start..y_end {
             for x in x_start..x_end {
@@ -853,11 +907,11 @@ fn choose_best_predictor(
                     };
                     predict(mode, left, top, top_left, top_right)
                 };
-                let res = residual(pixel, pred);
-                update_histo(tile_histo, res);
-                scratch.push(res);
+                scratch.push(residual(pixel, pred));
             }
         }
+
+        update_histo_slice(tile_histo, scratch, diff_mask);
 
         let cost = prediction_cost_spatial_histogram(
             accumulated,
@@ -865,15 +919,11 @@ fn choose_best_predictor(
             mode as u8,
             left_mode,
             above_mode,
+            diff_mask,
         );
 
-        // Re-zero exactly the touched entries before the next mode.
-        for &res in scratch.iter() {
-            tile_histo[0][(res >> 24) as usize] = 0;
-            tile_histo[1][((res >> 16) & 0xff) as usize] = 0;
-            tile_histo[2][((res >> 8) & 0xff) as usize] = 0;
-            tile_histo[3][(res & 0xff) as usize] = 0;
-        }
+        // Re-zero exactly the touched entries on active planes before the next mode.
+        clear_histo_slice(tile_histo, scratch, diff_mask);
 
         if cost < best_cost {
             best_cost = cost;
@@ -882,13 +932,8 @@ fn choose_best_predictor(
         }
     }
 
-    // Update accumulated histogram with the best mode's residuals.
-    for &res in best_scratch.iter() {
-        accumulated[0][(res >> 24) as usize] += 1;
-        accumulated[1][((res >> 16) & 0xff) as usize] += 1;
-        accumulated[2][((res >> 8) & 0xff) as usize] += 1;
-        accumulated[3][(res & 0xff) as usize] += 1;
-    }
+    // Update accumulated histogram with the best mode's residuals on active planes.
+    update_histo_slice(accumulated, best_scratch, diff_mask);
 
     best_mode
 }
@@ -929,8 +974,45 @@ fn fast_slog2(v: u32) -> u64 {
 fn combined_shannon_entropy(x: &[u32; 256], y: &[u32; 256]) -> u64 {
     incant!(
         combined_shannon_entropy_impl(x, y),
-        [v1, neon, wasm128, scalar]
+        [v3, v1, neon, wasm128, scalar]
     )
+}
+
+/// AVX2 combined Shannon entropy: 8-wide zero-skipping with `vcmpeqd` + `vmovmskps`.
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn combined_shannon_entropy_impl_v3(_token: X64V3Token, x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    let mut retval: u64 = 0;
+    let mut sum_x: u32 = 0;
+    let mut sum_xy: u32 = 0;
+    let zero = _mm256_setzero_si256();
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = simd_mem::_mm256_loadu_si256(x[i..].first_chunk::<8>().unwrap());
+        let y0 = simd_mem::_mm256_loadu_si256(y[i..].first_chunk::<8>().unwrap());
+        let mx =
+            (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(x0, zero))) as u32) ^ 0xff;
+        let mut my =
+            ((_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(y0, zero))) as u32) ^ 0xff)
+                | mx;
+
+        while my != 0 {
+            let j = my.trailing_zeros() as usize;
+            let xv = x[i + j];
+            if (mx >> j) & 1 != 0 {
+                sum_x += xv;
+                retval += fast_slog2(xv);
+            }
+            let xy = xv + y[i + j];
+            sum_xy += xy;
+            retval += fast_slog2(xy);
+            my &= my - 1;
+        }
+        i += 8;
+    }
+
+    fast_slog2(sum_x) + fast_slog2(sum_xy) - retval
 }
 
 /// Entry point for SSE2 combined Shannon entropy (adds #[target_feature]).
@@ -940,14 +1022,78 @@ fn combined_shannon_entropy_impl_v1(_token: X64V1Token, x: &[u32; 256], y: &[u32
     combined_shannon_entropy_sse2(_token, x, y)
 }
 
+/// NEON combined Shannon entropy (libwebp 3b275be20 + b7866f6ab):
+/// skips all-zero 16-bin blocks, all-zero 4-lane quads, and individual zero
+/// lanes without movemask overhead.
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn combined_shannon_entropy_impl_neon(_token: NeonToken, x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    let mut retval: u64 = 0;
+    let mut sum_x_v = vdupq_n_u32(0);
+    let mut sum_y_v = vdupq_n_u32(0);
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = simd_mem::vld1q_u32(x[i..].first_chunk::<4>().unwrap());
+        let x1 = simd_mem::vld1q_u32(x[i + 4..].first_chunk::<4>().unwrap());
+        let x2 = simd_mem::vld1q_u32(x[i + 8..].first_chunk::<4>().unwrap());
+        let x3 = simd_mem::vld1q_u32(x[i + 12..].first_chunk::<4>().unwrap());
+        let y0 = simd_mem::vld1q_u32(y[i..].first_chunk::<4>().unwrap());
+        let y1 = simd_mem::vld1q_u32(y[i + 4..].first_chunk::<4>().unwrap());
+        let y2 = simd_mem::vld1q_u32(y[i + 8..].first_chunk::<4>().unwrap());
+        let y3 = simd_mem::vld1q_u32(y[i + 12..].first_chunk::<4>().unwrap());
+
+        sum_x_v = vaddq_u32(sum_x_v, vaddq_u32(vaddq_u32(x0, x1), vaddq_u32(x2, x3)));
+        sum_y_v = vaddq_u32(sum_y_v, vaddq_u32(vaddq_u32(y0, y1), vaddq_u32(y2, y3)));
+
+        let or_x = vorrq_u32(vorrq_u32(x0, x1), vorrq_u32(x2, x3));
+        let or_y = vorrq_u32(vorrq_u32(y0, y1), vorrq_u32(y2, y3));
+        let or_xy = vorrq_u32(or_x, or_y);
+        let or2 = vorr_u32(vget_low_u32(or_xy), vget_high_u32(or_xy));
+        if (vget_lane_u32::<0>(or2) | vget_lane_u32::<1>(or2)) != 0 {
+            for (xq, yq) in [(x0, y0), (x1, y1), (x2, y2), (x3, y3)] {
+                let qor = vorrq_u32(xq, yq);
+                let qor2 = vorr_u32(vget_low_u32(qor), vget_high_u32(qor));
+                if (vget_lane_u32::<0>(qor2) | vget_lane_u32::<1>(qor2)) != 0 {
+                    let xy = vaddq_u32(xq, yq);
+                    let x_lanes = [
+                        vgetq_lane_u32::<0>(xq),
+                        vgetq_lane_u32::<1>(xq),
+                        vgetq_lane_u32::<2>(xq),
+                        vgetq_lane_u32::<3>(xq),
+                    ];
+                    let xy_lanes = [
+                        vgetq_lane_u32::<0>(xy),
+                        vgetq_lane_u32::<1>(xy),
+                        vgetq_lane_u32::<2>(xy),
+                        vgetq_lane_u32::<3>(xy),
+                    ];
+                    for k in 0..4 {
+                        let xv = x_lanes[k];
+                        let xyv = xy_lanes[k];
+                        if (xv | xyv) != 0 {
+                            if xv != 0 {
+                                retval += fast_slog2(xv);
+                            }
+                            retval += fast_slog2(xyv);
+                        }
+                    }
+                }
+            }
+        }
+        i += 16;
+    }
+
+    let sum_x = vaddvq_u32(sum_x_v);
+    let sum_xy = sum_x + vaddvq_u32(sum_y_v);
+    fast_slog2(sum_x) + fast_slog2(sum_xy) - retval
+}
+
 /// Generic SIMD combined Shannon entropy using magetypes u32x4 zero-detection.
 ///
 /// Loads 16 u32 values at a time (4 × u32x4), creates a bitmask of nonzero
 /// positions via `simd_ne` + `bitmask()`, then iterates only nonzero entries.
-/// Same algorithm as the SSE2 path but using portable magetypes ops.
-/// On scalar, u32x4 degrades to 4 individual comparisons — still correct
-/// and better than the naive per-element loop for sparse histograms.
-#[magetypes(neon, wasm128, scalar)]
+#[magetypes(wasm128, scalar)]
 #[inline(always)]
 fn combined_shannon_entropy_impl(token: Token, x: &[u32; 256], y: &[u32; 256]) -> u64 {
     use magetypes::simd::generic::u32x4 as GenericU32x4;
@@ -1099,30 +1245,70 @@ fn prediction_cost_bias(counts: &[u32; 256], weight_0: u64, mut exp_val: u64) ->
     -div_round(bits as i64, 10)
 }
 
-/// Update a 4-channel residual histogram with an ARGB residual value.
+/// Update active channel histograms from a slice of ARGB residuals (libwebp 56804941c).
 /// Layout: [alpha_0..255, red_0..255, green_0..255, blue_0..255].
-#[inline(always)]
-fn update_histo(histo: &mut [[u32; 256]; 4], argb: u32) {
-    histo[0][(argb >> 24) as usize] += 1;
-    histo[1][((argb >> 16) & 0xff) as usize] += 1;
-    histo[2][((argb >> 8) & 0xff) as usize] += 1;
-    histo[3][(argb & 0xff) as usize] += 1;
+#[inline]
+fn update_histo_slice(histo: &mut [[u32; 256]; 4], residuals: &[u32], diff_mask: u8) {
+    if diff_mask == 0xf {
+        for &argb in residuals {
+            histo[0][(argb >> 24) as usize] += 1;
+            histo[1][((argb >> 16) & 0xff) as usize] += 1;
+            histo[2][((argb >> 8) & 0xff) as usize] += 1;
+            histo[3][(argb & 0xff) as usize] += 1;
+        }
+    } else {
+        for plane in 0..4 {
+            if (diff_mask >> plane) & 1 != 0 {
+                let h = &mut histo[plane];
+                let shift = (3 - plane) * 8;
+                for &argb in residuals {
+                    h[((argb >> shift) & 0xff) as usize] += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Re-zero touched entries on active planes only.
+#[inline]
+fn clear_histo_slice(histo: &mut [[u32; 256]; 4], residuals: &[u32], diff_mask: u8) {
+    if diff_mask == 0xf {
+        for &argb in residuals {
+            histo[0][(argb >> 24) as usize] = 0;
+            histo[1][((argb >> 16) & 0xff) as usize] = 0;
+            histo[2][((argb >> 8) & 0xff) as usize] = 0;
+            histo[3][(argb & 0xff) as usize] = 0;
+        }
+    } else {
+        for plane in 0..4 {
+            if (diff_mask >> plane) & 1 != 0 {
+                let h = &mut histo[plane];
+                let shift = (3 - plane) * 8;
+                for &argb in residuals {
+                    h[((argb >> shift) & 0xff) as usize] = 0;
+                }
+            }
+        }
+    }
 }
 
 /// Score a predictor mode using entropy + bias + spatial coherence.
-/// Matching libwebp's PredictionCostSpatialHistogram.
+/// Matching libwebp's PredictionCostSpatialHistogram (56804941c).
 fn prediction_cost_spatial_histogram(
     accumulated: &[[u32; 256]; 4],
     tile: &[[u32; 256]; 4],
     mode: u8,
     left_mode: u8,
     above_mode: u8,
+    diff_mask: u8,
 ) -> i64 {
     let mut retval: i64 = 0;
     for i in 0..4 {
-        const K_EXP_VALUE: u64 = 94;
-        retval += prediction_cost_bias(&tile[i], 1, K_EXP_VALUE);
-        retval += combined_shannon_entropy(&tile[i], &accumulated[i]) as i64;
+        if (diff_mask >> i) & 1 != 0 {
+            const K_EXP_VALUE: u64 = 94;
+            retval += prediction_cost_bias(&tile[i], 1, K_EXP_VALUE);
+            retval += combined_shannon_entropy(&tile[i], &accumulated[i]) as i64;
+        }
     }
     if mode == left_mode {
         retval -= SPATIAL_PREDICTOR_BIAS;
@@ -1348,6 +1534,8 @@ fn get_best_green_red_to_blue(
         [1, -1],
         [1, 1],
     ];
+    // Must stay positive and non-increasing: skip_delta below assumes a value
+    // never recurs once a smaller one has been tried, and uses -1 as "none".
     const DELTA_LUT: [i32; 7] = [16, 16, 8, 4, 2, 2, 2];
     let iters = if quality < 25 {
         1
@@ -1359,6 +1547,9 @@ fn get_best_green_red_to_blue(
 
     let mut green_to_blue_best: i32 = 0;
     let mut red_to_blue_best: i32 = 0;
+    // The delta that just found nothing, if any: repeating it would re-probe
+    // the same eight points around the same centre (libwebp c410d1d73).
+    let mut skip_delta: i32 = -1;
     let mut best_diff = get_prediction_cost_blue(
         argb,
         width,
@@ -1375,6 +1566,10 @@ fn get_best_green_red_to_blue(
 
     for iter in 0..iters {
         let delta = DELTA_LUT[iter as usize];
+        if delta == skip_delta {
+            continue;
+        }
+        skip_delta = delta;
         for (axis, offset) in OFFSETS.iter().enumerate() {
             let green_to_blue_cur = offset[0] as i32 * delta + green_to_blue_best;
             let red_to_blue_cur = offset[1] as i32 * delta + red_to_blue_best;
@@ -1395,6 +1590,7 @@ fn get_best_green_red_to_blue(
                 best_diff = cur_diff;
                 green_to_blue_best = green_to_blue_cur;
                 red_to_blue_best = red_to_blue_cur;
+                skip_delta = -1;
             }
             // For low quality, only axis-aligned (first 4 directions)
             if quality < 25 && axis == 3 {

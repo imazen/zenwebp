@@ -284,13 +284,10 @@ fn build_tile_histograms(
             PixOrCopy::Copy { len, dist } => {
                 // Distances are already plane codes
                 histos[tile_idx].add_copy(len, dist);
-
-                for _ in 0..len {
-                    x += 1;
-                    if x >= width {
-                        x = 0;
-                        y += 1;
-                    }
+                x += len as usize;
+                while x >= width {
+                    x -= width;
+                    y += 1;
                 }
             }
         }
@@ -499,31 +496,23 @@ struct ClusterState {
     histos: Vec<Histogram>,
     costs: Vec<HistogramCosts>,
     active: Vec<bool>,
-    mapping: Vec<usize>,
 }
 
 impl ClusterState {
-    fn from_tiles(tile_histos: &[Histogram]) -> Self {
-        let n = tile_histos.len();
-        // libwebp's HistogramCopyAndAnalyze drops completely empty tile
+    fn from_tiles(tile_histos: Vec<Histogram>) -> Self {
+        let costs: Vec<HistogramCosts> = tile_histos.iter().map(compute_histogram_cost).collect();
+        // libwebp's HistogramAnalyzeInPlace drops completely empty tile
         // histograms (tiles fully covered by LZ77 copies that started in an
-        // earlier tile) BEFORE clustering, so image_histo->size, the
-        // entropy-bin ranges, the stochastic phase's iteration/sample counts
-        // and its RNG-driven pair picks all see only the populated tiles.
-        // Keeping them active here made zenwebp cluster a 27%-empty
-        // population on 16px screenshot tiles and end with fewer groups
-        // (#71). The first tile always carries the first token and is kept
-        // regardless, like libwebp's `assert(i > 0)`.
-        let active: Vec<bool> = tile_histos
+        // earlier tile) BEFORE clustering. Tile 0 always carries pixel (0, 0).
+        let active: Vec<bool> = costs
             .iter()
             .enumerate()
-            .map(|(i, h)| i == 0 || !h.is_empty())
+            .map(|(i, c)| i == 0 || c.is_used.iter().any(|&u| u))
             .collect();
         Self {
-            histos: tile_histos.to_vec(),
-            costs: tile_histos.iter().map(compute_histogram_cost).collect(),
+            histos: tile_histos,
+            costs,
             active,
-            mapping: (0..n).collect(),
         }
     }
 
@@ -531,42 +520,32 @@ impl ClusterState {
         self.active.iter().filter(|&&a| a).count()
     }
 
-    fn active_indices(&self) -> Vec<usize> {
-        (0..self.active.len()).filter(|&i| self.active[i]).collect()
+    /// Add `histos[src]` into `histos[dst]` in-place without cloning.
+    #[inline]
+    fn add_histo_in_place(&mut self, dst: usize, src: usize) {
+        debug_assert!(dst != src);
+        if dst < src {
+            let (left, right) = self.histos.split_at_mut(src);
+            left[dst].add(&right[0]);
+        } else {
+            let (left, right) = self.histos.split_at_mut(dst);
+            right[0].add(&left[src]);
+        }
     }
 
     /// Merge histogram `src` into `dst` unconditionally, without evaluating or
-    /// updating costs (libwebp's low-effort HistogramCombineEntropyBin path:
-    /// plain HistogramAdd + remove). Costs of surviving histograms must be
-    /// recomputed after the phase, before anything reads them.
+    /// updating costs (libwebp's low-effort HistogramCombineEntropyBin path).
     fn merge_pair_unconditional(&mut self, dst: usize, src: usize) {
-        debug_assert!(dst != src);
-        let src_histo = self.histos[src].clone();
-        self.histos[dst].add(&src_histo);
+        self.add_histo_in_place(dst, src);
         self.active[src] = false;
-        for m in self.mapping.iter_mut() {
-            if *m == src {
-                *m = dst;
-            }
-        }
     }
 
     /// Merge histogram `src` into `dst`, using the precomputed combined cost.
-    /// Marks `src` inactive and remaps any tile pointing to `src` → `dst`.
-    /// This is the common merge primitive used by all three combining phases.
     fn merge_pair(&mut self, dst: usize, src: usize, combined_cost: u64, per_type: [u64; 5]) {
-        debug_assert!(dst != src);
-        let dst_costs = self.costs[dst].clone();
-        let src_costs = self.costs[src].clone();
-        let src_histo = self.histos[src].clone();
-        self.histos[dst].add(&src_histo);
-        self.costs[dst] = costs_from_merge(combined_cost, per_type, &dst_costs, &src_costs);
+        self.add_histo_in_place(dst, src);
+        self.costs[dst] =
+            costs_from_merge(combined_cost, per_type, &self.costs[dst], &self.costs[src]);
         self.active[src] = false;
-        for m in self.mapping.iter_mut() {
-            if *m == src {
-                *m = dst;
-            }
-        }
     }
 }
 
@@ -1061,82 +1040,142 @@ fn greedy_combine_phase(
     Ok(())
 }
 
-/// Phase 4: For each original tile, search active clusters for the one that
-/// gives the smallest added cost (matching libwebp's HistogramRemap with
-/// progressive threshold tightening).
-fn remap_tiles_to_clusters(
-    state: &mut ClusterState,
-    tile_histos: &[Histogram],
-    active_indices: &[usize],
+/// Phase 4+5 (streaming, libwebp bf6d7ec63): Stream `refs` one tile row at a
+/// time using a single `histo_xsize`-histogram row buffer, assign each tile to
+/// its best cluster in `clusters`, accumulate the final cluster histograms,
+/// and compact out any remap-stranded cluster (#72/#78 invariant).
+#[allow(clippy::too_many_arguments)]
+fn remap_tiles_streaming(
+    refs: &BackwardRefs,
+    width: usize,
+    histo_bits: u8,
+    histo_xsize: usize,
+    histo_ysize: usize,
+    cache_bits: u8,
+    clusters: &[Histogram],
+    cluster_costs: &[HistogramCosts],
     stop: &dyn enough::Stop,
-) -> Result<(), enough::StopReason> {
-    // may_stop collapses Unstoppable: checks below are a None-test.
+) -> Result<(Vec<Histogram>, Vec<u16>), enough::StopReason> {
     let stop = stop.may_stop().then_some(stop);
-    let n = tile_histos.len();
-    if active_indices.len() == 1 {
-        for m in state.mapping.iter_mut() {
-            *m = active_indices[0];
-        }
-        return Ok(());
-    }
+    let num_tiles = histo_xsize * histo_ysize;
+    let out_size = clusters.len();
+    debug_assert!(out_size > 1);
 
-    // Cache tile histogram costs to avoid recomputation
-    let tile_costs: Vec<HistogramCosts> = tile_histos.iter().map(compute_histogram_cost).collect();
+    let mut row_histos: Vec<Histogram> = (0..histo_xsize)
+        .map(|_| Histogram::new(cache_bits))
+        .collect();
+    let mut out_histos: Vec<Histogram> =
+        (0..out_size).map(|_| Histogram::new(cache_bits)).collect();
+    let mut symbols: Vec<u16> = vec![0u16; num_tiles];
+    let mut referenced: Vec<bool> = vec![false; out_size];
 
-    let remap_total = n as u64 * active_indices.len() as u64;
+    let remap_total = num_tiles as u64 * out_size as u64;
     cluster_trace::add_remap_evals(remap_total);
 
-    for tile_idx in 0..n {
-        // Tiles × clusters is the O(n·k) remap pass.
-        if tile_idx & (REFS_TOKEN_STOP_STRIDE - 1) == 0 {
-            stop.check()?;
-        }
-        // Empty tile (dropped before clustering, see `from_tiles`): libwebp's
-        // HistogramRemap gives it the previous tile's symbol "to help future
-        // LZ77" on the entropy image; it contributes nothing to any group.
-        if tile_idx > 0 && tile_histos[tile_idx].is_empty() {
-            state.mapping[tile_idx] = state.mapping[tile_idx - 1];
+    let tokens = &refs.tokens;
+    let mut tok_idx = 0usize;
+    let mut x = 0usize;
+    let mut y = 0usize;
+
+    for ty in 0..histo_ysize {
+        stop.check()?;
+        let y_end = (ty + 1) << histo_bits;
+        if tok_idx >= tokens.len() || y >= y_end {
+            for tx in 0..histo_xsize {
+                let i = ty * histo_xsize + tx;
+                debug_assert!(i > 0);
+                symbols[i] = symbols[i - 1];
+            }
             continue;
         }
-        let mut best_cluster = state.mapping[tile_idx];
-        let mut best_bits = i64::MAX;
-
-        for &cluster_idx in active_indices {
-            // Threshold: cluster.cost + best_bits (matching libwebp's
-            // HistogramAddThresh which does SaturateAdd(a->bit_cost, &cost_threshold))
-            let cost_threshold = if best_bits == i64::MAX {
-                u64::MAX
-            } else {
-                let thresh = state.costs[cluster_idx].total as i64 + best_bits;
-                if thresh <= 0 {
-                    continue;
+        for h in row_histos.iter_mut() {
+            h.clear();
+        }
+        while tok_idx < tokens.len() && y < y_end {
+            while tok_idx < tokens.len() && x < width {
+                let h = &mut row_histos[x >> histo_bits];
+                match tokens[tok_idx] {
+                    PixOrCopy::Literal(argb) => {
+                        h.add_literal(argb);
+                        x += 1;
+                    }
+                    PixOrCopy::CacheIdx(idx) => {
+                        h.add_cache_idx(idx);
+                        x += 1;
+                    }
+                    PixOrCopy::Copy { len, dist } => {
+                        h.add_copy(len, dist);
+                        x += len as usize;
+                    }
                 }
-                thresh as u64
-            };
-
-            if let Some(combined_cost) = get_combined_histogram_cost(
-                &state.histos[cluster_idx],
-                &state.costs[cluster_idx],
-                &tile_histos[tile_idx],
-                &tile_costs[tile_idx],
-                cost_threshold,
-            ) {
-                // Cost = C(cluster + tile) - C(cluster), matching HistogramAddThresh
-                let cost = combined_cost as i64 - state.costs[cluster_idx].total as i64;
-                if cost < best_bits {
-                    best_bits = cost;
-                    best_cluster = cluster_idx;
-                }
+                tok_idx += 1;
+            }
+            while x >= width {
+                x -= width;
+                y += 1;
             }
         }
-
-        state.mapping[tile_idx] = best_cluster;
+        for (tx, h) in row_histos.iter().enumerate() {
+            let i = ty * histo_xsize + tx;
+            let tile_cost = compute_histogram_cost(h);
+            if !tile_cost.is_used.iter().any(|&u| u) {
+                debug_assert!(i > 0);
+                symbols[i] = symbols[i - 1];
+                continue;
+            }
+            let mut best_k = 0usize;
+            let mut best_bits = i64::MAX;
+            for k in 0..out_size {
+                let cost_threshold = if best_bits == i64::MAX {
+                    u64::MAX
+                } else {
+                    let thresh = cluster_costs[k].total as i64 + best_bits;
+                    if thresh <= 0 {
+                        continue;
+                    }
+                    thresh as u64
+                };
+                if let Some(combined_cost) = get_combined_histogram_cost(
+                    &clusters[k],
+                    &cluster_costs[k],
+                    h,
+                    &tile_cost,
+                    cost_threshold,
+                ) {
+                    let cost = combined_cost as i64 - cluster_costs[k].total as i64;
+                    if cost < best_bits {
+                        best_bits = cost;
+                        best_k = k;
+                    }
+                }
+            }
+            symbols[i] = best_k as u16;
+            referenced[best_k] = true;
+            out_histos[best_k].add(h);
+        }
     }
-    Ok(())
+    debug_assert_eq!(tok_idx, tokens.len());
+
+    // Compact out any cluster that received zero tiles during remap (#72/#78).
+    if referenced.iter().all(|&r| r) {
+        return Ok((out_histos, symbols));
+    }
+    let mut old_to_new: Vec<u16> = vec![0; out_size];
+    let mut final_histos = Vec::with_capacity(out_size);
+    for (k, (is_ref, histo)) in referenced.into_iter().zip(out_histos).enumerate() {
+        if is_ref {
+            old_to_new[k] = final_histos.len() as u16;
+            final_histos.push(histo);
+        }
+    }
+    for s in symbols.iter_mut() {
+        *s = old_to_new[*s as usize];
+    }
+    Ok((final_histos, symbols))
 }
 
-/// Phase 5: Project active clusters into a dense [0, K) index space and rebuild
-/// final histograms by summing the original tile histograms.
+/// Phase 5 helper kept for unit tests verifying dense compaction of stranded clusters.
+#[cfg(test)]
 fn build_final_histograms(
     tile_histos: &[Histogram],
     mapping: &[usize],
@@ -1144,21 +1183,10 @@ fn build_final_histograms(
     cache_bits: u8,
 ) -> (Vec<Histogram>, Vec<u16>) {
     let n = tile_histos.len();
-
-    // Only clusters actually referenced by the post-remap mapping get a final
-    // slot. The decoder derives the Huffman group count from the entropy
-    // image's max symbol (max+1); an unreferenced trailing cluster would make
-    // the encoder write more tree groups than the decoder reads, shifting the
-    // rest of the bitstream. (Remap can strand a cluster with zero tiles —
-    // easiest to hit with the low-effort unconditional bin merging, but
-    // possible for any clustering outcome.)
     let mut referenced: Vec<bool> = vec![false; n];
     for tile_idx in 0..n {
         referenced[mapping[tile_idx]] = true;
     }
-
-    // Index mapping from cluster_idx → dense final histogram index, in
-    // active_indices order (stable when every active cluster is referenced).
     let mut cluster_to_final: Vec<Option<u16>> = vec![None; n];
     let mut num_final: u16 = 0;
     for &cluster_idx in active_indices.iter() {
@@ -1167,80 +1195,48 @@ fn build_final_histograms(
             num_final += 1;
         }
     }
-
     let mut final_histos: Vec<Histogram> =
         (0..num_final).map(|_| Histogram::new(cache_bits)).collect();
-
     let mut symbols: Vec<u16> = Vec::with_capacity(n);
     for tile_idx in 0..n {
         let cluster = mapping[tile_idx];
-        // `referenced` was computed from this same `mapping`, so every
-        // cluster reached here has a final index. A `None` is the exact #72
-        // shape (a tile pointing at a remap-stranded cluster); absorbing it
-        // as group 0 would emit a valid-but-wrong stream, so fail loudly
-        // instead (#78).
         let final_idx = cluster_to_final[cluster]
             .expect("VP8L: tile maps to a cluster with no final histogram (#72 invariant)");
         symbols.push(final_idx);
         final_histos[final_idx as usize].add(&tile_histos[tile_idx]);
     }
-
     (final_histos, symbols)
 }
 
-/// Cluster histograms using entropy binning + stochastic + greedy combining.
-/// Matches libwebp's HistogramCombineEntropyBin + HistogramCombineStochastic
-/// + HistogramCombineGreedy + HistogramRemap.
-fn cluster_histograms(
-    tile_histos: &[Histogram],
+/// Run clustering phases (entropy bin + stochastic + greedy)
+/// on `tile_histos`, taking ownership to avoid duplicating the full tile set.
+/// Returns the surviving clusters and their costs (before streaming remap).
+fn run_clustering_phases(
+    tile_histos: Vec<Histogram>,
     quality: u8,
-    cache_bits: u8,
     low_effort: bool,
     stop: &dyn enough::Stop,
-) -> Result<(Vec<Histogram>, Vec<u16>), enough::StopReason> {
-    // may_stop collapses Unstoppable: checks below are a None-test.
+) -> Result<(Vec<Histogram>, Vec<HistogramCosts>), enough::StopReason> {
     let stop = stop.may_stop().then_some(stop);
     let n = tile_histos.len();
     cluster_trace::inc_cluster_calls();
     cluster_trace::add_initial_histograms(n as u64);
-    #[cfg(feature = "std")]
-    if std::env::var("ZENWEBP_TRACE").is_ok() {
-        let empty_count = tile_histos
-            .iter()
-            .filter(|h| {
-                !h.literal.iter().any(|&c| c > 0)
-                    && !h.red.iter().any(|&c| c > 0)
-                    && !h.blue.iter().any(|&c| c > 0)
-                    && !h.alpha.iter().any(|&c| c > 0)
-                    && !h.distance.iter().any(|&c| c > 0)
-            })
-            .count();
-        eprintln!(
-            "[cluster_histograms] n={} quality={} cache_bits={} empty={}",
-            n, quality, cache_bits, empty_count
-        );
-    }
 
     if n <= 1 {
-        if n == 1 {
-            return Ok((vec![tile_histos[0].clone()], vec![0]));
-        }
-        return Ok((Vec::new(), Vec::new()));
+        let costs = tile_histos.iter().map(compute_histogram_cost).collect();
+        return Ok((tile_histos, costs));
     }
 
     let mut state = ClusterState::from_tiles(tile_histos);
     let mut compact = Compact::new(&state.active);
 
     // Phase 1+2: Entropy binning + bin-internal merging.
-    // Low effort (method 0) bins on literal entropy only (4 bins vs 64) and
-    // merges same-bin histograms unconditionally, matching libwebp's
-    // VP8LGetHistoImageSymbols with low_effort set.
     let bin_ids = compute_entropy_bins(&state, low_effort);
     let num_active = state.count_active();
     zhist_phase(
         "copy",
         num_active,
-        format_args!("raw={n} cache_bits={cache_bits} quality={quality}"),
+        format_args!("raw={n} quality={quality}"),
     );
     let num_bins = if low_effort { NUM_PARTITIONS } else { BIN_SIZE }.min(num_active);
     let entropy_combine = num_active > num_bins * 2 && quality < 100;
@@ -1260,11 +1256,7 @@ fn cluster_histograms(
         );
     }
 
-    // libwebp: "Don't combine the histograms using stochastic and greedy
-    // heuristics for low-effort compression mode" — but if entropy combining
-    // did not run (too few histograms), the normal phases still apply.
     if !low_effort || !entropy_combine {
-        // Phase 2b: Stochastic combining
         let target_size = stochastic_target_size(quality);
         let num_active_pre_stochastic = state.count_active();
         cluster_trace::set_post_entropy_bin_count(num_active_pre_stochastic as u64);
@@ -1280,7 +1272,6 @@ fn cluster_histograms(
             format_args!("target={target_size} do_greedy={}", u8::from(do_greedy)),
         );
 
-        // Phase 3: Greedy combining (only when stochastic reached target)
         cluster_trace::set_post_stochastic_count(state.count_active() as u64);
         if do_greedy && state.count_active() > 1 {
             greedy_combine_phase(&mut state, &mut compact, &stop)?;
@@ -1291,20 +1282,19 @@ fn cluster_histograms(
         cluster_trace::set_post_stochastic_count(state.count_active() as u64);
     }
 
-    // Phase 4: Remap tiles to best cluster, groups scanned in compact order
-    // (HistogramRemap's strict `<` gives ties to the earlier position); the
-    // final groups are numbered in that order too (`symbols[i] = best_out`).
+    // Extract surviving clusters in compact order, moving histograms out so
+    // the full tile set is freed before remapping.
     debug_assert_eq!(compact.len(), state.count_active());
-    let active_indices = compact.order.clone();
-    cluster_trace::set_post_greedy_count(active_indices.len() as u64);
-    if !active_indices.is_empty() {
-        remap_tiles_to_clusters(&mut state, tile_histos, &active_indices, &stop)?;
+    cluster_trace::set_post_greedy_count(compact.len() as u64);
+    let mut clusters = Vec::with_capacity(compact.len());
+    let mut cluster_costs = Vec::with_capacity(compact.len());
+    let mut dummy = Histogram::new(0);
+    for &idx in &compact.order {
+        clusters.push(core::mem::replace(&mut state.histos[idx], dummy));
+        dummy = Histogram::new(0);
+        cluster_costs.push(core::mem::take(&mut state.costs[idx]));
     }
-
-    // Phase 5: Build final histogram outputs
-    let out = build_final_histograms(tile_histos, &state.mapping, &active_indices, cache_bits);
-    zhist_phase("remap", out.0.len(), format_args!(""));
-    Ok(out)
+    Ok((clusters, cluster_costs))
 }
 
 #[inline]
@@ -1323,6 +1313,7 @@ fn div_round_u64(num: u64, den: u64) -> u64 {
 
 /// Build meta-Huffman info from backward references.
 /// Returns info for spatially-varying Huffman codes.
+#[allow(clippy::too_many_arguments)]
 pub fn build_meta_huffman(
     refs: &BackwardRefs,
     width: usize,
@@ -1335,33 +1326,39 @@ pub fn build_meta_huffman(
 ) -> Result<MetaHuffmanInfo, enough::StopReason> {
     // may_stop collapses Unstoppable: checks below are a None-test.
     let stop = stop.may_stop().then_some(stop);
-    // The full VP8L range. This used to re-clamp to 8, silently undoing the
-    // `MAX_HUFF_IMAGE_SIZE` clamp the caller already applied (a 16383²
-    // palette m0 image gets histo_bits 9 → 4x the intended tile count) (#78).
     let histo_bits = histo_bits.clamp(MIN_HUFFMAN_BITS, MAX_HUFFMAN_BITS);
+    let histo_xsize = subsample_size(width as u32, histo_bits) as usize;
+    let histo_ysize = subsample_size(height as u32, histo_bits) as usize;
+    let num_tiles = histo_xsize * histo_ysize;
     #[cfg(feature = "std")]
     if std::env::var("ZENWEBP_TRACE").is_ok() {
-        let xsize = super::types::subsample_size(width as u32, histo_bits);
-        let ysize = super::types::subsample_size(height as u32, histo_bits);
         eprintln!(
             "[build_meta_huffman] {}x{} histo_bits={} tiles={}x{}={} cache_bits={} quality={}",
-            width,
-            height,
-            histo_bits,
-            xsize,
-            ysize,
-            xsize as usize * ysize as usize,
-            cache_bits,
-            quality
+            width, height, histo_bits, histo_xsize, histo_ysize, num_tiles, cache_bits, quality
         );
     }
 
-    // Build per-tile histograms from backward reference tokens
+    // Build per-tile histograms directly, moving ownership into clustering
+    // (no duplicate orig_histo copy, libwebp bf6d7ec63).
     let tile_histos = build_tile_histograms(refs, width, height, histo_bits, cache_bits, &stop)?;
+    let (clusters, cluster_costs) = run_clustering_phases(tile_histos, quality, low_effort, &stop)?;
 
-    // Cluster histograms
-    let (histograms, symbols) =
-        cluster_histograms(&tile_histos, quality, cache_bits, low_effort, &stop)?;
+    let (histograms, symbols) = if clusters.len() <= 1 {
+        (clusters, vec![0u16; num_tiles])
+    } else {
+        remap_tiles_streaming(
+            refs,
+            width,
+            histo_bits,
+            histo_xsize,
+            histo_ysize,
+            cache_bits,
+            &clusters,
+            &cluster_costs,
+            &stop,
+        )?
+    };
+    zhist_phase("remap", histograms.len(), format_args!(""));
 
     // Compute final costs
     let costs = histograms.iter().map(compute_histogram_cost).collect();
@@ -1435,11 +1432,9 @@ mod tests {
             h1.add_literal(make_argb(255, 128, 64, 32));
             h2.add_literal(make_argb(255, 128, 64, 32));
         }
-        let (groups, symbols) =
-            cluster_histograms(&[h1, h2], 75, 0, false, &enough::Unstoppable).unwrap();
+        let (groups, _) =
+            run_clustering_phases(vec![h1, h2], 75, false, &enough::Unstoppable).unwrap();
         assert_eq!(groups.len(), 1);
-        assert_eq!(symbols.len(), 2);
-        assert_eq!(symbols[0], symbols[1]);
     }
 
     /// Phase 5 must emit a final histogram only for clusters the remap actually
