@@ -84,6 +84,22 @@ impl ColorCache {
         }
     }
 
+    /// Look up `argb` in the cache; on a miss, insert it and return `None`.
+    /// Computes the hash once and masks with `len - 1` so there is no bounds check.
+    #[inline(always)]
+    pub fn lookup_or_insert(&mut self, argb: u32) -> Option<u16> {
+        let colors = self.colors.as_mut_slice();
+        let idx =
+            (COLOR_CACHE_MULT.wrapping_mul(argb) >> self.hash_shift) as usize & (colors.len() - 1);
+        let slot = &mut colors[idx];
+        if *slot == argb {
+            Some(idx as u16)
+        } else {
+            *slot = argb;
+            None
+        }
+    }
+
     /// Get the color at a given index.
     #[inline]
     pub fn get(&self, idx: u16) -> u32 {

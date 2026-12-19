@@ -43,6 +43,7 @@ fn fast_log2(v: u32) -> u32 {
 }
 
 /// Rounding division matching libwebp's DivRound.
+#[cfg(test)]
 #[inline]
 fn div_round(a: i64, b: i64) -> i64 {
     if (a < 0) == (b < 0) {
@@ -74,17 +75,25 @@ fn counts_to_bit_estimates(counts: &[u32]) -> Vec<u32> {
 }
 
 /// Per-symbol bit cost model built from histogram statistics.
+///
+/// Uses fixed-size arrays for the 4 ARGB literal channels (eliminating bounds
+/// checks on every pixel in TraceBackwards) and pre-scales color-cache costs
+/// by `68 / 100` once at construction time.
 pub struct CostModel {
-    /// Green/literal/length costs (256 + 24 + cache).
-    literal: Vec<u32>,
+    /// Green literal costs (256).
+    green: [u32; 256],
+    /// Copy length prefix costs (24).
+    length: [u32; NUM_LENGTH_CODES],
+    /// Pre-scaled color cache costs (`div_round(cost * 68, 100)`).
+    cache_scaled: Vec<i64>,
     /// Red channel costs (256).
-    red: Vec<u32>,
+    red: [u32; 256],
     /// Blue channel costs (256).
-    blue: Vec<u32>,
+    blue: [u32; 256],
     /// Alpha channel costs (256).
-    alpha: Vec<u32>,
+    alpha: [u32; 256],
     /// Distance costs (40).
-    distance: Vec<u32>,
+    distance: [u32; 40],
 }
 
 impl CostModel {
@@ -100,34 +109,63 @@ impl CostModel {
         // Build histogram with plane-code-aware distances
         let histo = Histogram::from_refs_with_plane_codes(refs, cache_bits, xsize, &stop)?;
 
+        let lit_all = counts_to_bit_estimates(&histo.literal);
+        let red_v = counts_to_bit_estimates(&histo.red);
+        let blue_v = counts_to_bit_estimates(&histo.blue);
+        let alpha_v = counts_to_bit_estimates(&histo.alpha);
+        let dist_v = counts_to_bit_estimates(&histo.distance);
+
+        let mut green = [0u32; 256];
+        green.copy_from_slice(&lit_all[..NUM_LITERAL_CODES]);
+        let mut length = [0u32; NUM_LENGTH_CODES];
+        length.copy_from_slice(&lit_all[NUM_LITERAL_CODES..NUM_LITERAL_CODES + NUM_LENGTH_CODES]);
+        let cache_scaled: Vec<i64> = lit_all[NUM_LITERAL_CODES + NUM_LENGTH_CODES..]
+            .iter()
+            .map(|&c| ((u64::from(c) * 68 + 50) / 100) as i64)
+            .collect();
+
+        let mut red = [0u32; 256];
+        red.copy_from_slice(&red_v[..256]);
+        let mut blue = [0u32; 256];
+        blue.copy_from_slice(&blue_v[..256]);
+        let mut alpha = [0u32; 256];
+        alpha.copy_from_slice(&alpha_v[..256]);
+        let mut distance = [0u32; 40];
+        distance.copy_from_slice(&dist_v[..40]);
+
         Ok(Self {
-            literal: counts_to_bit_estimates(&histo.literal),
-            red: counts_to_bit_estimates(&histo.red),
-            blue: counts_to_bit_estimates(&histo.blue),
-            alpha: counts_to_bit_estimates(&histo.alpha),
-            distance: counts_to_bit_estimates(&histo.distance),
+            green,
+            length,
+            cache_scaled,
+            red,
+            blue,
+            alpha,
+            distance,
         })
     }
 
-    /// Cost of encoding a literal ARGB pixel.
-    #[inline]
-    fn literal_cost(&self, argb: u32) -> i64 {
+    /// Cost of encoding a literal ARGB pixel, scaled by 82% (bit-exact to
+    /// `div_round(literal_cost * 82, 100)` since all channel costs are >= 0).
+    #[inline(always)]
+    fn literal_cost_scaled(&self, argb: u32) -> i64 {
         let a = argb_alpha(argb) as usize;
         let r = argb_red(argb) as usize;
         let g = argb_green(argb) as usize;
         let b = argb_blue(argb) as usize;
-        self.alpha[a] as i64 + self.red[r] as i64 + self.literal[g] as i64 + self.blue[b] as i64
+        let sum = u64::from(self.alpha[a])
+            + u64::from(self.red[r])
+            + u64::from(self.green[g])
+            + u64::from(self.blue[b]);
+        ((sum * 82 + 50) / 100) as i64
     }
 
-    /// Cost of encoding a color cache index.
-    #[inline]
-    fn cache_cost(&self, idx: u16) -> i64 {
-        let literal_idx = NUM_LITERAL_CODES + NUM_LENGTH_CODES + idx as usize;
-        if literal_idx < self.literal.len() {
-            self.literal[literal_idx] as i64
-        } else {
-            i64::MAX / 2
-        }
+    /// Pre-scaled cost of encoding a color cache index (`div_round(cost * 68, 100)`).
+    #[inline(always)]
+    fn cache_cost_scaled(&self, idx: u16) -> i64 {
+        self.cache_scaled
+            .get(idx as usize)
+            .copied()
+            .unwrap_or(i64::MAX / 2)
     }
 
     /// Cost of encoding a copy length.
@@ -139,8 +177,7 @@ impl CostModel {
         } else {
             (code / 2).saturating_sub(1) as u32
         };
-        self.literal[NUM_LITERAL_CODES + code as usize] as i64
-            + ((extra_bits as i64) << LOG_2_PRECISION_BITS)
+        self.length[code as usize] as i64 + ((extra_bits as i64) << LOG_2_PRECISION_BITS)
     }
 
     /// Cost of encoding a distance code.
@@ -217,7 +254,7 @@ impl CostManager {
         let mut cost_cache = vec![0i64; cost_cache_size];
         // k=0: code=0, extra_bits=0 → just literal[256]
         if cost_cache_size > 0 {
-            cost_cache[0] = cost_model.literal[NUM_LITERAL_CODES] as i64;
+            cost_cache[0] = cost_model.length[0] as i64;
         }
         for (k, slot) in cost_cache.iter_mut().enumerate().skip(1) {
             *slot = cost_model.length_cost(k as u32);
@@ -569,9 +606,9 @@ pub fn trace_backwards_optimize(
     // Add first pixel as literal
     if pix_count > 0 {
         add_single_literal_cost(
-            argb,
+            argb[0],
             &cost_model,
-            &mut cache,
+            cache.as_mut(),
             0,
             0, // prev_cost = 0
             &mut manager.costs,
@@ -579,7 +616,100 @@ pub fn trace_backwards_optimize(
         );
     }
 
-    // State for same-offset optimization (matching libwebp)
+    if let Some(mut cache) = cache {
+        trace_backwards_dp(
+            argb,
+            xsize,
+            &cost_model,
+            hash_chain,
+            &mut manager,
+            Some(&mut cache),
+            &stop,
+        )?;
+    } else {
+        trace_backwards_dp(
+            argb,
+            xsize,
+            &cost_model,
+            hash_chain,
+            &mut manager,
+            None,
+            &stop,
+        )?;
+    }
+
+    // Phase 3: Backward trace — extract optimal path
+    let mut path = Vec::new();
+    let mut cur = pix_count as i64 - 1;
+    while cur >= 0 {
+        let step = manager.dist_array[cur as usize] as i64;
+        if step == 0 {
+            // Safety: shouldn't happen if DP is correct, but handle gracefully
+            path.push(1u16);
+            cur -= 1;
+        } else {
+            path.push(step as u16);
+            cur -= step;
+        }
+    }
+    path.reverse();
+
+    // Phase 4: Follow chosen path to build final backward refs
+    let mut refs = BackwardRefs::with_capacity(path.len());
+    let mut emit_cache = if use_color_cache {
+        Some(ColorCache::new(cache_bits))
+    } else {
+        None
+    };
+
+    let mut i = 0;
+    let mut next_check = STOP_CHECK_STRIDE;
+    for &step in &path {
+        if i >= next_check {
+            stop.check()?;
+            next_check = i.saturating_add(STOP_CHECK_STRIDE);
+        }
+        let step = step as usize;
+        if step == 1 {
+            // Literal or cache hit
+            let argb_val = argb[i];
+            if let Some(ref mut c) = emit_cache {
+                if let Some(idx) = c.lookup_or_insert(argb_val) {
+                    refs.push(PixOrCopy::cache_idx(idx));
+                } else {
+                    refs.push(PixOrCopy::literal(argb_val));
+                }
+            } else {
+                refs.push(PixOrCopy::literal(argb_val));
+            }
+            i += 1;
+        } else {
+            // Copy with offset from hash chain
+            let offset = hash_chain.offset(i);
+            refs.push(PixOrCopy::copy(step as u16, offset as u32));
+            if let Some(ref mut c) = emit_cache {
+                c.insert_slice(&argb[i..i + step]);
+            }
+            i += step;
+        }
+    }
+
+    Ok(refs)
+}
+
+/// Forward DP loop of TraceBackwards, specialized by whether color cache is active
+/// so the per-pixel loop has no `Option<ColorCache>` branch and inlines literal costing.
+#[inline(always)]
+fn trace_backwards_dp(
+    argb: &[u32],
+    xsize: usize,
+    cost_model: &CostModel,
+    hash_chain: &super::hash_chain::HashChain,
+    manager: &mut CostManager,
+    mut cache: Option<&mut ColorCache>,
+    stop: &Option<&dyn enough::Stop>,
+) -> Result<(), enough::StopReason> {
+    let pix_count = argb.len();
     let mut offset_prev: i64 = -1;
     let mut len_prev: i64 = -1;
     let mut offset_cost: i64 = -1;
@@ -588,14 +718,15 @@ pub fn trace_backwards_optimize(
 
     for start in (1..pix_count).step_by(STOP_CHECK_STRIDE) {
         stop.check()?;
-        for i in start..start.saturating_add(STOP_CHECK_STRIDE).min(pix_count) {
+        let end = start.saturating_add(STOP_CHECK_STRIDE).min(pix_count);
+        for i in start..end {
             let prev_cost = manager.costs[i - 1];
 
-            // Try adding the pixel as a literal
+            // Try adding the pixel as a literal (or color cache hit)
             add_single_literal_cost(
-                argb,
-                &cost_model,
-                &mut cache,
+                argb[i],
+                cost_model,
+                cache.as_deref_mut(),
                 i,
                 prev_cost,
                 &mut manager.costs,
@@ -654,94 +785,30 @@ pub fn trace_backwards_optimize(
             len_prev = len as i64;
         }
     }
-
-    // Phase 3: Backward trace — extract optimal path
-    let mut path = Vec::new();
-    let mut cur = pix_count as i64 - 1;
-    while cur >= 0 {
-        let step = manager.dist_array[cur as usize] as i64;
-        if step == 0 {
-            // Safety: shouldn't happen if DP is correct, but handle gracefully
-            path.push(1u16);
-            cur -= 1;
-        } else {
-            path.push(step as u16);
-            cur -= step;
-        }
-    }
-    path.reverse();
-
-    // Phase 4: Follow chosen path to build final backward refs
-    let mut refs = BackwardRefs::with_capacity(path.len());
-    let mut emit_cache = if use_color_cache {
-        Some(ColorCache::new(cache_bits))
-    } else {
-        None
-    };
-
-    let mut i = 0;
-    let mut next_check = STOP_CHECK_STRIDE;
-    for &step in &path {
-        if i >= next_check {
-            stop.check()?;
-            next_check = i.saturating_add(STOP_CHECK_STRIDE);
-        }
-        let step = step as usize;
-        if step == 1 {
-            // Literal or cache hit
-            let argb_val = argb[i];
-            if let Some(ref mut c) = emit_cache {
-                if let Some(idx) = c.lookup(argb_val) {
-                    refs.push(PixOrCopy::cache_idx(idx));
-                } else {
-                    refs.push(PixOrCopy::literal(argb_val));
-                    c.insert(argb_val);
-                }
-            } else {
-                refs.push(PixOrCopy::literal(argb_val));
-            }
-            i += 1;
-        } else {
-            // Copy with offset from hash chain
-            let offset = hash_chain.offset(i);
-            refs.push(PixOrCopy::copy(step as u16, offset as u32));
-            if let Some(ref mut c) = emit_cache {
-                c.insert_slice(&argb[i..i + step]);
-            }
-            i += step;
-        }
-    }
-
-    Ok(refs)
+    Ok(())
 }
 
 /// Try adding a literal (or cache hit) at position idx with cost tracking.
 /// Matches libwebp's AddSingleLiteralWithCostModel.
-#[inline]
+#[inline(always)]
 fn add_single_literal_cost(
-    argb: &[u32],
+    color: u32,
     cost_model: &CostModel,
-    cache: &mut Option<ColorCache>,
+    cache: Option<&mut ColorCache>,
     idx: usize,
     prev_cost: i64,
     costs: &mut [i64],
     dist_array: &mut [u16],
 ) {
-    let color = argb[idx];
-    let cost_val;
-
-    if let Some(c) = cache {
-        if let Some(cache_idx) = c.lookup(color) {
-            // Cache hit: use cache cost, scaled by 68%
-            cost_val = prev_cost + div_round(cost_model.cache_cost(cache_idx) * 68, 100);
+    let cost_val = if let Some(c) = cache {
+        if let Some(cache_idx) = c.lookup_or_insert(color) {
+            prev_cost + cost_model.cache_cost_scaled(cache_idx)
         } else {
-            // Cache miss: insert and use literal cost, scaled by 82%
-            c.insert(color);
-            cost_val = prev_cost + div_round(cost_model.literal_cost(color) * 82, 100);
+            prev_cost + cost_model.literal_cost_scaled(color)
         }
     } else {
-        cost_val = prev_cost + div_round(cost_model.literal_cost(color) * 82, 100);
-    }
+        prev_cost + cost_model.literal_cost_scaled(color)
+    };
 
     if cost_val < costs[idx] {
         costs[idx] = cost_val;
@@ -793,13 +860,14 @@ mod tests {
     #[test]
     fn test_cost_manager_basic() {
         // Verify CostManager can be created without panicking
-        let histo_size = NUM_LITERAL_CODES + NUM_LENGTH_CODES;
         let model = CostModel {
-            literal: vec![0u32; histo_size],
-            red: vec![0u32; 256],
-            blue: vec![0u32; 256],
-            alpha: vec![0u32; 256],
-            distance: vec![0u32; 40],
+            green: [0u32; 256],
+            length: [0u32; NUM_LENGTH_CODES],
+            cache_scaled: Vec::new(),
+            red: [0u32; 256],
+            blue: [0u32; 256],
+            alpha: [0u32; 256],
+            distance: [0u32; 40],
         };
         let manager = CostManager::new(100, &model);
         assert_eq!(manager.costs.len(), 100);
@@ -810,13 +878,14 @@ mod tests {
     #[test]
     fn test_push_interval_small() {
         // Small intervals (<10) should be serialized directly
-        let histo_size = NUM_LITERAL_CODES + NUM_LENGTH_CODES;
         let model = CostModel {
-            literal: vec![1u32 << LOG_2_PRECISION_BITS; histo_size],
-            red: vec![0u32; 256],
-            blue: vec![0u32; 256],
-            alpha: vec![0u32; 256],
-            distance: vec![0u32; 40],
+            green: [1u32 << LOG_2_PRECISION_BITS; 256],
+            length: [1u32 << LOG_2_PRECISION_BITS; NUM_LENGTH_CODES],
+            cache_scaled: Vec::new(),
+            red: [0u32; 256],
+            blue: [0u32; 256],
+            alpha: [0u32; 256],
+            distance: [0u32; 40],
         };
         let mut manager = CostManager::new(100, &model);
         manager.push_interval(0, 10, 5);
