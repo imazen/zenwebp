@@ -10,8 +10,8 @@ use crate::common::types::*;
 use crate::encoder::cost::{
     FIXED_COSTS_I16, FIXED_COSTS_UV, FLATNESS_LIMIT_I4, FLATNESS_LIMIT_I16, FLATNESS_LIMIT_UV,
     FLATNESS_PENALTY, RD_DISTO_MULT, estimate_dc16_cost, estimate_residual_cost, get_cost_luma4,
-    get_cost_luma16, get_cost_uv, is_flat_coeffs, is_flat_source_16, tdisto_4x4, tdisto_8x8,
-    tdisto_16x16, trellis_quantize_block,
+    get_cost_luma16, get_cost_uv, is_flat_coeffs, is_flat_source_16, tdisto_4x4,
+    tdisto_8x8_strided, tdisto_16x16_strided, trellis_quantize_block,
 };
 
 use crate::encoder::psy;
@@ -439,15 +439,31 @@ fn evaluate_i4_modes_sse2(
 
         // Spectral distortion + psy-rd
         let (spectral_disto, psy_cost) = if tlambda > 0 || psy_config.psy_rd_strength > 0 {
-            // Build reconstructed 4x4 block
-            let mut rec_block = [0u8; 16];
-            for k in 0..16 {
-                rec_block[k] = (i32::from(pred[k]) + i32::from(dequantized[k])).clamp(0, 255) as u8;
-            }
+            let mut rec_storage = [0u8; 16];
+            let rec_block: &[u8; 16] = if has_nz {
+                // Build reconstructed 4x4 block in SIMD: clamp(pred + dequantized, 0, 255)
+                let zero = _mm_setzero_si128();
+                let pred_v = archmage::intrinsics::x86_64::_mm_loadu_si128(pred);
+                let pred_lo = _mm_unpacklo_epi8(pred_v, zero);
+                let pred_hi = _mm_unpackhi_epi8(pred_v, zero);
+                let (dq_lo_s, dq_hi_s) = dequantized.split_at(8);
+                let dq_lo = archmage::intrinsics::x86_64::_mm_loadu_si128(
+                    <&[i16; 8]>::try_from(dq_lo_s).unwrap(),
+                );
+                let dq_hi = archmage::intrinsics::x86_64::_mm_loadu_si128(
+                    <&[i16; 8]>::try_from(dq_hi_s).unwrap(),
+                );
+                let packed =
+                    _mm_packus_epi16(_mm_add_epi16(pred_lo, dq_lo), _mm_add_epi16(pred_hi, dq_hi));
+                archmage::intrinsics::x86_64::_mm_storeu_si128(&mut rec_storage, packed);
+                &rec_storage
+            } else {
+                pred
+            };
 
             let td = if tlambda > 0 {
                 let td_raw = crate::common::simd_sse::tdisto_4x4_fused_sse2(
-                    _token, src_block, &rec_block, 4, luma_csf,
+                    _token, src_block, rec_block, 4, luma_csf,
                 );
                 (tlambda as i32 * td_raw + 128) >> 8
             } else {
@@ -456,7 +472,7 @@ fn evaluate_i4_modes_sse2(
 
             let psy = if psy_config.psy_rd_strength > 0 {
                 let src_satd = psy::satd_4x4(src_block, 4);
-                let rec_satd = psy::satd_4x4(&rec_block, 4);
+                let rec_satd = psy::satd_4x4(rec_block, 4);
                 psy::psy_rd_cost(src_satd, rec_satd, psy_config.psy_rd_strength)
             } else {
                 0
@@ -814,20 +830,7 @@ impl<'a> super::Vp8Encoder<'a> {
         // Check if source block is flat (for flat source penalty)
         let src_base = mby * 16 * src_width + mbx * 16;
         let is_flat = is_flat_source_16(&self.frame.ybuf[src_base..], src_width);
-
-        // Pre-extract source block for TDisto/psy-rd (avoid repeated extraction per mode)
         let need_spectral = tlambda > 0 || segment.psy_config.psy_rd_strength > 0;
-        let src_block = if need_spectral {
-            let mut block = [0u8; 256];
-            for y in 0..16 {
-                let src_row = (mby * 16 + y) * src_width + mbx * 16;
-                block[y * 16..(y + 1) * 16]
-                    .copy_from_slice(&self.frame.ybuf[src_row..src_row + 16]);
-            }
-            Some(block)
-        } else {
-            None
-        };
 
         let mut best_mode = LumaMode::DC;
         let mut best_rd_score = i64::MAX;
@@ -868,18 +871,12 @@ impl<'a> super::Vp8Encoder<'a> {
         // Pre-allocate scratch buffers outside mode loop to avoid redundant zero-init.
         // All elements are written before read in each iteration.
         let mut luma_blocks = [0i16; 256];
-        let mut y1_quant = [[0i16; 16]; 16];
         let mut y1_dequant = [[0i16; 16]; 16];
-        // Zigzag-scan-order views used only for the coefficient rate
-        // (`get_cost_luma16`) and the flatness test — libwebp codes `y_dc_levels`
-        // / `y_ac_levels` in zigzag order and `VP8GetCostLuma16` / `IsFlat` walk
-        // that order. Natural (raster) order stays in `y1_quant` / `y2_dequant`
-        // for the IDCT reconstruction path. Matches the I4 path (#38).
+        // Zigzag-scan-order quantized levels (written directly by quantization
+        // and used by `get_cost_luma16`, carry, and flatness). Natural-order
+        // dequantized values live in `y1_dequant` / `y2_dequant` for IDCT.
         let mut y1_quant_zz = [[0i16; 16]; 16];
         let mut y2_quant_zz = [0i16; 16];
-        let mut recon_dequant_block;
-        let mut rec_block = [0u8; 256];
-        let mut all_levels = [0i16; 256];
 
         // libwebp evaluates I16 modes in DC, TM, V, H order (its internal mode
         // numbers 0,1,2,3). Our `MODES` array is [DC, V, H, TM]; libwebp's order
@@ -910,6 +907,32 @@ impl<'a> super::Vp8Encoder<'a> {
             &self.top_border_y,
             &self.left_border_y,
         );
+        // Reconstructed workspace: initialized once from `pred_ws` so its border
+        // row 0 + col 0 stay intact for `I16WinnerCarry.recon` while the interior
+        // 16x16 is overwritten directly by `idct_add_residue_luma16` each mode.
+        let mut reconstructed = pred_ws;
+
+        // Cross-MB non-zero context is invariant across the 4 candidate modes.
+        let top_y_nz = [
+            self.top_complexity[mbx].y[0] != 0,
+            self.top_complexity[mbx].y[1] != 0,
+            self.top_complexity[mbx].y[2] != 0,
+            self.top_complexity[mbx].y[3] != 0,
+        ];
+        let left_y_nz = [
+            self.left_complexity.y[0] != 0,
+            self.left_complexity.y[1] != 0,
+            self.left_complexity.y[2] != 0,
+            self.left_complexity.y[3] != 0,
+        ];
+        let top_y2_nz = self.top_complexity[mbx].y2 != 0;
+        let left_y2_nz = self.left_complexity.y2 != 0;
+
+        // Compile-time guard for the `nz_mask == 0` flatness shortcut below:
+        // `is_flat_coeffs(..., 16, FLATNESS_LIMIT_I16)` counts non-zero AC
+        // coefficients and checks `<= FLATNESS_LIMIT_I16`. Since the limit is 0,
+        // that is bit-identical to `nz_mask == 0`.
+        const _: () = assert!(FLATNESS_LIMIT_I16 == 0);
 
         for &mode_idx in eval_order.iter() {
             let mode = MODES[mode_idx];
@@ -942,108 +965,29 @@ impl<'a> super::Vp8Encoder<'a> {
             let mut y2_quant = y2_coeffs;
             crate::encoder::quantize::quantize_block_simd(&mut y2_quant, y2_matrix, true);
 
-            // 4. Quantize Y1 (AC) coefficients
-            // At m6 (RD_OPT_TRELLIS_ALL) the I16 mode-selection path also runs
-            // trellis quantization — see libwebp's ReconstructIntra16
-            // (`quant_enc.c:830-879`), which switches on `DO_TRELLIS_I16` and
-            // calls `TrellisQuantizeBlock` instead of `VP8EncQuantizeBlock`.
-            // The resulting levels feed both the cost estimate (step 5) and the
-            // distortion measurement (step 7) so both halves of the RD score
-            // see the trellis-optimized coefficients.
-            // (y1_quant hoisted outside mode loop to avoid redundant zero-init)
-            if self.do_trellis_i4_mode {
-                // m6 RD_OPT_TRELLIS_ALL: use trellis quantization for I16 AC blocks.
-                // Track per-block has_nz context, seeded from the REAL neighbouring-MB
-                // nz state. libwebp's `ReconstructIntra16` calls `VP8IteratorNzToBytes`
-                // (`quant_enc.c:826`) before the I16 AC trellis, so its `ctx =
-                // it->top_nz[x] + it->left_nz[y]` (`:829`) uses the actual top/left
-                // neighbour coefficients — NOT an all-false reset. For MBs whose
-                // neighbours carry coefficients, seeding all-false gives the top-row /
-                // left-column blocks ctx0=0 where libwebp has 1-2, changing the
-                // trellis level-costs and thus its keep/drop, which can flip the whole
-                // I16 mode winner (e.g. H vs DC) and cascade to the I4-vs-I16 pick.
-                // Parity-gated: the tuned default keeps the all-false seed (its
-                // calibration was fit against that behaviour). (#38)
+            // 4. Quantize Y1 (AC) coefficients directly into zigzag `y1_quant_zz`
+            //    and natural `y1_dequant`, returning a 16-bit non-zero AC block mask.
+            let nz_mask = if self.do_trellis_i4_mode {
                 self.i16_rd_trellis_quantize(
                     mbx,
                     &luma_blocks,
                     y1_matrix,
                     segment,
-                    &mut y1_quant,
+                    &mut y1_quant_zz,
                     &mut y1_dequant,
-                );
+                )
             } else {
-                // m0..m5: fused SIMD quantize+dequantize of all 16 AC blocks
-                // in one target_feature region (dequantized values feed the
-                // reconstruction below without a scalar dequantize pass).
-                #[cfg(target_arch = "x86_64")]
-                let fused = if let Some(token) = X64V3Token::summon() {
-                    crate::encoder::quantize::quantize_dequantize_luma16_ac_arcane(
-                        token,
-                        &luma_blocks,
-                        y1_matrix,
-                        &mut y1_quant,
-                        &mut y1_dequant,
-                    );
-                    true
-                } else {
-                    false
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let fused = false;
-                if !fused {
-                    for block_idx in 0..16 {
-                        // Copy block from luma_blocks (DC zeroed: it lives in Y2)
-                        let block_start = block_idx * 16;
-                        let mut block: [i16; 16] = luma_blocks[block_start..block_start + 16]
-                            .try_into()
-                            .unwrap();
-                        block[0] = 0;
-                        let mut q = [0i16; 16];
-                        crate::encoder::quantize::quantize_dequantize_block_simd(
-                            &block,
-                            y1_matrix,
-                            true,
-                            &mut q,
-                            &mut y1_dequant[block_idx],
-                        );
-                        q[0] = 0;
-                        y1_dequant[block_idx][0] = 0;
-                        y1_quant[block_idx] = q;
-                    }
-                }
-            }
+                crate::encoder::quantize::quantize_dequantize_luma16_ac(
+                    &luma_blocks,
+                    y1_matrix,
+                    &mut y1_quant_zz,
+                    &mut y1_dequant,
+                )
+            };
 
             // 5. Compute coefficient cost using probability-dependent tables.
-            // libwebp's VP8GetCostLuma16 imports cross-MB non-zero context from
-            // `it->top_nz[]`/`it->left_nz[]` (slot 8 reserved for Y2 DC) and walks
-            // each AC block updating local state. Mirrored here using zenwebp's
-            // top_complexity/left_complexity (#23).
-            let top_y_nz = [
-                self.top_complexity[mbx].y[0] != 0,
-                self.top_complexity[mbx].y[1] != 0,
-                self.top_complexity[mbx].y[2] != 0,
-                self.top_complexity[mbx].y[3] != 0,
-            ];
-            let left_y_nz = [
-                self.left_complexity.y[0] != 0,
-                self.left_complexity.y[1] != 0,
-                self.left_complexity.y[2] != 0,
-                self.left_complexity.y[3] != 0,
-            ];
-            let top_y2_nz = self.top_complexity[mbx].y2 != 0;
-            let left_y2_nz = self.left_complexity.y2 != 0;
-
-            // Build zigzag-scan-order views for the coefficient rate (see the
-            // `y1_quant_zz` / `y2_quant_zz` declarations). Natural order stays in
-            // `y1_quant` / `y2_dequant` for the IDCT reconstruction below.
             for n in 0..16 {
                 y2_quant_zz[n] = y2_quant[ZIGZAG[n] as usize] as i16;
-            }
-            for (blk, blk_zz) in y1_quant.iter().zip(y1_quant_zz.iter_mut()) {
-                for n in 0..16 {
-                    blk_zz[n] = blk[ZIGZAG[n] as usize];
-                }
             }
             let coeff_cost = get_cost_luma16(
                 &y2_quant_zz,
@@ -1061,56 +1005,40 @@ impl<'a> super::Vp8Encoder<'a> {
             y2_matrix.dequantize_block(&mut y2_dequant);
             transform::iwht4x4(&mut y2_dequant);
 
-            // 7. Dequantize Y1, add DC from Y2, and do fused inverse DCT + add residue
-            let mut reconstructed = *pred;
-            for block_idx in 0..16 {
-                let bx = block_idx % 4;
-                let by = block_idx / 4;
-
-                // AC from Y1 (dequantized during the fused quantize pass)
-                recon_dequant_block = y1_dequant[block_idx];
-                // DC from Y2 (inverse-WHT output is i16-bounded like all
-                // coefficient-domain values)
-                recon_dequant_block[0] = y2_dequant[block_idx] as i16;
-
-                // Fused IDCT + add residue to prediction (reads pred, adds IDCT, clamps, stores)
-                let x0 = 1 + bx * 4;
-                let y0 = 1 + by * 4;
-                let dc_only = recon_dequant_block[1..].iter().all(|&c| c == 0);
-                crate::common::transform::idct_add_residue_i16(
-                    &mut recon_dequant_block,
-                    &mut reconstructed,
-                    y0,
-                    x0,
-                    LUMA_STRIDE,
-                    dc_only,
-                );
-            }
+            // 7. Fused 16-block IDCT + add residue into `reconstructed` interior
+            //    using `nz_mask` for DC-only fast paths in a single SIMD dispatch.
+            crate::common::transform::idct_add_residue_luma16(
+                pred,
+                &y2_dequant,
+                &y1_dequant,
+                nz_mask,
+                &mut reconstructed,
+            );
 
             // 8. Compute SSE between source and reconstructed (NOT prediction!)
             let sse = sse_16x16_luma(&self.frame.ybuf, src_width, mbx, mby, &reconstructed);
 
-            // 9. Compute spectral distortion (TDisto) + psy-rd if enabled
-            let (spectral_disto, psy_cost) = if let Some(ref src_block) = src_block {
-                // Extract reconstructed block only (source already cached)
-                // (rec_block hoisted outside mode loop to avoid redundant zero-init)
-                for y in 0..16 {
-                    let rec_row = (y + 1) * LUMA_STRIDE + 1;
-                    rec_block[y * 16..(y + 1) * 16]
-                        .copy_from_slice(&reconstructed[rec_row..rec_row + 16]);
-                }
+            // 9. Compute spectral distortion (TDisto) + psy-rd directly on strided slices
+            let (spectral_disto, psy_cost) = if need_spectral {
+                let src_slice = &self.frame.ybuf[src_base..];
+                let rec_slice = &reconstructed[LUMA_STRIDE + 1..];
 
                 let td = if tlambda > 0 {
-                    let td_raw =
-                        tdisto_16x16(src_block, &rec_block, 16, &segment.psy_config.luma_csf);
+                    let td_raw = tdisto_16x16_strided(
+                        src_slice,
+                        src_width,
+                        rec_slice,
+                        LUMA_STRIDE,
+                        &segment.psy_config.luma_csf,
+                    );
                     (tlambda as i32 * td_raw + 128) >> 8
                 } else {
                     0
                 };
 
                 let psy = if segment.psy_config.psy_rd_strength > 0 {
-                    let src_satd = psy::satd_16x16(src_block, 16);
-                    let rec_satd = psy::satd_16x16(&rec_block, 16);
+                    let src_satd = psy::satd_16x16(src_slice, src_width);
+                    let rec_satd = psy::satd_16x16(rec_slice, LUMA_STRIDE);
                     psy::psy_rd_cost(src_satd, rec_satd, segment.psy_config.psy_rd_strength)
                 } else {
                     0
@@ -1124,23 +1052,13 @@ impl<'a> super::Vp8Encoder<'a> {
             // 10. Apply flat-source distortion doubling.
             //
             // libwebp (`quant_enc.c:1051-1058`) refines a single `is_flat` latch
-            // in DC→TM→V→H order and doubles D/SD only while it still holds (see
-            // `is_flat_latch` above). Under parity we replicate that latch exactly
-            // (the loop iterates `eval_order` in libwebp's mode order); the tuned
-            // default keeps its historical per-mode-independent check.
-            // `coeffs_flat` builds the AC-level view (hoisted `all_levels`, all
-            // used entries written before read) and returns libwebp's `IsFlat`.
-            let coeffs_flat = |all_levels: &mut [i16; 256]| -> bool {
-                for block_idx in 0..16 {
-                    for i in 1..16 {
-                        all_levels[block_idx * 16 + i] = y1_quant_zz[block_idx][i];
-                    }
-                }
-                is_flat_coeffs(all_levels, 16, FLATNESS_LIMIT_I16)
-            };
+            // in DC→TM→V→H order and doubles D/SD only while it still holds.
+            // Because `FLATNESS_LIMIT_I16 == 0`, `is_flat_coeffs` over all 16 AC
+            // blocks is exact-equivalent to `nz_mask == 0`.
+            let coeffs_flat = nz_mask == 0;
             let (d_final, sd_final) = if parity_tiebreak {
                 if is_flat_latch {
-                    is_flat_latch = coeffs_flat(&mut all_levels);
+                    is_flat_latch = coeffs_flat;
                     if is_flat_latch {
                         // Block is very flat; emphasize the (very low) distortion.
                         (sse * 2, spectral_disto * 2)
@@ -1150,7 +1068,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 } else {
                     (sse, spectral_disto)
                 }
-            } else if is_flat && coeffs_flat(&mut all_levels) {
+            } else if is_flat && coeffs_flat {
                 // Double distortion to penalize I16 for flat sources.
                 (sse * 2, spectral_disto * 2)
             } else {
@@ -1205,12 +1123,8 @@ impl<'a> super::Vp8Encoder<'a> {
                 // site. (#38)
                 best_y2_zz = y2_quant_zz;
                 // libwebp's `(rd->nz & 0x100ffff) == 0x1000000`: the Y2 block has
-                // non-zero coefficients AND all 16 Y-AC blocks are zero. Index 0
-                // of each `y1_quant_zz` row is the DC slot, which lives in Y2 and
-                // is forced to 0 on this path, so scanning the whole row is the
-                // AC test.
-                best_i16_blocky = y2_quant_zz.iter().any(|&c| c != 0)
-                    && y1_quant_zz.iter().all(|blk| blk.iter().all(|&c| c == 0));
+                // non-zero coefficients AND all 16 Y-AC blocks are zero (`nz_mask == 0`).
+                best_i16_blocky = nz_mask == 0 && y2_quant_zz.iter().any(|&c| c != 0);
                 if carriable {
                     match carry.as_mut() {
                         Some(c) => {
@@ -2206,18 +2120,7 @@ impl<'a> super::Vp8Encoder<'a> {
         // perceptual UV extension unchanged. (#38)
         let need_spectral = (tlambda > 0 || segment.psy_config.psy_rd_strength > 0)
             && self.cost_model != crate::encoder::api::CostModel::StrictLibwebpParity;
-        let (src_u_block, src_v_block) = if need_spectral {
-            let mut u_block = [0u8; 64];
-            let mut v_block = [0u8; 64];
-            for y in 0..8 {
-                let src_row = (mby * 8 + y) * chroma_width + mbx * 8;
-                u_block[y * 8..(y + 1) * 8].copy_from_slice(&self.frame.ubuf[src_row..src_row + 8]);
-                v_block[y * 8..(y + 1) * 8].copy_from_slice(&self.frame.vbuf[src_row..src_row + 8]);
-            }
-            (Some(u_block), Some(v_block))
-        } else {
-            (None, None)
-        };
+        let src_uv_base = mby * 8 * chroma_width + mbx * 8;
 
         let mut best_mode = ChromaMode::DC;
         let mut best_rd_score = i64::MAX;
@@ -2262,12 +2165,25 @@ impl<'a> super::Vp8Encoder<'a> {
         // (see `evaluate_i4_modes_*`); this brings I-UV to parity with it.
         let mut uv_quant_zz = [[0i16; 16]; 8];
         let mut uv_dequant = [[0i16; 16]; 8];
-        let mut rec_u_block = [0u8; 64];
-        let mut rec_v_block = [0u8; 64];
-        let mut all_levels_uv = [0i16; 128];
         // Bordered prediction workspaces, built once for all four modes.
         let mut pred_u = create_border_chroma(mbx, mby, &self.top_border_u, &self.left_border_u);
         let mut pred_v = create_border_chroma(mbx, mby, &self.top_border_v, &self.left_border_v);
+        let top_u_nz = [
+            self.top_complexity[mbx].u[0] != 0,
+            self.top_complexity[mbx].u[1] != 0,
+        ];
+        let left_u_nz = [
+            self.left_complexity.u[0] != 0,
+            self.left_complexity.u[1] != 0,
+        ];
+        let top_v_nz = [
+            self.top_complexity[mbx].v[0] != 0,
+            self.top_complexity[mbx].v[1] != 0,
+        ];
+        let left_v_nz = [
+            self.left_complexity.v[0] != 0,
+            self.left_complexity.v[1] != 0,
+        ];
 
         for (mode_idx, &mode) in MODES.iter().enumerate() {
             // libwebp's PickBestUV (`quant_enc.c:1214`) evaluates ALL four chroma
@@ -2332,64 +2248,72 @@ impl<'a> super::Vp8Encoder<'a> {
                 None
             };
 
-            // 2. Fused quantize+dequantize coefficients using SIMD
-            // (uv_quant/uv_dequant hoisted outside mode loop to avoid redundant zero-init)
+            // 2. Fused quantize+dequantize coefficients using SIMD, tracking
+            //    per-block non-zero and AC-non-zero bits to skip zero blocks
+            //    during zigzag copy and IDCT reconstruction.
+            let mut uv_nz_mask = 0u8;
+            let mut uv_ac_nz_mask = 0u8;
 
             // Process U blocks (indices 0-3)
             for block_idx in 0..4 {
                 let block_start = block_idx * 16;
                 let coeffs: [i16; 16] = u_blocks[block_start..block_start + 16].try_into().unwrap();
-                crate::encoder::quantize::quantize_dequantize_block_simd(
+                if crate::encoder::quantize::quantize_dequantize_block_simd(
                     &coeffs,
                     uv_matrix,
                     false,
                     &mut uv_quant[block_idx],
                     &mut uv_dequant[block_idx],
-                );
+                ) {
+                    uv_nz_mask |= 1u8 << block_idx;
+                    let src_q = &uv_quant[block_idx];
+                    let dst_zz = &mut uv_quant_zz[block_idx];
+                    dst_zz[0] = src_q[0];
+                    let mut ac_or = 0i16;
+                    for n in 1..16 {
+                        let v = src_q[ZIGZAG[n] as usize];
+                        dst_zz[n] = v;
+                        ac_or |= v;
+                    }
+                    if ac_or != 0 {
+                        uv_ac_nz_mask |= 1u8 << block_idx;
+                    }
+                } else {
+                    uv_quant_zz[block_idx] = [0i16; 16];
+                }
             }
 
             // Process V blocks (indices 4-7)
             for block_idx in 0..4 {
+                let b = 4 + block_idx;
                 let block_start = block_idx * 16;
                 let coeffs: [i16; 16] = v_blocks[block_start..block_start + 16].try_into().unwrap();
-                crate::encoder::quantize::quantize_dequantize_block_simd(
+                if crate::encoder::quantize::quantize_dequantize_block_simd(
                     &coeffs,
                     uv_matrix,
                     false,
-                    &mut uv_quant[4 + block_idx],
-                    &mut uv_dequant[4 + block_idx],
-                );
-            }
-
-            // Build the zigzag-scan-order view for cost + flatness (see the
-            // `uv_quant_zz` declaration above). Natural order stays in `uv_quant`
-            // / `uv_dequant` for the IDCT reconstruction below.
-            for b in 0..8 {
-                for n in 0..16 {
-                    uv_quant_zz[b][n] = uv_quant[b][ZIGZAG[n] as usize];
+                    &mut uv_quant[b],
+                    &mut uv_dequant[b],
+                ) {
+                    uv_nz_mask |= 1u8 << b;
+                    let src_q = &uv_quant[b];
+                    let dst_zz = &mut uv_quant_zz[b];
+                    dst_zz[0] = src_q[0];
+                    let mut ac_or = 0i16;
+                    for n in 1..16 {
+                        let v = src_q[ZIGZAG[n] as usize];
+                        dst_zz[n] = v;
+                        ac_or |= v;
+                    }
+                    if ac_or != 0 {
+                        uv_ac_nz_mask |= 1u8 << b;
+                    }
+                } else {
+                    uv_quant_zz[b] = [0i16; 16];
                 }
             }
 
             // 3. Compute coefficient cost using probability-dependent tables.
-            // libwebp's VP8GetCostUV walks U then V channels (`ch ∈ {0,2}`) over a 2x2 grid
-            // updating `it->top_nz[4+ch+x]`/`it->left_nz[4+ch+y]`. Import the live
-            // cross-MB context from zenwebp's complexity tracker (#23).
-            let top_u_nz = [
-                self.top_complexity[mbx].u[0] != 0,
-                self.top_complexity[mbx].u[1] != 0,
-            ];
-            let left_u_nz = [
-                self.left_complexity.u[0] != 0,
-                self.left_complexity.u[1] != 0,
-            ];
-            let top_v_nz = [
-                self.top_complexity[mbx].v[0] != 0,
-                self.top_complexity[mbx].v[1] != 0,
-            ];
-            let left_v_nz = [
-                self.left_complexity.v[0] != 0,
-                self.left_complexity.v[1] != 0,
-            ];
             let coeff_cost = get_cost_uv(
                 &uv_quant_zz,
                 top_u_nz,
@@ -2406,11 +2330,14 @@ impl<'a> super::Vp8Encoder<'a> {
 
             // Reconstruct U blocks
             for block_idx in 0..4 {
-                let bx = block_idx % 2;
-                let by = block_idx / 2;
+                if (uv_nz_mask >> block_idx) & 1 == 0 {
+                    continue;
+                }
+                let bx = block_idx & 1;
+                let by = block_idx >> 1;
                 let x0 = 1 + bx * 4;
                 let y0 = 1 + by * 4;
-                let dc_only = uv_dequant[block_idx][1..].iter().all(|&c| c == 0);
+                let dc_only = (uv_ac_nz_mask >> block_idx) & 1 == 0;
                 crate::common::transform::idct_add_residue_i16(
                     &mut uv_dequant[block_idx],
                     &mut reconstructed_u,
@@ -2423,13 +2350,17 @@ impl<'a> super::Vp8Encoder<'a> {
 
             // Reconstruct V blocks
             for block_idx in 0..4 {
-                let bx = block_idx % 2;
-                let by = block_idx / 2;
+                let b = 4 + block_idx;
+                if (uv_nz_mask >> b) & 1 == 0 {
+                    continue;
+                }
+                let bx = block_idx & 1;
+                let by = block_idx >> 1;
                 let x0 = 1 + bx * 4;
                 let y0 = 1 + by * 4;
-                let dc_only = uv_dequant[4 + block_idx][1..].iter().all(|&c| c == 0);
+                let dc_only = (uv_ac_nz_mask >> b) & 1 == 0;
                 crate::common::transform::idct_add_residue_i16(
-                    &mut uv_dequant[4 + block_idx],
+                    &mut uv_dequant[b],
                     &mut reconstructed_v,
                     y0,
                     x0,
@@ -2443,22 +2374,28 @@ impl<'a> super::Vp8Encoder<'a> {
             let sse_v = sse_8x8_chroma(&self.frame.vbuf, chroma_width, mbx, mby, &reconstructed_v);
             let sse = sse_u + sse_v;
 
-            // 4b. Compute UV spectral distortion + psy-rd if enabled
-            let uv_spectral_disto = if let (Some(src_u), Some(src_v)) = (&src_u_block, &src_v_block)
-            {
-                // Extract reconstructed blocks only (source already cached)
-                // (rec_u_block/rec_v_block hoisted outside mode loop)
-                for y in 0..8 {
-                    let rec_row = (y + 1) * CHROMA_STRIDE + 1;
-                    rec_u_block[y * 8..(y + 1) * 8]
-                        .copy_from_slice(&reconstructed_u[rec_row..rec_row + 8]);
-                    rec_v_block[y * 8..(y + 1) * 8]
-                        .copy_from_slice(&reconstructed_v[rec_row..rec_row + 8]);
-                }
+            // 4b. Compute UV spectral distortion + psy-rd directly on strided slices
+            let uv_spectral_disto = if need_spectral {
+                let src_u = &self.frame.ubuf[src_uv_base..];
+                let src_v = &self.frame.vbuf[src_uv_base..];
+                let rec_u = &reconstructed_u[CHROMA_STRIDE + 1..];
+                let rec_v = &reconstructed_v[CHROMA_STRIDE + 1..];
 
                 let td = if tlambda > 0 {
-                    let td_u = tdisto_8x8(src_u, &rec_u_block, 8, &segment.psy_config.chroma_csf);
-                    let td_v = tdisto_8x8(src_v, &rec_v_block, 8, &segment.psy_config.chroma_csf);
+                    let td_u = tdisto_8x8_strided(
+                        src_u,
+                        chroma_width,
+                        rec_u,
+                        CHROMA_STRIDE,
+                        &segment.psy_config.chroma_csf,
+                    );
+                    let td_v = tdisto_8x8_strided(
+                        src_v,
+                        chroma_width,
+                        rec_v,
+                        CHROMA_STRIDE,
+                        &segment.psy_config.chroma_csf,
+                    );
                     let td_total = td_u + td_v;
                     (tlambda as i32 * td_total + 128) >> 8
                 } else {
@@ -2466,8 +2403,10 @@ impl<'a> super::Vp8Encoder<'a> {
                 };
 
                 let psy = if segment.psy_config.psy_rd_strength > 0 {
-                    let src_satd = psy::satd_8x8(src_u, 8) + psy::satd_8x8(src_v, 8);
-                    let rec_satd = psy::satd_8x8(&rec_u_block, 8) + psy::satd_8x8(&rec_v_block, 8);
+                    let src_satd =
+                        psy::satd_8x8(src_u, chroma_width) + psy::satd_8x8(src_v, chroma_width);
+                    let rec_satd =
+                        psy::satd_8x8(rec_u, CHROMA_STRIDE) + psy::satd_8x8(rec_v, CHROMA_STRIDE);
                     psy::psy_rd_cost(src_satd, rec_satd, segment.psy_config.psy_rd_strength)
                 } else {
                     0
@@ -2479,20 +2418,12 @@ impl<'a> super::Vp8Encoder<'a> {
             };
 
             // 5. Apply flatness penalty for non-DC modes
-            let rate_penalty = if mode_idx > 0 {
-                // Check if coefficients are flat
-                // (all_levels_uv hoisted outside mode loop)
-                for block_idx in 0..8 {
-                    for i in 0..16 {
-                        all_levels_uv[block_idx * 16 + i] = uv_quant_zz[block_idx][i];
-                    }
-                }
-                if is_flat_coeffs(&all_levels_uv, 8, FLATNESS_LIMIT_UV) {
-                    // Add flatness penalty: FLATNESS_PENALTY * num_blocks
-                    FLATNESS_PENALTY * 8
-                } else {
-                    0
-                }
+            let rate_penalty = if mode_idx > 0
+                && (uv_ac_nz_mask == 0
+                    || is_flat_coeffs(uv_quant_zz.as_flattened(), 8, FLATNESS_LIMIT_UV))
+            {
+                // Add flatness penalty: FLATNESS_PENALTY * num_blocks
+                FLATNESS_PENALTY * 8
             } else {
                 0
             };
@@ -2523,17 +2454,28 @@ impl<'a> super::Vp8Encoder<'a> {
                 best_mode = mode;
                 best_lib_rank = UV_LIB_RANK[mode_idx];
                 if carriable {
-                    let mut zigzag_u = [[0i16; 16]; 4];
-                    let mut zigzag_v = [[0i16; 16]; 4];
-                    zigzag_u.copy_from_slice(&uv_quant_zz[..4]);
-                    zigzag_v.copy_from_slice(&uv_quant_zz[4..]);
-                    carry = Some(alloc::boxed::Box::new(UvWinnerCarry {
-                        recon_u: reconstructed_u,
-                        recon_v: reconstructed_v,
-                        zigzag_u,
-                        zigzag_v,
-                        errs: mode_errs,
-                    }));
+                    match carry.as_mut() {
+                        Some(c) => {
+                            c.recon_u = reconstructed_u;
+                            c.recon_v = reconstructed_v;
+                            c.zigzag_u.copy_from_slice(&uv_quant_zz[..4]);
+                            c.zigzag_v.copy_from_slice(&uv_quant_zz[4..]);
+                            c.errs = mode_errs;
+                        }
+                        None => {
+                            let mut zigzag_u = [[0i16; 16]; 4];
+                            let mut zigzag_v = [[0i16; 16]; 4];
+                            zigzag_u.copy_from_slice(&uv_quant_zz[..4]);
+                            zigzag_v.copy_from_slice(&uv_quant_zz[4..]);
+                            carry = Some(alloc::boxed::Box::new(UvWinnerCarry {
+                                recon_u: reconstructed_u,
+                                recon_v: reconstructed_v,
+                                zigzag_u,
+                                zigzag_v,
+                                errs: mode_errs,
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -2548,8 +2490,8 @@ impl<'a> super::Vp8Encoder<'a> {
 
     /// m6-only (RD_OPT_TRELLIS_ALL) I16-AC trellis arm of the I16 RD loop,
     /// out-of-line so the hot m0-m5 loop body stays small in the
-    /// instruction cache. Fills `y1_quant` (levels, natural order) and
-    /// `y1_dequant` exactly like the fused simple-quant arm.
+    /// instruction cache. Writes `y1_quant_zz` directly in zigzag order and
+    /// `y1_dequant` in natural order, returning a 16-bit non-zero AC block mask.
     #[inline(never)]
     fn i16_rd_trellis_quantize(
         &self,
@@ -2557,9 +2499,9 @@ impl<'a> super::Vp8Encoder<'a> {
         luma_blocks: &[i16; 16 * 16],
         y1_matrix: &crate::encoder::quantize::VP8Matrix,
         segment: &Segment,
-        y1_quant: &mut [[i16; 16]; 16],
+        y1_quant_zz: &mut [[i16; 16]; 16],
         y1_dequant: &mut [[i16; 16]; 16],
-    ) {
+    ) -> u16 {
         let seed_ctx = self.cost_model == crate::encoder::api::CostModel::StrictLibwebpParity;
         let mut top_nz_t = if seed_ctx {
             [
@@ -2581,19 +2523,21 @@ impl<'a> super::Vp8Encoder<'a> {
         } else {
             [false; 4]
         };
+        let mut nz_mask = 0u16;
         for block_idx in 0..16 {
-            let bx = block_idx % 4;
-            let by = block_idx / 4;
+            let bx = block_idx & 3;
+            let by = block_idx >> 2;
             let block_start = block_idx * 16;
             let mut coeffs: [i16; 16] = luma_blocks[block_start..block_start + 16]
                 .try_into()
                 .unwrap();
             coeffs[0] = 0; // DC handled by Y2
             let ctx0 = (u8::from(top_nz_t[bx]) + u8::from(left_nz_t[by])).min(2) as usize;
-            let mut zigzag_levels = [0i16; 16];
+            let dst_zz = &mut y1_quant_zz[block_idx];
+            *dst_zz = [0i16; 16];
             let has_nz = trellis_quantize_block(
                 &mut coeffs,
-                &mut zigzag_levels,
+                dst_zz,
                 y1_matrix,
                 segment.lambda_trellis_i16,
                 1, // first=1 for I16_AC (DC lives in Y2)
@@ -2604,21 +2548,15 @@ impl<'a> super::Vp8Encoder<'a> {
             );
             top_nz_t[bx] = has_nz;
             left_nz_t[by] = has_nz;
-            // Convert zigzag-ordered levels back to natural index so the
-            // downstream cost/reconstruction paths see the same storage
-            // convention as the simple-quant branch.
-            let mut natural = [0i16; 16];
             if has_nz {
-                for n in 1..16 {
-                    natural[crate::encoder::tables::VP8_ZIGZAG[n]] = zigzag_levels[n];
-                }
+                nz_mask |= 1u16 << block_idx;
+                // trellis_quantize_block leaves dequantized values in `coeffs`
+                // (natural order) — keep for reconstruction.
+                y1_dequant[block_idx] = coeffs;
+                y1_dequant[block_idx][0] = 0;
             }
-            y1_quant[block_idx] = natural;
-            // trellis_quantize_block leaves dequantized values in `coeffs`
-            // (natural order) — keep for reconstruction.
-            y1_dequant[block_idx] = coeffs;
-            y1_dequant[block_idx][0] = 0;
         }
+        nz_mask
     }
 
     /// Out-of-line m0-m2 mode selection (the RefineUsingDistortion

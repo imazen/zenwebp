@@ -1736,6 +1736,230 @@ pub(crate) fn idct_add_residue_inplace_with_token(
 // In-place fused IDCT + add_residue for encoder
 // =============================================================================
 
+/// Fused 16-block I16 reconstruction: reads prediction pixels from `pred` and
+/// writes reconstructed interior pixels (`1..17 x 1..17`) into `out` in a
+/// single SIMD dispatch, using `nz_mask` bit `b` to take the DC-only fast path
+/// whenever block `b` has zero AC coefficients.
+pub(crate) fn idct_add_residue_luma16(
+    pred: &[u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+    y2_dequant: &[i32; 16],
+    y1_dequant: &[[i16; 16]; 16],
+    nz_mask: u16,
+    out: &mut [u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+) {
+    incant!(
+        idct_add_residue_luma16_dispatch(pred, y2_dequant, y1_dequant, nz_mask, out),
+        [v3, neon, wasm128, scalar]
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn idct_add_residue_luma16_dispatch_v3(
+    _token: X64V3Token,
+    pred: &[u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+    y2_dequant: &[i32; 16],
+    y1_dequant: &[[i16; 16]; 16],
+    nz_mask: u16,
+    out: &mut [u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+) {
+    const STRIDE: usize = crate::common::prediction::LUMA_STRIDE;
+    let zero = _mm_setzero_si128();
+    let k1k2 = _mm_set_epi16(-30068, -30068, -30068, -30068, 20091, 20091, 20091, 20091);
+    let k2k1 = _mm_set_epi16(20091, 20091, 20091, 20091, -30068, -30068, -30068, -30068);
+    let zero_four = _mm_set_epi16(0, 0, 0, 0, 4, 4, 4, 4);
+
+    for block_idx in 0..16 {
+        let bx = block_idx & 3;
+        let by = block_idx >> 2;
+        let base = (1 + by * 4) * STRIDE + (1 + bx * 4);
+        let p_reg = &pred[base..base + 3 * STRIDE + 4];
+        let o_reg = &mut out[base..base + 3 * STRIDE + 4];
+
+        if (nz_mask >> block_idx) & 1 == 0 {
+            let dc_adj = ((i32::from(y2_dequant[block_idx] as i16) + 4) >> 3) as i16;
+            if dc_adj == 0 {
+                for &off in &[0, STRIDE, STRIDE * 2, STRIDE * 3] {
+                    o_reg[off..off + 4].copy_from_slice(&p_reg[off..off + 4]);
+                }
+            } else {
+                let dc_vec = _mm_set1_epi16(dc_adj);
+                for &off in &[0, STRIDE, STRIDE * 2, STRIDE * 3] {
+                    let pred_bytes: [u8; 4] = p_reg[off..off + 4].try_into().unwrap();
+                    let pred_vec = _mm_cvtsi32_si128(i32::from_ne_bytes(pred_bytes));
+                    let pred_i16 = _mm_unpacklo_epi8(pred_vec, zero);
+                    let sum = _mm_add_epi16(pred_i16, dc_vec);
+                    let packed = _mm_packus_epi16(sum, sum);
+                    let result = _mm_cvtsi128_si32(packed) as u32;
+                    o_reg[off..off + 4].copy_from_slice(&result.to_ne_bytes());
+                }
+            }
+        } else {
+            let (lo, hi) = halves8(&y1_dequant[block_idx]);
+            let in01 = _mm_insert_epi16::<0>(
+                simd_mem::_mm_loadu_si128(lo),
+                y2_dequant[block_idx] as i16 as i32,
+            );
+            let in23 = simd_mem::_mm_loadu_si128(hi);
+            let (t01, t23) = itransform_pass_sse2(_token, in01, in23, k1k2, k2k1);
+            let (res01, res23) = itransform_pass2_sse2(_token, t01, t23, k1k2, k2k1, zero_four);
+
+            macro_rules! store_row {
+                ($res:expr, $off:expr, $hi:expr) => {{
+                    let residual = if $hi {
+                        _mm_unpackhi_epi64($res, $res)
+                    } else {
+                        $res
+                    };
+                    let pred_bytes: [u8; 4] = p_reg[$off..$off + 4].try_into().unwrap();
+                    let pred_vec = _mm_cvtsi32_si128(i32::from_ne_bytes(pred_bytes));
+                    let pred_i16 = _mm_unpacklo_epi8(pred_vec, zero);
+                    let sum = _mm_add_epi16(pred_i16, residual);
+                    let packed = _mm_packus_epi16(sum, sum);
+                    let result = _mm_cvtsi128_si32(packed) as u32;
+                    o_reg[$off..$off + 4].copy_from_slice(&result.to_ne_bytes());
+                }};
+            }
+            store_row!(res01, 0, false);
+            store_row!(res01, STRIDE, true);
+            store_row!(res23, STRIDE * 2, false);
+            store_row!(res23, STRIDE * 3, true);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn idct_add_residue_luma16_dispatch_neon(
+    _token: NeonToken,
+    pred: &[u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+    y2_dequant: &[i32; 16],
+    y1_dequant: &[[i16; 16]; 16],
+    nz_mask: u16,
+    out: &mut [u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+) {
+    const STRIDE: usize = crate::common::prediction::LUMA_STRIDE;
+    for block_idx in 0..16 {
+        let bx = block_idx & 3;
+        let by = block_idx >> 2;
+        let base = (1 + by * 4) * STRIDE + (1 + bx * 4);
+        let p_reg = &pred[base..base + 3 * STRIDE + 4];
+        let o_reg = &mut out[base..base + 3 * STRIDE + 4];
+
+        if (nz_mask >> block_idx) & 1 == 0 {
+            let dc_adj = ((i32::from(y2_dequant[block_idx] as i16) + 4) >> 3) as i16;
+            if dc_adj == 0 {
+                for &off in &[0, STRIDE, STRIDE * 2, STRIDE * 3] {
+                    o_reg[off..off + 4].copy_from_slice(&p_reg[off..off + 4]);
+                }
+            } else {
+                let dc_vec = vdupq_n_s16(dc_adj);
+                for &off in &[0, STRIDE, STRIDE * 2, STRIDE * 3] {
+                    let pred_bytes: [u8; 4] = p_reg[off..off + 4].try_into().unwrap();
+                    let pred_v = vreinterpret_u8_u32(vmov_n_u32(u32::from_ne_bytes(pred_bytes)));
+                    let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pred_v));
+                    let packed = vqmovun_s16(vaddq_s16(pred_i16, dc_vec));
+                    let res = vget_lane_u32::<0>(vreinterpret_u32_u8(packed));
+                    o_reg[off..off + 4].copy_from_slice(&res.to_ne_bytes());
+                }
+            }
+        } else {
+            let (lo, hi) = y1_dequant[block_idx].split_at(8);
+            let in01 = vsetq_lane_s16::<0>(
+                y2_dequant[block_idx] as i16,
+                simd_mem::vld1q_s16(<&[i16; 8]>::try_from(lo).unwrap()),
+            );
+            let in23 = simd_mem::vld1q_s16(<&[i16; 8]>::try_from(hi).unwrap());
+            let (t01, t23) = itransform_pass_neon(_token, in01, in23);
+            let (res01, res23) = itransform_pass_neon(_token, t01, t23);
+
+            let res_rows: [(int16x8_t, bool); 4] =
+                [(res01, false), (res01, true), (res23, false), (res23, true)];
+            let offsets = [0, STRIDE, STRIDE * 2, STRIDE * 3];
+            for (idx, &(res, use_high)) in res_rows.iter().enumerate() {
+                let residual = if use_high {
+                    vcombine_s16(vget_high_s16(res), vget_high_s16(res))
+                } else {
+                    vcombine_s16(vget_low_s16(res), vget_low_s16(res))
+                };
+                let off = offsets[idx];
+                let pred_bytes: [u8; 4] = p_reg[off..off + 4].try_into().unwrap();
+                let pred_v = vreinterpret_u8_u32(vmov_n_u32(u32::from_ne_bytes(pred_bytes)));
+                let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pred_v));
+                let out_v = vrsraq_n_s16::<3>(pred_i16, residual);
+                let packed = vqmovun_s16(out_v);
+                let res_u32 = vget_lane_u32::<0>(vreinterpret_u32_u8(packed));
+                o_reg[off..off + 4].copy_from_slice(&res_u32.to_ne_bytes());
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn idct_add_residue_luma16_dispatch_wasm128(
+    token: Wasm128Token,
+    pred: &[u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+    y2_dequant: &[i32; 16],
+    y1_dequant: &[[i16; 16]; 16],
+    nz_mask: u16,
+    out: &mut [u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+) {
+    *out = *pred;
+    for block_idx in 0..16 {
+        let bx = block_idx & 3;
+        let by = block_idx >> 2;
+        let dc_only = (nz_mask >> block_idx) & 1 == 0;
+        let mut blk = if dc_only {
+            [0i16; 16]
+        } else {
+            y1_dequant[block_idx]
+        };
+        blk[0] = y2_dequant[block_idx] as i16;
+        idct_add_residue_i16_dispatch_wasm128(
+            token,
+            &mut blk,
+            out,
+            1 + by * 4,
+            1 + bx * 4,
+            crate::common::prediction::LUMA_STRIDE,
+            dc_only,
+        );
+    }
+}
+
+#[inline(always)]
+fn idct_add_residue_luma16_dispatch_scalar(
+    _token: ScalarToken,
+    pred: &[u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+    y2_dequant: &[i32; 16],
+    y1_dequant: &[[i16; 16]; 16],
+    nz_mask: u16,
+    out: &mut [u8; crate::common::prediction::LUMA_BLOCK_SIZE],
+) {
+    *out = *pred;
+    for block_idx in 0..16 {
+        let bx = block_idx & 3;
+        let by = block_idx >> 2;
+        let dc_only = (nz_mask >> block_idx) & 1 == 0;
+        let mut blk = if dc_only {
+            [0i16; 16]
+        } else {
+            y1_dequant[block_idx]
+        };
+        blk[0] = y2_dequant[block_idx] as i16;
+        idct_add_residue_i16_dispatch_scalar(
+            ScalarToken,
+            &mut blk,
+            out,
+            1 + by * 4,
+            1 + bx * 4,
+            crate::common::prediction::LUMA_STRIDE,
+            dc_only,
+        );
+    }
+}
+
 /// i16-coefficient variant of `idct_add_residue_inplace` for the encoder's
 /// i16 pipeline (dequantized values are i16-bounded by construction).
 #[inline(always)]
@@ -3515,6 +3739,66 @@ mod tests {
             assert_eq!(
                 ref_block, disp_block,
                 "test case {case_idx}: dispatched IDCT+add_residue differs from reference"
+            );
+        }
+    }
+
+    #[test]
+    fn idct_add_residue_luma16_matches_scalar() {
+        use crate::common::prediction::LUMA_BLOCK_SIZE;
+        let mut s = 0xfeed_face_cafe_babe_u64;
+        let mut next = || -> u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for case in 0..200 {
+            let mut pred = [0u8; LUMA_BLOCK_SIZE];
+            for p in &mut pred {
+                *p = (next() & 0xff) as u8;
+            }
+            let mut y2 = [0i32; 16];
+            let mut y1 = [[0i16; 16]; 16];
+            let mut nz_mask = 0u16;
+            for b in 0..16 {
+                y2[b] = match case % 4 {
+                    0 => 0,
+                    _ => ((next() % 1025) as i32) - 512,
+                };
+                let has_ac = match case % 5 {
+                    0 => false,
+                    1 => true,
+                    _ => (next() & 1) != 0,
+                };
+                if has_ac {
+                    nz_mask |= 1u16 << b;
+                    for k in 1..16 {
+                        y1[b][k] = ((next() % 513) as i16) - 256;
+                    }
+                }
+            }
+            // Pre-initialize out with pred (borders must stay intact, interior overwritten)
+            let mut out_disp = pred;
+            let mut out_scalar = pred;
+            // Poison interior of out_disp so we prove every interior pixel is written from pred
+            for y in 1..17 {
+                for x in 1..17 {
+                    out_disp[y * crate::common::prediction::LUMA_STRIDE + x] ^= 0xA5;
+                }
+            }
+            idct_add_residue_luma16(&pred, &y2, &y1, nz_mask, &mut out_disp);
+            idct_add_residue_luma16_dispatch_scalar(
+                ScalarToken,
+                &pred,
+                &y2,
+                &y1,
+                nz_mask,
+                &mut out_scalar,
+            );
+            assert_eq!(
+                out_disp, out_scalar,
+                "luma16 mismatch case {case} mask {nz_mask:#x}"
             );
         }
     }

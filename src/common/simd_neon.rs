@@ -223,14 +223,26 @@ pub(crate) fn tdisto_4x4_fused_inner(
     stride: usize,
     w: &[u16; 16],
 ) -> i32 {
+    tdisto_4x4_fused_strided_inner(_token, a, stride, b, stride, w)
+}
+
+#[rite]
+pub(crate) fn tdisto_4x4_fused_strided_inner(
+    _token: NeonToken,
+    a: &[u8],
+    a_stride: usize,
+    b: &[u8],
+    b_stride: usize,
+    w: &[u16; 16],
+) -> i32 {
     // Load 4 bytes per row for both blocks, combine into i16 vectors
     // Layout: [a0 a1 a2 a3 b0 b1 b2 b3] per row
 
     // Helper: load 4 bytes from slice, widen to i16
     macro_rules! load_row_pair {
-        ($src_a:expr, $src_b:expr, $off:expr) => {{
-            let a_row = $src_a[$off..].first_chunk::<4>().unwrap();
-            let b_row = $src_b[$off..].first_chunk::<4>().unwrap();
+        ($src_a:expr, $off_a:expr, $src_b:expr, $off_b:expr) => {{
+            let a_row = $src_a[$off_a..].first_chunk::<4>().unwrap();
+            let b_row = $src_b[$off_b..].first_chunk::<4>().unwrap();
             let a_bytes = simd_mem::vld1_u8(&[
                 a_row[0], a_row[1], a_row[2], a_row[3], b_row[0], b_row[1], b_row[2], b_row[3],
             ]);
@@ -238,10 +250,10 @@ pub(crate) fn tdisto_4x4_fused_inner(
         }};
     }
 
-    let mut tmp0 = load_row_pair!(a, b, 0);
-    let mut tmp1 = load_row_pair!(a, b, stride);
-    let mut tmp2 = load_row_pair!(a, b, stride * 2);
-    let mut tmp3 = load_row_pair!(a, b, stride * 3);
+    let mut tmp0 = load_row_pair!(a, 0, b, 0);
+    let mut tmp1 = load_row_pair!(a, a_stride, b, b_stride);
+    let mut tmp2 = load_row_pair!(a, a_stride * 2, b, b_stride * 2);
+    let mut tmp3 = load_row_pair!(a, a_stride * 3, b, b_stride * 3);
     // tmp0 = [a00 a01 a02 a03 b00 b01 b02 b03] as i16
 
     // Vertical Hadamard
