@@ -100,6 +100,17 @@ pub struct VP8Matrix {
 impl VP8Matrix {
     /// Create a new quantization matrix from DC and AC quantizer values
     pub fn new(q_dc: u16, q_ac: u16, matrix_type: MatrixType) -> Self {
+        Self::new_with_sharpen(q_dc, q_ac, matrix_type, true)
+    }
+
+    /// Create a new quantization matrix with optional high-frequency sharpening
+    /// on luma AC (`MatrixType::Y1`).
+    pub(crate) fn new_with_sharpen(
+        q_dc: u16,
+        q_ac: u16,
+        matrix_type: MatrixType,
+        enable_sharpen: bool,
+    ) -> Self {
         let bias_values = match matrix_type {
             MatrixType::Y1 => (96, 110),  // luma-ac
             MatrixType::Y2 => (96, 108),  // luma-dc
@@ -136,8 +147,8 @@ impl VP8Matrix {
             m.zthresh[i] = m.zthresh[1];
         }
 
-        // Apply sharpening for Y1 matrix (luma AC)
-        if matches!(matrix_type, MatrixType::Y1) {
+        // Apply sharpening for Y1 matrix (luma AC) when enabled.
+        if enable_sharpen && matches!(matrix_type, MatrixType::Y1) {
             const SHARPEN_BITS: u32 = 11;
             for (i, &freq_sharpen) in VP8_FREQ_SHARPENING.iter().enumerate() {
                 m.sharpen[i] = ((freq_sharpen as u32 * m.q[i] as u32) >> SHARPEN_BITS) as u16;

@@ -842,7 +842,13 @@ impl Segment {
         method: u8,
         cost_model: crate::encoder::CostModel,
     ) {
-        self.y1_matrix = VP8Matrix::new(self.ydc as u16, self.yac as u16, MatrixType::Y1);
+        let perceptual_m4 = cost_model == crate::encoder::CostModel::ZenwebpDefault && method >= 4;
+        self.y1_matrix = VP8Matrix::new_with_sharpen(
+            self.ydc as u16,
+            self.yac as u16,
+            MatrixType::Y1,
+            !perceptual_m4,
+        );
         self.y2_matrix = VP8Matrix::new(self.y2dc as u16, self.y2ac as u16, MatrixType::Y2);
         self.uv_matrix = VP8Matrix::new(self.uvdc as u16, self.uvac as u16, MatrixType::UV);
 
@@ -853,9 +859,20 @@ impl Segment {
         // lambda_trellis_uv = q^2 << 1
         //
         // q values come from ExpandMatrix which returns the average of the
-        // 16-element quantization matrix: (q_dc + 15*q_ac + 8) >> 4
+        // 16-element quantization matrix: (q_dc + 15*q_ac + 8) >> 4.
+        // Under ZenwebpDefault at m4+, Y2 DC/AC carry a -6 quant delta to
+        // reduce low-frequency blocking; keep q_i16 anchored to the segment's
+        // unshifted quant_index so I16 mode/trellis lambdas remain calibrated
+        // to the AC quantizer step.
         let q_i4 = (self.ydc as u32 + 15 * self.yac as u32 + 8) >> 4;
-        let q_i16 = (self.y2dc as u32 + 15 * self.y2ac as u32 + 8) >> 4;
+        let q_i16 = if perceptual_m4 {
+            let qi = usize::from(self.quant_index.min(127));
+            let base_y2dc = u32::from(DC_QUANT[qi] as u16) * 2;
+            let base_y2ac = u32::from(VP8_AC_TABLE2[qi]);
+            (base_y2dc + 15 * base_y2ac + 8) >> 4
+        } else {
+            (self.y2dc as u32 + 15 * self.y2ac as u32 + 8) >> 4
+        };
         let q_uv = (self.uvdc as u32 + 15 * self.uvac as u32 + 8) >> 4;
 
         self.lambda_trellis_i4 = ((7 * q_i4 * q_i4) >> 3).max(1);

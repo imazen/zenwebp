@@ -2034,7 +2034,10 @@ fn review3_n1_truncated_last_chunk_is_image_data_with_a_conditional_note() {
     };
     let mut cases: Vec<(&str, Vec<u8>, &[u8; 4])> = Vec::new();
     let mut d = build(false);
-    d.pop();
+    // Cut 1 byte of the VP8 payload itself (skipping the optional 1-byte RIFF
+    // even-alignment padding byte when the VP8 payload has odd length).
+    let vp8_pad = chunk_payload(&base, b"VP8 ").len() & 1;
+    d.truncate(d.len() - 1 - vp8_pad);
     cases.push(("VP8 cut 1 byte", d, b"VP8 "));
     let mut d = build(false);
     patch_size(&mut d, b"VP8 ", 100);
