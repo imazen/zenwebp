@@ -2654,7 +2654,7 @@ impl<'a> Vp8Encoder<'a> {
         let collect_mode_hints = self.method <= 1
             && (self.partition_limit < 100
                 || self.cost_model == super::api::CostModel::StrictLibwebpParity);
-        let analysis = analyze_image_cancellable(
+        let full_analysis = analyze_image_cancellable(
             &self.frame.ybuf,
             &self.frame.ubuf,
             &self.frame.vbuf,
@@ -2670,6 +2670,7 @@ impl<'a> Vp8Encoder<'a> {
             stop,
         )
         .map_err(|e| at!(EncodeError::from(e)))?;
+        let analysis = full_analysis.result;
 
         // Auto-detect content type when Preset::Auto is selected.
         // Runs after analyze_image (reuses alpha histogram, nearly free).
@@ -2733,8 +2734,8 @@ impl<'a> Vp8Encoder<'a> {
         self.apply_segment_quantization(quality, &centers, mid_alpha, analysis.uv_alpha_avg);
         self.populate_openloop_activity_lambda(
             &analysis.mb_alphas,
-            &analysis.mb_masking,
-            &analysis.mb_min_activity,
+            &full_analysis.mb_masking,
+            &full_analysis.mb_min_activity,
         );
         Ok(())
     }
@@ -3243,7 +3244,8 @@ impl<'a> Vp8Encoder<'a> {
                     true,
                     stop,
                 )
-                .map_err(|e| at!(EncodeError::from(e)))?;
+                .map_err(|e| at!(EncodeError::from(e)))?
+                .result;
                 self.fast_mb_hints = analysis.mb_mode_hints.unwrap_or_default();
                 self.fast_mb_uv_hints = analysis.mb_uv_hints.unwrap_or_default();
                 uv_alpha_avg = analysis.uv_alpha_avg;
@@ -3388,7 +3390,7 @@ impl PreparedLossyFrame {
             let mb_h = usize::from(height.div_ceil(16));
             let y_stride = mb_w * 16;
             let uv_stride = mb_w * 8;
-            let analysis = analyze_image_cancellable(
+            let full_analysis = analyze_image_cancellable(
                 &y_bytes,
                 &u_bytes,
                 &v_bytes,
@@ -3404,6 +3406,7 @@ impl PreparedLossyFrame {
                 active_stop,
             )
             .map_err(|e| at!(EncodeError::from(e)))?;
+            let analysis = full_analysis.result;
 
             let mut eff_segs = num_segments;
             let auto_tuning = if params.preset == super::api::Preset::Auto {
@@ -3457,8 +3460,8 @@ impl PreparedLossyFrame {
             {
                 Vp8Encoder::compute_openloop_trellis_lambda_scale(
                     &analysis.mb_alphas,
-                    &analysis.mb_masking,
-                    &analysis.mb_min_activity,
+                    &full_analysis.mb_masking,
+                    &full_analysis.mb_min_activity,
                 )
             } else {
                 Vec::new()

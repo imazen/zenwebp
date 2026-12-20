@@ -18,9 +18,9 @@
   </picture>
 </a>
 
-**zenwebp** is a pure-Rust (`#![forbid(unsafe_code)]`) WebP codec that **decodes
-and encodes faster than libwebp while producing smaller lossy files at higher
-perceptual quality** ([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)).
+**zenwebp** is a pure safe-Rust WebP codec that **decodes and encodes faster
+than libwebp while producing smaller lossy files at higher perceptual quality**
+([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)).
 It supports lossy (VP8) and lossless (VP8L) encode and decode, alpha, animation,
 and ICC/EXIF/XMP metadata with no C dependencies, `no_std` + `alloc` support,
 and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
@@ -29,7 +29,7 @@ and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
 
 ```toml
 [dependencies]
-zenwebp = "0.5.0"
+zenwebp = "0.5.1"
 ```
 
 ```rust
@@ -271,7 +271,7 @@ cancel/deadline token see
 ## Features
 
 - **Pure Rust** — no C dependencies, builds anywhere Rust does
-- **`#![forbid(unsafe_code)]`** — memory safety guaranteed; SIMD via safe abstractions
+- **Pure safe-Rust** — memory safety guaranteed; SIMD via safe abstractions
 - **`no_std` compatible** — works with just `alloc`, no standard library needed
 - **SIMD accelerated** — SSE2/SSE4.1/AVX2 on x86, NEON on ARM64, SIMD128 on WASM
 - **Full format support** — lossy, lossless, alpha, animation (encode + decode),
@@ -444,7 +444,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | Feature | zenwebp | libwebp |
 |---------|:-------:|:-------:|
 | Language | Pure Rust | C |
-| Memory safety | :white_check_mark: `#![forbid(unsafe_code)]` | :x: manual C memory management |
+| Memory safety | :white_check_mark: Pure safe-Rust | :x: manual C memory management |
 | no_std + alloc | :white_check_mark: | :x: |
 | WASM | :white_check_mark: | :white_check_mark: via Emscripten |
 | WASM SIMD128 acceleration | :white_check_mark: | :white_check_mark: via SIMDe |
@@ -456,7 +456,7 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 
 ## Performance
 
-Principled comparison of `zenwebp 0.5.0` against fresh upstream C **`libwebp 1.6.0`**
+Principled comparison of `zenwebp 0.5.1` against fresh upstream C **`libwebp 1.6.0`**
 (`main` commit `8d94efe`, CMake Release with full SSE2/SSE4.1/AVX2 runtime
 dispatch) across **75 standard public images (78.1 MPix)** from
 [`imazen/codec-corpus`](https://github.com/imazen/codec-corpus) v1.1.0 (41 CID22
@@ -546,7 +546,7 @@ releases).
 
 ```toml
 [dependencies]
-zenwebp = { version = "0.5.0", default-features = false }
+zenwebp = { version = "0.5.1", default-features = false }
 ```
 
 Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the

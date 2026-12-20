@@ -1,7 +1,7 @@
 # Principled Comparative Study: `zenwebp` vs Upstream C `libwebp` (`2026-12-20`)
 
-Reproducible head-to-head comparison of pure-Rust (`#![forbid(unsafe_code)]`)
-**`zenwebp 0.5.0`** (`e312da0d`) against fresh upstream C **`libwebp 1.6.0`**
+Reproducible head-to-head comparison of pure safe-Rust
+**`zenwebp 0.5.1`** (`e312da0d`) against fresh upstream C **`libwebp 1.6.0`**
 (`main` commit `8d94efe`) across **75 standard public images (78.1 MPix)** covering
 lossy BD-rate (5 independent perceptual metrics + PSNR), lossy encode speed,
 lossy decode speed, lossless encode speed & file size, and lossless decode speed.

@@ -325,10 +325,6 @@ pub enum MbModeHint {
 pub struct AnalysisResult {
     /// Per-macroblock alpha values (finalized, for segment assignment)
     pub mb_alphas: Vec<u8>,
-    /// Per-macroblock perceptual masking alpha (`0` = flat/edge/dark, `255` = textured)
-    pub(crate) mb_masking: Vec<u8>,
-    /// Per-macroblock min-4x4-subblock activity (`0` = contains flat/edge-on-smooth, `255` = isotropic texture)
-    pub(crate) mb_min_activity: Vec<u8>,
     /// Histogram of alpha values
     pub alpha_histogram: [u32; 256],
     /// Average UV alpha across all macroblocks (raw, for UV quant delta)
@@ -344,6 +340,16 @@ pub struct AnalysisResult {
     /// `mb_mode_hints`. libwebp uses this verbatim as the chroma mode at m0
     /// (`refine_uv_mode = 0`); the m1+ SSE refinement supersedes it.
     pub mb_uv_hints: Option<Vec<u8>>,
+}
+
+/// Internal analysis result carrying per-MB perceptual masking stats alongside
+/// the public [`AnalysisResult`] without altering its struct-literal layout.
+pub(crate) struct FullAnalysisResult {
+    pub result: AnalysisResult,
+    /// Per-macroblock perceptual masking alpha (`0` = flat/edge/dark, `255` = textured)
+    pub mb_masking: Vec<u8>,
+    /// Per-macroblock min-4x4-subblock activity (`0` = contains flat/edge-on-smooth, `255` = isotropic texture)
+    pub mb_min_activity: Vec<u8>,
 }
 
 /// Compute the FastMBAnalyze decision for a single macroblock.
@@ -475,6 +481,7 @@ pub(crate) fn analyze_image_with_hint_gate(
         None,
     )
     .expect("infallible when stop is None")
+    .result
 }
 
 /// Cancellable variant of [`analyze_image_with_hint_gate`].
@@ -497,7 +504,7 @@ pub(crate) fn analyze_image_cancellable(
     quality: i32,
     collect_mode_hints: bool,
     stop: Option<&dyn enough::Stop>,
-) -> Result<AnalysisResult, enough::StopReason> {
+) -> Result<FullAnalysisResult, enough::StopReason> {
     let mut it = AnalysisIterator::new(width, height);
     it.reset();
 
@@ -558,22 +565,24 @@ pub(crate) fn analyze_image_cancellable(
         64 // MID_ALPHA default
     };
 
-    Ok(AnalysisResult {
-        mb_alphas,
+    Ok(FullAnalysisResult {
+        result: AnalysisResult {
+            mb_alphas,
+            alpha_histogram,
+            uv_alpha_avg,
+            mb_mode_hints: if collect_mode_hints {
+                Some(mb_mode_hints)
+            } else {
+                None
+            },
+            mb_uv_hints: if collect_mode_hints {
+                Some(mb_uv_hints)
+            } else {
+                None
+            },
+        },
         mb_masking,
         mb_min_activity,
-        alpha_histogram,
-        uv_alpha_avg,
-        mb_mode_hints: if collect_mode_hints {
-            Some(mb_mode_hints)
-        } else {
-            None
-        },
-        mb_uv_hints: if collect_mode_hints {
-            Some(mb_uv_hints)
-        } else {
-            None
-        },
     })
 }
 
