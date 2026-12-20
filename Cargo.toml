@@ -14,7 +14,7 @@ edition = "2024"
 license = "(AGPL-3.0-only OR LicenseRef-Imazen-Commercial) AND (MIT OR Apache-2.0)"
 rust-version = "1.93"
 
-description = "High-performance WebP encoding and decoding in pure Rust"
+description = "Pure-Rust WebP codec — decodes and encodes faster than libwebp with smaller lossy files at higher perceptual quality"
 repository = "https://github.com/imazen/zenwebp"
 documentation = "https://docs.rs/zenwebp"
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]

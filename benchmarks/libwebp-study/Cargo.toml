@@ -1,0 +1,17 @@
+[package]
+name = "zenwebp-libwebp-study"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+zenwebp = { path = "../.." }
+codec-corpus = "1"
+butteraugli = { version = "0.10.0", features = ["zenpsy"] }
+fast-ssim2 = { version = "0.10.1", features = ["zenpsy"] }
+cvvdp = { version = "0.1.0", features = ["zenpsy"] }
+zensim = { git = "https://github.com/imazen/zensim", rev = "f5f25c4", features = ["zenpsy"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
