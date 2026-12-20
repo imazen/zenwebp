@@ -266,6 +266,83 @@ impl PsyTarget {
     }
 }
 
+/// Configuration for an orthogonal secondary veto metric during closed-loop
+/// spatial RDO ([`PsyTarget::with_spatial_rdo`]).
+///
+/// Optimizing solely for a single metric's spatial map can Goodhart its blind
+/// spots (for example, SSIMULACRA2 solo trading away Butteraugli / CVVDP peak
+/// fidelity). Pairing the primary metric with a deferred veto metric via
+/// [`EncodeRequest::encode_to_metric_with_veto`](super::api::EncodeRequest::encode_to_metric_with_veto)
+/// (or its `preparable` / `prepared` variants) evaluates the veto metric **only**
+/// on spatial-RDO candidates that already beat the baseline winner on the
+/// primary metric (zero cost during the quality search).
+///
+/// If a spatial-RDO candidate regresses the veto metric by more than
+/// `max_regression` (in the veto metric's own score units, polarity read from
+/// its [`zenpsy_api::ScoreSpec`]), the candidate is rejected. When
+/// [`Self::with_damped_retry`] is enabled (default), one damped (`0.5×`)
+/// spatial-RDO retry is attempted before falling back to the baseline winner.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct PsyVeto {
+    score_key: Option<Cow<'static, str>>,
+    max_regression: f64,
+    damped_retry: bool,
+}
+
+impl PsyVeto {
+    /// Create a veto configuration allowing at most `max_regression` regression
+    /// (in the veto metric's own score units; `0.0` = strictly non-regressing).
+    ///
+    /// Negative values are clamped to `0.0`.
+    #[must_use]
+    pub fn new(max_regression: f64) -> Self {
+        Self {
+            score_key: None,
+            max_regression: if max_regression.is_finite() {
+                max_regression.max(0.0)
+            } else {
+                0.0
+            },
+            damped_retry: true,
+        }
+    }
+
+    /// Select a specific score key on the veto metric instead of its primary
+    /// score (for example `"butteraugli_pnorm3"`).
+    #[must_use]
+    pub fn with_score_key(mut self, key: impl Into<Cow<'static, str>>) -> Self {
+        self.score_key = Some(key.into());
+        self
+    }
+
+    /// Whether to run a single damped (`0.5×` strength) spatial-RDO retry when
+    /// all full-strength candidates are vetoed. Defaults to `true`.
+    #[must_use]
+    pub const fn with_damped_retry(mut self, enabled: bool) -> Self {
+        self.damped_retry = enabled;
+        self
+    }
+
+    /// Maximum allowed regression in the veto metric's native units.
+    #[must_use]
+    pub const fn max_regression(&self) -> f64 {
+        self.max_regression
+    }
+
+    /// Configured veto score key, or `None` for the veto metric's primary score.
+    #[must_use]
+    pub fn score_key(&self) -> Option<&str> {
+        self.score_key.as_deref()
+    }
+
+    /// Whether damped retry on veto is enabled.
+    #[must_use]
+    pub const fn damped_retry(&self) -> bool {
+        self.damped_retry
+    }
+}
+
 /// Output of closed-loop perceptual targeting.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -279,6 +356,7 @@ pub struct PsyEncodeResult {
     passes: u8,
     target_met: bool,
     spatial_rdo_applied: bool,
+    spatial_rdo_vetoed: bool,
     stats: EncodeStats,
 }
 
@@ -345,6 +423,13 @@ impl PsyEncodeResult {
         self.spatial_rdo_applied
     }
 
+    /// Whether a configured [`PsyVeto`] rejected spatial-RDO refinement and
+    /// preserved the baseline bitstream instead.
+    #[must_use]
+    pub const fn spatial_rdo_vetoed(&self) -> bool {
+        self.spatial_rdo_vetoed
+    }
+
     /// Encoder statistics for the selected bitstream.
     #[must_use]
     pub const fn stats(&self) -> &EncodeStats {
@@ -386,7 +471,11 @@ struct SpatialMapRequest<'a> {
     height: u32,
     num_segments: usize,
     rdo_strength: f32,
+    mb_alphas: Option<&'a [u8]>,
 }
+
+type VetoScorer<'a> =
+    &'a mut dyn FnMut(&FrameView<'_>, EvalOpts<'_>) -> EncodeResult<(f64, Direction)>;
 
 struct MetricScaleHint {
     tolerance: f64,
@@ -626,6 +715,7 @@ fn extract_spatial_plan_from_map(
         req.height,
         req.num_segments,
         req.rdo_strength,
+        req.mb_alphas,
     )?;
     Ok(plan.is_active().then_some(plan))
 }
@@ -816,6 +906,7 @@ fn finalize_result(
     best_fallback: Option<TrialCandidate>,
     target: &PsyTarget,
     passes: u8,
+    spatial_rdo_vetoed: bool,
 ) -> EncodeResult<PsyEncodeResult> {
     if let Some(winner) = best_meeting {
         return Ok(PsyEncodeResult {
@@ -828,6 +919,7 @@ fn finalize_result(
             passes,
             target_met: true,
             spatial_rdo_applied: winner.spatial_rdo_applied,
+            spatial_rdo_vetoed,
             stats: winner.stats,
         });
     }
@@ -858,6 +950,7 @@ fn finalize_result(
         passes,
         target_met: false,
         spatial_rdo_applied: fallback.spatial_rdo_applied,
+        spatial_rdo_vetoed,
         stats: fallback.stats,
     })
 }
@@ -871,6 +964,7 @@ fn run_psy_search<F>(
     hint: MetricScaleHint,
     stop: &dyn enough::Stop,
     progress: &dyn EncodeProgress,
+    veto: Option<(&PsyVeto, VetoScorer<'_>)>,
     mut score_fn: F,
 ) -> EncodeResult<PsyEncodeResult>
 where
@@ -905,6 +999,7 @@ where
             &mut decode_buf,
             stop,
             progress,
+            veto,
             &mut score_fn,
         )
     } else {
@@ -920,6 +1015,86 @@ where
     }
 }
 
+/// Decode a trial WebP and evaluate the deferred veto metric on it.
+#[allow(clippy::too_many_arguments)]
+fn decode_and_score_veto(
+    webp: &[u8],
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+    decode_buf: &mut [u8],
+    stop: &dyn enough::Stop,
+    veto_fn: VetoScorer<'_>,
+) -> EncodeResult<(f64, Direction)> {
+    stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+    let dec_cfg = DecodeConfig::default().limits(Limits::none());
+    let req = DecodeRequest::new(&dec_cfg, webp).stop(stop);
+    if has_alpha {
+        req.decode_rgba_into(decode_buf).map_err(map_decode_error)?;
+    } else {
+        req.decode_rgb_into(decode_buf).map_err(map_decode_error)?;
+    }
+    let fmt = if has_alpha {
+        &formats::RGBA8_SRGB
+    } else {
+        &formats::RGB8_SRGB
+    };
+    let view = PixelView::from_bytes(decode_buf, width, height, fmt)
+        .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+    let frame = FrameView::from(view);
+    let stop_pulse = how_far::StopOnly::borrowed(stop);
+    let eval_opts = EvalOpts::new().with_pulse(&stop_pulse);
+    veto_fn(&frame, eval_opts)
+}
+
+/// Whether `cand` strictly improves on the baseline `winner` under the primary
+/// targeting objective (meeting target at smaller bytes, or better score at
+/// `<=` bytes, or closer fallback when baseline missed target).
+fn spatial_beats_baseline(cand: &TrialCandidate, base: &TrialCandidate, base_met: bool) -> bool {
+    if !cand.under_byte_cap {
+        return false;
+    }
+    if base_met {
+        if cand.margin < 0.0 {
+            return false;
+        }
+        cand.webp.len() < base.webp.len()
+            || (cand.webp.len() <= base.webp.len() && cand.margin > base.margin)
+    } else {
+        cand.margin >= 0.0
+            || cand.margin > base.margin
+            || (cand.margin == base.margin && cand.webp.len() < base.webp.len())
+    }
+}
+
+/// Sort beating spatial-RDO candidates best-first (meeting target first, then
+/// smallest byte size, then highest score margin).
+fn sort_spatial_candidates(cands: &mut [TrialCandidate], base_met: bool) {
+    cands.sort_by(|a, b| {
+        if base_met {
+            a.webp
+                .len()
+                .cmp(&b.webp.len())
+                .then_with(|| b.margin.total_cmp(&a.margin))
+        } else {
+            let a_met = a.margin >= 0.0;
+            let b_met = b.margin >= 0.0;
+            b_met.cmp(&a_met).then_with(|| {
+                if a_met {
+                    a.webp
+                        .len()
+                        .cmp(&b.webp.len())
+                        .then_with(|| b.margin.total_cmp(&a.margin))
+                } else {
+                    b.margin
+                        .total_cmp(&a.margin)
+                        .then_with(|| a.webp.len().cmp(&b.webp.len()))
+                }
+            })
+        }
+    });
+}
+
 /// VP8 lossy perceptual targeting with hoisted YUV/analysis/ALPH reuse.
 #[allow(clippy::too_many_arguments)]
 fn run_vp8_psy_search<F>(
@@ -930,6 +1105,7 @@ fn run_vp8_psy_search<F>(
     decode_buf: &mut [u8],
     stop: &dyn enough::Stop,
     progress: &dyn EncodeProgress,
+    mut veto: Option<(&PsyVeto, VetoScorer<'_>)>,
     score_fn: &mut F,
 ) -> EncodeResult<PsyEncodeResult>
 where
@@ -1186,16 +1362,21 @@ where
         }
     }
 
-    // Optional closed-loop MapView spatial RDO refinement pass on the converged
-    // winner: requests the metric's error map ONCE, derives per-MB lambda +
-    // 4-segment spatial guidance (incorporating `spatial_cues` when attached),
-    // encodes one refinement pass at the winning quality, and keeps it when it
-    // improves on the baseline winner.
+    // Optional closed-loop MapView spatial RDO refinement on the converged
+    // winner: requests the metric's error map ONCE, derives SNS-preserving
+    // activity-normalized per-MB lambda + alpha bias (weighted by
+    // `spatial_cues` when attached), runs up to 4 fast `q` re-centering trials
+    // to convert quality lift into iso-quality byte savings, and applies an
+    // optional deferred `PsyVeto` check (with 0.5x damped retry) before
+    // accepting the refined bitstream.
+    let mut spatial_rdo_vetoed = false;
     if target.spatial_rdo && target.spatial_rdo_strength > 0.0 {
-        let base_winner = best_meeting.as_ref().or(best_fallback.as_ref());
-        if let Some(winner) = base_winner {
-            let winner_q = winner.quality;
-            let winner_webp_len = winner.webp.len();
+        let base_met = best_meeting.is_some();
+        let base_winner_q = best_meeting
+            .as_ref()
+            .or(best_fallback.as_ref())
+            .map(|w| w.quality);
+        if let Some(winner_q) = base_winner_q {
             let sreq = SpatialMapRequest {
                 map_key: target.map_key(),
                 cues: input.spatial_cues,
@@ -1204,9 +1385,16 @@ where
                 height: input.height,
                 num_segments: prepared.effective_num_segments(),
                 rdo_strength: target.spatial_rdo_strength,
+                mb_alphas: prepared.cached_mb_alphas(),
             };
+            let base_webp = best_meeting
+                .as_ref()
+                .or(best_fallback.as_ref())
+                .unwrap()
+                .webp
+                .as_slice();
             let map_eval = decode_and_score(
-                &winner.webp,
+                base_webp,
                 input.width,
                 input.height,
                 ref_has_alpha,
@@ -1215,70 +1403,202 @@ where
                 Some(sreq),
                 score_fn,
             )?;
+
             if let Some(plan) = map_eval.spatial_plan {
-                let p = ScaledProgress::for_pass(
-                    progress,
-                    usize::from(total_passes),
-                    usize::from(total_passes) + 1,
-                );
-                total_passes = total_passes.saturating_add(1);
-                let (vp8_frame, mut stats) =
-                    prepared.encode_trial_with_spatial(winner_q as u8, &plan, stop, &p)?;
-                let mut webp = Vec::with_capacity(vp8_frame.len() + 64);
-                stats.coded_size = write_webp_container(
-                    &mut webp,
-                    input.width,
-                    input.height,
-                    b"VP8 ",
-                    &vp8_frame,
-                    pre_encoded_alpha.as_deref(),
-                    lossy_with_alpha,
-                    input.icc_profile,
-                    input.exif_metadata,
-                    input.xmp_metadata,
-                );
-                let under_byte_cap = target
-                    .max_bytes
-                    .is_none_or(|cap| webp.len() <= cap as usize);
-                if under_byte_cap {
-                    let refined = decode_and_score(
-                        &webp,
-                        input.width,
-                        input.height,
-                        ref_has_alpha,
-                        decode_buf,
-                        stop,
-                        None,
-                        score_fn,
-                    )?;
-                    let margin =
-                        signed_margin(refined.value, target.target_score, refined.direction);
-                    let refined_cand = TrialCandidate {
-                        webp,
-                        score: refined.value,
-                        score_key: refined.key,
-                        direction: refined.direction,
-                        margin,
-                        quality: winner_q,
-                        near_lossless: None,
-                        stats,
-                        under_byte_cap: true,
-                        spatial_rdo_applied: true,
+                let mut run_spatial_recenter =
+                    |active_plan: &SpatialMbPlan,
+                     max_steps: u8,
+                     total_passes: &mut u8,
+                     decode_buf: &mut [u8]|
+                     -> EncodeResult<Vec<TrialCandidate>> {
+                        let mut beating = Vec::new();
+                        let mut r_lo: Option<(f32, f64)> = None;
+                        let mut r_hi: Option<(f32, f64)> = None;
+                        let mut tried_q: Vec<u8> = Vec::with_capacity(usize::from(max_steps));
+                        let mut cur_q = winner_q;
+
+                        for step in 0..max_steps {
+                            let qi = cur_q.clamp(min_q, max_q).round();
+                            if tried_q.contains(&(qi as u8)) {
+                                break;
+                            }
+                            tried_q.push(qi as u8);
+
+                            let p = ScaledProgress::for_pass(
+                                progress,
+                                usize::from(*total_passes),
+                                usize::from(*total_passes) + 1,
+                            );
+                            *total_passes = total_passes.saturating_add(1);
+                            let (vp8_frame, mut stats) = prepared.encode_trial_with_spatial(
+                                qi as u8,
+                                active_plan,
+                                stop,
+                                &p,
+                            )?;
+                            let mut webp = Vec::with_capacity(vp8_frame.len() + 64);
+                            stats.coded_size = write_webp_container(
+                                &mut webp,
+                                input.width,
+                                input.height,
+                                b"VP8 ",
+                                &vp8_frame,
+                                pre_encoded_alpha.as_deref(),
+                                lossy_with_alpha,
+                                input.icc_profile,
+                                input.exif_metadata,
+                                input.xmp_metadata,
+                            );
+                            let under_byte_cap = target
+                                .max_bytes
+                                .is_none_or(|cap| webp.len() <= cap as usize);
+                            if !under_byte_cap {
+                                cur_q = (qi - 4.0).max(min_q);
+                                continue;
+                            }
+                            let refined = decode_and_score(
+                                &webp,
+                                input.width,
+                                input.height,
+                                ref_has_alpha,
+                                decode_buf,
+                                stop,
+                                None,
+                                score_fn,
+                            )?;
+                            let margin = signed_margin(
+                                refined.value,
+                                target.target_score,
+                                refined.direction,
+                            );
+                            let cand = TrialCandidate {
+                                webp,
+                                score: refined.value,
+                                score_key: refined.key,
+                                direction: refined.direction,
+                                margin,
+                                quality: qi,
+                                near_lossless: None,
+                                stats,
+                                under_byte_cap: true,
+                                spatial_rdo_applied: true,
+                            };
+                            let base_ref =
+                                best_meeting.as_ref().or(best_fallback.as_ref()).unwrap();
+                            if spatial_beats_baseline(&cand, base_ref, base_met) {
+                                beating.push(cand);
+                            }
+
+                            if margin >= 0.0 {
+                                if r_hi.is_none_or(|(qh, _)| qi < qh) {
+                                    r_hi = Some((qi, margin));
+                                }
+                            } else if r_lo.is_none_or(|(ql, _)| qi > ql) {
+                                r_lo = Some((qi, margin));
+                            }
+
+                            if let (Some((ql, ml)), Some((qh, mh))) = (r_lo, r_hi) {
+                                if qh - ql <= 1.0 {
+                                    break;
+                                }
+                                let t = ((-ml) / (mh - ml).max(1e-9)).clamp(0.2, 0.8);
+                                let next = (ql + t as f32 * (qh - ql)).round();
+                                cur_q = if next <= ql {
+                                    ql + 1.0
+                                } else if next >= qh {
+                                    qh - 1.0
+                                } else {
+                                    next
+                                };
+                            } else if margin >= 0.0 {
+                                let jump = if step == 0 { 4.0 } else { 8.0 };
+                                cur_q = (qi - jump).max(min_q);
+                            } else {
+                                let jump = if step == 0 { 3.0 } else { 6.0 };
+                                cur_q = (qi + jump).min(max_q);
+                            }
+                        }
+
+                        sort_spatial_candidates(&mut beating, base_met);
+                        Ok(beating)
                     };
-                    // Prefer the spatial-RDO bitstream whenever it beats the
-                    // baseline under `record_candidate`, OR when both meet the
-                    // target and spatial RDO achieves strictly better score at
-                    // <= baseline bytes.
-                    let strictly_better_at_same_or_smaller = if let Some(ref prev) = best_meeting {
-                        refined_cand.margin > prev.margin
-                            && refined_cand.webp.len() <= winner_webp_len
+
+                let full_cands = run_spatial_recenter(&plan, 4, &mut total_passes, decode_buf)?;
+                if !full_cands.is_empty() {
+                    let chosen = if let Some((veto_cfg, ref mut veto_fn)) = veto {
+                        // Deferred veto: score baseline ONCE only because at least one
+                        // spatial candidate beat baseline on the primary metric.
+                        let base_webp = best_meeting
+                            .as_ref()
+                            .or(best_fallback.as_ref())
+                            .unwrap()
+                            .webp
+                            .as_slice();
+                        let (base_v, v_dir) = decode_and_score_veto(
+                            base_webp,
+                            input.width,
+                            input.height,
+                            ref_has_alpha,
+                            decode_buf,
+                            stop,
+                            *veto_fn,
+                        )?;
+                        let pick_passing =
+                            |cands: Vec<TrialCandidate>,
+                             decode_buf: &mut [u8],
+                             veto_fn: VetoScorer<'_>|
+                             -> EncodeResult<Option<TrialCandidate>> {
+                                for cand in cands {
+                                    let (cand_v, cand_dir) = decode_and_score_veto(
+                                        &cand.webp,
+                                        input.width,
+                                        input.height,
+                                        ref_has_alpha,
+                                        decode_buf,
+                                        stop,
+                                        veto_fn,
+                                    )?;
+                                    let dir = if cand_dir == v_dir { v_dir } else { cand_dir };
+                                    let delta = signed_margin(cand_v, base_v, dir);
+                                    if delta >= -veto_cfg.max_regression {
+                                        return Ok(Some(cand));
+                                    }
+                                }
+                                Ok(None)
+                            };
+
+                        if let Some(accepted) = pick_passing(full_cands, decode_buf, *veto_fn)? {
+                            Some(accepted)
+                        } else if veto_cfg.damped_retry {
+                            let damped_plan = plan.damped(0.5);
+                            let damped_cands = run_spatial_recenter(
+                                &damped_plan,
+                                2,
+                                &mut total_passes,
+                                decode_buf,
+                            )?;
+                            if let Some(accepted) =
+                                pick_passing(damped_cands, decode_buf, *veto_fn)?
+                            {
+                                Some(accepted)
+                            } else {
+                                spatial_rdo_vetoed = true;
+                                None
+                            }
+                        } else {
+                            spatial_rdo_vetoed = true;
+                            None
+                        }
                     } else {
-                        false
+                        full_cands.into_iter().next()
                     };
-                    if strictly_better_at_same_or_smaller {
-                        best_meeting = Some(refined_cand);
-                    } else {
-                        record_candidate(&mut best_meeting, &mut best_fallback, refined_cand);
+
+                    if let Some(accepted) = chosen {
+                        if accepted.margin >= 0.0 {
+                            best_meeting = Some(accepted);
+                        } else {
+                            best_fallback = Some(accepted);
+                        }
                     }
                 }
             }
@@ -1288,7 +1608,13 @@ where
     progress
         .on_progress(100)
         .map_err(|e| at!(EncodeError::from(e)))?;
-    finalize_result(best_meeting, best_fallback, target, total_passes)
+    finalize_result(
+        best_meeting,
+        best_fallback,
+        target,
+        total_passes,
+        spatial_rdo_vetoed,
+    )
 }
 
 /// VP8L lossless perceptual targeting via binary search over the 6 discrete
@@ -1470,7 +1796,48 @@ where
     progress
         .on_progress(100)
         .map_err(|e| at!(EncodeError::from(e)))?;
-    finalize_result(best_meeting, best_fallback, target, passes)
+    finalize_result(best_meeting, best_fallback, target, passes, false)
+}
+
+/// Extract the configured (or primary) score and direction from a `PreparedReference` view.
+fn extract_score_from_prepared<P: WarmReference>(
+    prepared: &mut PreparedReference<P>,
+    candidate: &FrameView<'_>,
+    eval_opts: EvalOpts<'_>,
+    requested_key: Option<&str>,
+) -> EncodeResult<(f64, Direction)> {
+    let mut extracted: Option<EncodeResult<(f64, Direction)>> = None;
+    prepared
+        .with_evaluation(candidate, eval_opts, &mut |view| -> MetricResult<()> {
+            let score = match requested_key {
+                Some(key) => view.score(key).ok_or_else(|| {
+                    at!(EncodeError::Metric(format!(
+                        "veto metric did not emit requested score key `{key}`"
+                    )))
+                }),
+                None => view.primary_score().ok_or_else(|| {
+                    at!(EncodeError::Metric("veto metric emitted no scores".into()))
+                }),
+            }
+            .and_then(|s| {
+                let direction = s.spec.direction();
+                if !matches!(direction, Direction::Higher | Direction::Lower) {
+                    return Err(at!(EncodeError::Metric(format!(
+                        "veto score `{}` has non-ordered direction ({direction:?})",
+                        s.spec.key()
+                    ))));
+                }
+                Ok((s.value, direction))
+            });
+            extracted = Some(score);
+            Ok(())
+        })
+        .map_err(map_metric_error)?;
+    extracted.unwrap_or_else(|| {
+        Err(at!(EncodeError::Metric(
+            "veto metric emitted no scores".into()
+        )))
+    })
 }
 
 /// Entry point for [`EncodeRequest::encode_to_metric`](super::api::EncodeRequest::encode_to_metric).
@@ -1482,22 +1849,92 @@ pub(crate) fn encode_to_metric<M: Metric + ?Sized>(
     stop: &dyn enough::Stop,
     progress: &dyn EncodeProgress,
 ) -> EncodeResult<PsyEncodeResult> {
+    encode_to_metric_inner(input, metric, target, None, stop, progress)
+}
+
+/// Entry point for [`EncodeRequest::encode_to_metric_with_veto`](super::api::EncodeRequest::encode_to_metric_with_veto).
+#[track_caller]
+pub(crate) fn encode_to_metric_with_veto<M: Metric + ?Sized, V: Metric + ?Sized>(
+    input: PsyEncodeInput<'_>,
+    metric: &mut M,
+    target: &PsyTarget,
+    veto_metric: &mut V,
+    veto: &PsyVeto,
+    stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
+) -> EncodeResult<PsyEncodeResult> {
     let ref_pixels = ReferencePixels::prepare(&input)?;
     let reference = ref_pixels.frame_view(input.width, input.height)?;
+    let veto_key = veto.score_key();
+    let mut veto_fn =
+        |candidate: &FrameView<'_>, eval_opts: EvalOpts<'_>| -> EncodeResult<(f64, Direction)> {
+            let eval = zenpsy_api::score(veto_metric, &reference, candidate, eval_opts)
+                .map_err(map_metric_error)?;
+            let m = extract_score(&eval, veto_key)?;
+            Ok((m.value, m.direction))
+        };
+    encode_to_metric_with_ref(
+        &input,
+        &reference,
+        ref_pixels.has_alpha(),
+        metric,
+        target,
+        Some((veto, &mut veto_fn)),
+        stop,
+        progress,
+    )
+}
+
+#[track_caller]
+fn encode_to_metric_inner<M: Metric + ?Sized>(
+    input: PsyEncodeInput<'_>,
+    metric: &mut M,
+    target: &PsyTarget,
+    veto: Option<(&PsyVeto, VetoScorer<'_>)>,
+    stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
+) -> EncodeResult<PsyEncodeResult> {
+    let ref_pixels = ReferencePixels::prepare(&input)?;
+    let reference = ref_pixels.frame_view(input.width, input.height)?;
+    encode_to_metric_with_ref(
+        &input,
+        &reference,
+        ref_pixels.has_alpha(),
+        metric,
+        target,
+        veto,
+        stop,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+fn encode_to_metric_with_ref<M: Metric + ?Sized>(
+    input: &PsyEncodeInput<'_>,
+    reference: &FrameView<'_>,
+    ref_has_alpha: bool,
+    metric: &mut M,
+    target: &PsyTarget,
+    veto: Option<(&PsyVeto, VetoScorer<'_>)>,
+    stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
+) -> EncodeResult<PsyEncodeResult> {
     let metric_id = metric.id();
     let spec_key = metric.score_specs().first().map(|s| s.key());
     let hint = infer_scale_hint(target, Some(metric_id.family()), spec_key);
     let requested_key = target.score_key();
 
     run_psy_search(
-        &input,
+        input,
         target,
-        ref_pixels.has_alpha(),
+        ref_has_alpha,
         hint,
         stop,
         progress,
+        veto,
         |candidate, eval_opts, spatial_req| {
-            let eval = match zenpsy_api::score(metric, &reference, candidate, eval_opts) {
+            let eval = match zenpsy_api::score(metric, reference, candidate, eval_opts) {
                 Ok(e) => e,
                 Err(err)
                     if spatial_req.is_some_and(|r| r.map_key.is_none())
@@ -1545,7 +1982,68 @@ pub(crate) fn encode_to_preparable_metric<M: PrepareReference + ?Sized>(
     let mut prepared =
         zenpsy_api::prepare_reference(metric, &reference, prep_opts).map_err(map_metric_error)?;
 
-    encode_to_prepared_with_hint(input, &mut prepared, target, hint, stop, progress)
+    encode_to_prepared_with_hint(input, &mut prepared, target, hint, None, stop, progress)
+}
+
+/// Entry point for [`EncodeRequest::encode_to_preparable_metric_with_veto`](super::api::EncodeRequest::encode_to_preparable_metric_with_veto).
+///
+/// Lazily prepares `veto_metric` only if a spatial-RDO candidate beats the
+/// baseline winner on the primary metric (zero setup cost otherwise).
+#[track_caller]
+pub(crate) fn encode_to_preparable_metric_with_veto<
+    M: PrepareReference + ?Sized,
+    V: PrepareReference + ?Sized,
+>(
+    input: PsyEncodeInput<'_>,
+    metric: &M,
+    target: &PsyTarget,
+    veto_metric: &V,
+    veto: &PsyVeto,
+    stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
+) -> EncodeResult<PsyEncodeResult> {
+    let ref_pixels = ReferencePixels::prepare(&input)?;
+    let reference = ref_pixels.frame_view(input.width, input.height)?;
+    let metric_id = metric.id();
+    let spec_key = metric.score_specs().first().map(|s| s.key());
+    let hint = infer_scale_hint(target, Some(metric_id.family()), spec_key);
+
+    let stop_pulse = how_far::StopOnly::borrowed(stop);
+    let prep_opts = EvalOpts::new().with_pulse(&stop_pulse);
+    let mut prepared =
+        zenpsy_api::prepare_reference(metric, &reference, prep_opts).map_err(map_metric_error)?;
+
+    let mut lazy_veto_prepared: Option<PreparedReference<V::Prepared>> = None;
+    let veto_key = veto.score_key();
+    let mut veto_fn =
+        |candidate: &FrameView<'_>, eval_opts: EvalOpts<'_>| -> EncodeResult<(f64, Direction)> {
+            if lazy_veto_prepared.is_none() {
+                let sp = how_far::StopOnly::borrowed(stop);
+                let vp = zenpsy_api::prepare_reference(
+                    veto_metric,
+                    &reference,
+                    EvalOpts::new().with_pulse(&sp),
+                )
+                .map_err(map_metric_error)?;
+                lazy_veto_prepared = Some(vp);
+            }
+            extract_score_from_prepared(
+                lazy_veto_prepared.as_mut().unwrap(),
+                candidate,
+                eval_opts,
+                veto_key,
+            )
+        };
+
+    encode_to_prepared_with_hint(
+        input,
+        &mut prepared,
+        target,
+        hint,
+        Some((veto, &mut veto_fn)),
+        stop,
+        progress,
+    )
 }
 
 /// Entry point for [`EncodeRequest::encode_to_prepared_metric`](super::api::EncodeRequest::encode_to_prepared_metric).
@@ -1558,15 +2056,45 @@ pub(crate) fn encode_to_prepared_metric<P: WarmReference>(
     progress: &dyn EncodeProgress,
 ) -> EncodeResult<PsyEncodeResult> {
     let hint = infer_scale_hint(target, None, None);
-    encode_to_prepared_with_hint(input, prepared, target, hint, stop, progress)
+    encode_to_prepared_with_hint(input, prepared, target, hint, None, stop, progress)
 }
 
+/// Entry point for [`EncodeRequest::encode_to_prepared_metric_with_veto`](super::api::EncodeRequest::encode_to_prepared_metric_with_veto).
+#[track_caller]
+pub(crate) fn encode_to_prepared_metric_with_veto<P: WarmReference, V: WarmReference>(
+    input: PsyEncodeInput<'_>,
+    prepared: &mut PreparedReference<P>,
+    target: &PsyTarget,
+    veto_prepared: &mut PreparedReference<V>,
+    veto: &PsyVeto,
+    stop: &dyn enough::Stop,
+    progress: &dyn EncodeProgress,
+) -> EncodeResult<PsyEncodeResult> {
+    let hint = infer_scale_hint(target, None, None);
+    let veto_key = veto.score_key();
+    let mut veto_fn =
+        |candidate: &FrameView<'_>, eval_opts: EvalOpts<'_>| -> EncodeResult<(f64, Direction)> {
+            extract_score_from_prepared(veto_prepared, candidate, eval_opts, veto_key)
+        };
+    encode_to_prepared_with_hint(
+        input,
+        prepared,
+        target,
+        hint,
+        Some((veto, &mut veto_fn)),
+        stop,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn encode_to_prepared_with_hint<P: WarmReference>(
     input: PsyEncodeInput<'_>,
     prepared: &mut PreparedReference<P>,
     target: &PsyTarget,
     hint: MetricScaleHint,
+    veto: Option<(&PsyVeto, VetoScorer<'_>)>,
     stop: &dyn enough::Stop,
     progress: &dyn EncodeProgress,
 ) -> EncodeResult<PsyEncodeResult> {
@@ -1580,6 +2108,7 @@ fn encode_to_prepared_with_hint<P: WarmReference>(
         hint,
         stop,
         progress,
+        veto,
         |candidate, eval_opts, spatial_req| {
             let mut extracted: Option<EncodeResult<MeasuredScore>> = None;
             let res = prepared.with_evaluation(candidate, eval_opts, &mut |view| -> MetricResult<()> {

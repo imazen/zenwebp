@@ -94,6 +94,7 @@ struct CachedSegmentAnalysis {
     centers: [u8; 4],
     mid_alpha: i32,
     segment_map: Vec<u8>,
+    mb_alphas: Vec<u8>,
     uv_alpha_avg: i32,
     /// Resolved `(sns_strength, filter_strength, filter_sharpness, num_segments)`
     /// when `Preset::Auto` classified the YUV frame.
@@ -514,12 +515,9 @@ struct Vp8Encoder<'a> {
     /// Optional per-MB fixed-point 8.8 lambda multiplier (`256 = 1.0x`) from
     /// [`zenpsy_api`] spatial RDO guidance. Empty means uniform `1.0x` (zero cost).
     mb_lambda_scale: Vec<u16>,
-    /// Optional per-MB alpha bias (`-48..=48`) applied before k-means segment
-    /// assignment on 1-pass cue-guided encodes.
+    /// Optional per-MB alpha bias (`-80..=80`) added to DCT `mb_alphas` before
+    /// k-means segment assignment for spatial RDO guidance.
     mb_alpha_bias: Option<Vec<i8>>,
-    /// Optional explicit per-MB segment assignment overriding k-means for
-    /// 2-pass closed-loop `MapView` spatial RDO.
-    segment_map_override: Option<Vec<u8>>,
     /// Loop filter strength (0-100)
     filter_strength: u8,
     /// Loop filter sharpness (0-7)
@@ -637,7 +635,6 @@ impl<'a> Vp8Encoder<'a> {
             segment_quant_overrides: None,
             mb_lambda_scale: Vec::new(),
             mb_alpha_bias: None,
-            segment_map_override: None,
             filter_strength: 60,
             filter_sharpness: 0,
             num_segments: 4,
@@ -1499,14 +1496,9 @@ impl<'a> Vp8Encoder<'a> {
         if let Some(plan) = &params.spatial_guidance {
             self.mb_lambda_scale = plan.mb_lambda_scale.clone();
             self.mb_alpha_bias = plan.mb_alpha_bias.clone();
-            self.segment_map_override = plan.segment_map_override.clone();
-            if let Some(deltas) = plan.segment_quant_overrides {
-                self.segment_quant_overrides = Some(deltas);
-            }
         } else {
             self.mb_lambda_scale.clear();
             self.mb_alpha_bias = None;
-            self.segment_map_override = None;
         }
         self.filter_strength = params.filter_strength.min(100);
         self.filter_sharpness = params.filter_sharpness.min(7);
@@ -2988,43 +2980,56 @@ impl<'a> Vp8Encoder<'a> {
         let use_segments = self.num_segments > 1;
 
         if use_segments {
-            let expected_mbs =
-                usize::from(self.macroblock_width) * usize::from(self.macroblock_height);
-            if let Some(seg_override) = self.segment_map_override.take()
-                && seg_override.len() == expected_mbs
-            {
-                let uv_alpha_avg = cached.map_or(0, |c| c.uv_alpha_avg);
-                if let Some(c) = cached
-                    && let Some((sns, filter, sharp, segs)) = c.auto_tuning
-                {
-                    self.sns_strength = sns;
-                    self.filter_strength = filter;
-                    self.filter_sharpness = sharp;
-                    self.num_segments = segs;
-                }
-                self.segment_map = seg_override;
-                self.fast_mb_hints.clear();
-                self.fast_mb_uv_hints.clear();
-                // Neutral centers so `segment_quant_overrides` sets the exact
-                // error-density-ordered QP spread without SNS fighting it.
-                let neutral_centers = [128u8; 4];
-                self.apply_segment_quantization(lossy_quality, &neutral_centers, 128, uv_alpha_avg);
-            } else if let Some(c) = cached {
+            if let Some(c) = cached {
                 if let Some((sns, filter, sharp, segs)) = c.auto_tuning {
                     self.sns_strength = sns;
                     self.filter_strength = filter;
                     self.filter_sharpness = sharp;
                     self.num_segments = segs;
                 }
-                self.segment_map = c.segment_map.clone();
-                self.fast_mb_hints.clear();
-                self.fast_mb_uv_hints.clear();
-                self.apply_segment_quantization(
-                    lossy_quality,
-                    &c.centers,
-                    c.mid_alpha,
-                    c.uv_alpha_avg,
-                );
+                if let Some(bias) = self.mb_alpha_bias.take()
+                    && bias.len() == c.mb_alphas.len()
+                {
+                    let mut alphas = Vec::with_capacity(c.mb_alphas.len());
+                    let mut hist = [0u32; 256];
+                    for (&a, &b) in c.mb_alphas.iter().zip(bias.iter()) {
+                        let adj = (i32::from(a) + i32::from(b)).clamp(0, 255) as u8;
+                        alphas.push(adj);
+                        hist[adj as usize] += 1;
+                    }
+                    let (centers, alpha_to_segment, mid_alpha) =
+                        assign_segments_kmeans(&hist, usize::from(self.num_segments));
+                    let mut segment_map: Vec<u8> = alphas
+                        .iter()
+                        .map(|&a| alpha_to_segment[a as usize])
+                        .collect();
+                    if self.num_segments > 1 && self.smooth_segment_map {
+                        super::cost::smooth_segment_map(
+                            &mut segment_map,
+                            usize::from(self.macroblock_width),
+                            usize::from(self.macroblock_height),
+                        );
+                    }
+                    self.segment_map = segment_map;
+                    self.fast_mb_hints.clear();
+                    self.fast_mb_uv_hints.clear();
+                    self.apply_segment_quantization(
+                        lossy_quality,
+                        &centers,
+                        mid_alpha,
+                        c.uv_alpha_avg,
+                    );
+                } else {
+                    self.segment_map = c.segment_map.clone();
+                    self.fast_mb_hints.clear();
+                    self.fast_mb_uv_hints.clear();
+                    self.apply_segment_quantization(
+                        lossy_quality,
+                        &c.centers,
+                        c.mid_alpha,
+                        c.uv_alpha_avg,
+                    );
+                }
             } else {
                 // DCT-based segment analysis and assignment.
                 // For Preset::Auto, this also runs content detection and may override
@@ -3282,6 +3287,7 @@ impl PreparedLossyFrame {
                 centers,
                 mid_alpha,
                 segment_map,
+                mb_alphas: mb_alphas_ref.to_vec(),
                 uv_alpha_avg: analysis.uv_alpha_avg,
                 auto_tuning,
             })
@@ -3310,6 +3316,14 @@ impl PreparedLossyFrame {
         usize::from(self.params.num_segments.clamp(1, 4))
     }
 
+    /// Cached per-macroblock DCT compressibility (`mb_alphas`, `0..=255`) from
+    /// pass-1 segment analysis, if available.
+    pub(crate) fn cached_mb_alphas(&self) -> Option<&[u8]> {
+        self.cached_segments
+            .as_ref()
+            .map(|c| c.mb_alphas.as_slice())
+    }
+
     /// Encode one trial at `quality` (optionally overriding `method` for fast
     /// coarse bracketing), reusing YUV planes with zero clones and honoring
     /// automatic partition-0 overflow escalation.
@@ -3324,7 +3338,7 @@ impl PreparedLossyFrame {
     }
 
     /// Encode one trial at `quality` with explicit spatial RDO guidance
-    /// (`mb_lambda_scale`, `segment_map_override`, `segment_quant_overrides`).
+    /// (`mb_lambda_scale`, `mb_alpha_bias`).
     pub(crate) fn encode_trial_with_spatial(
         &mut self,
         quality: u8,

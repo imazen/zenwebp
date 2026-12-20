@@ -6,27 +6,27 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1125 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 927 lines (1151 hidden + 286 excluded-feature)
+# files: zenwebp.txt 1143 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 927 lines (1151 hidden + 286 excluded-feature)
 
 ## summary
 #
 #   pub modules                                17
-#   pub types (struct/enum/trait/alias)        90
-#   pub consts/statics                         78
+#   pub types (struct/enum/trait/alias)        92
+#   pub consts/statics                         86
 #   free functions                             78
-#   inherent methods                          349
+#   inherent methods                          361
 #   struct fields                             280
 #   enum variants                             199
 #   re-exports                                 19
-#   trait roster entries (type × trait)       315
-#   auto-trait-complete types                  45
+#   trait roster entries (type × trait)       319
+#   auto-trait-complete types                  46
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          433
+#   (root)                          454
 #   decoder                          97
 #   detect                           25
-#   encoder                         293
+#   encoder                         294
 #   heuristics                       14
 #   metadata                         10
 #   mux                             154
@@ -34,7 +34,7 @@
 #   pixel                            11
 #   zencodec                         57
 
-## items (1038 lines)
+## items (1055 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -481,8 +481,11 @@ pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to_metric<M: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_metric_with_veto<M: zenpsy_api::metric::Metric + ?core::marker::Sized, V: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget, &mut V, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_preparable_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_preparable_metric_with_veto<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized, V: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget, &V, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_prepared_metric_with_veto<P: zenpsy_api::metric::WarmReference, V: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget, &mut zenpsy_api::metric::PreparedReference<V>, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -537,6 +540,7 @@ pub const fn PsyEncodeResult::quality(&self) -> f32 [also: (root)]
 pub const fn PsyEncodeResult::score(&self) -> f64 [also: (root)]
 pub fn PsyEncodeResult::score_key(&self) -> &str
 pub const fn PsyEncodeResult::spatial_rdo_applied(&self) -> bool [also: (root)]
+pub const fn PsyEncodeResult::spatial_rdo_vetoed(&self) -> bool [also: (root)]
 pub const fn PsyEncodeResult::stats(&self) -> &encoder::EncodeStats [also: (root)]
 pub const fn PsyEncodeResult::target_met(&self) -> bool [also: (root)]
 pub const fn PsyTarget::coarse_warm_start(&self) -> bool [also: (root)]
@@ -562,6 +566,12 @@ pub const fn PsyTarget::with_spatial_rdo(self, bool) -> Self [also: (root)]
 pub fn PsyTarget::with_spatial_rdo_strength(self, f32) -> Self
 pub const fn PsyTarget::with_strict(self, bool) -> Self [also: (root)]
 pub fn PsyTarget::with_tolerance(self, f64) -> Self
+pub const fn PsyVeto::damped_retry(&self) -> bool [also: (root)]
+pub const fn PsyVeto::max_regression(&self) -> f64 [also: (root)]
+pub fn PsyVeto::new(f64) -> Self
+pub fn PsyVeto::score_key(&self) -> core::option::Option<&str>
+pub const fn PsyVeto::with_damped_retry(self, bool) -> Self [also: (root)]
+pub fn PsyVeto::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
 pub trait encoder::EncodeProgress: core::marker::Send + core::marker::Sync
 pub fn encoder::EncodeProgress::on_progress(&self, u8) -> core::result::Result<(), enough::reason::StopReason>
 pub mod heuristics
@@ -961,8 +971,11 @@ pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to<W: core::io::write::Write>(self, W) -> EncodeResult<()>
 pub fn EncodeRequest<'a>::encode_to_metric<M: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_metric_with_veto<M: zenpsy_api::metric::Metric + ?core::marker::Sized, V: zenpsy_api::metric::Metric + ?core::marker::Sized>(self, &mut M, &PsyTarget, &mut V, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_preparable_metric<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_preparable_metric_with_veto<M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized, V: zenpsy_api::metric::PrepareReference + ?core::marker::Sized>(self, &M, &PsyTarget, &V, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
+pub fn EncodeRequest<'a>::encode_to_prepared_metric_with_veto<P: zenpsy_api::metric::WarmReference, V: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget, &mut zenpsy_api::metric::PreparedReference<V>, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
@@ -1034,6 +1047,10 @@ pub fn PsyTarget::with_quality_range(self, f32, f32) -> Self
 pub fn PsyTarget::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
 pub fn PsyTarget::with_spatial_rdo_strength(self, f32) -> Self
 pub fn PsyTarget::with_tolerance(self, f64) -> Self
+#[non_exhaustive] pub struct PsyVeto [also: encoder]
+pub fn PsyVeto::new(f64) -> Self
+pub fn PsyVeto::score_key(&self) -> core::option::Option<&str>
+pub fn PsyVeto::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
 pub struct StreamingDecoder [also: decoder]
 pub fn StreamingDecoder::append(&mut self, &[u8]) -> core::result::Result<decoder::StreamStatus, whereat::at::At<DecodeError>>
 pub fn StreamingDecoder::bytes_buffered(&self) -> usize
@@ -1075,7 +1092,7 @@ pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Op
 pub type DecodeResult<T> = core::result::Result<T, whereat::at::At<DecodeError>> [also: decoder]
 pub type EncodeResult<T> = core::result::Result<T, whereat::at::At<EncodeError>> [also: encoder]
 
-## trait impls (71 types)
+## trait impls (72 types)
 
 CostModel: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 DecodeConfig: Clone, Debug, Default, Forget, Move, PartialEq
@@ -1090,6 +1107,7 @@ PixelLayout: Clone, Copy, Debug, Display, Eq, Forget, Move, PartialEq
 Preset: Clone, Copy, Debug, Default, Display, Eq, Forget, Move, PartialEq
 PsyEncodeResult: Clone, Debug, Forget, Move
 PsyTarget: Clone, Debug, Forget, Move
+PsyVeto: Clone, Debug, Forget, Move
 StreamingDecoder: Default, Forget, Move
 WebPDecoder<'a>: Forget, Move
 decoder::BitstreamFormat: Clone, Copy, Debug, Default, Display, Eq, Forget, Move, PartialEq
@@ -1151,7 +1169,7 @@ zencodec::WebpStreamingDecoder: Forget, Move, zencodec::traits::decoder::Streami
 
 ## auto traits
 
-45 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+46 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 DecodeError: !RefUnwindSafe !UnwindSafe
 DecodeRequest<'a>: !RefUnwindSafe !UnwindSafe
 EncodeError: !RefUnwindSafe !UnwindSafe

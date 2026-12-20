@@ -190,8 +190,8 @@ mod packed_pixels;
 // Re-export core encoder types
 pub use encoder::{
     CostModel, EncodeError, EncodeRequest, EncodeResult, EncoderConfig, ImageMetadata,
-    LosslessConfig, LossyConfig, PixelLayout, Preset, PsyEncodeResult, PsyTarget, ValidationError,
-    ZensimEncodeMetrics, ZensimTarget,
+    LosslessConfig, LossyConfig, PixelLayout, Preset, PsyEncodeResult, PsyTarget, PsyVeto,
+    ValidationError, ZensimEncodeMetrics, ZensimTarget,
 };
 
 /// Advanced encoder tuning knobs surface (`partition_limit`,
