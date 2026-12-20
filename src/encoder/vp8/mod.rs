@@ -989,10 +989,9 @@ impl<'a> Vp8Encoder<'a> {
             // Clamp to u8 for the table lookup (table saturates at 63 well
             // before MAX_DELTA_SIZE=64; libwebp clamps inside the function).
             let delta_u8 = delta_raw.clamp(0, 255) as u8;
-            let edge_strength = i32::from(super::cost::filter_strength_from_delta(
-                self.filter_sharpness,
-                delta_u8,
-            ));
+            let eff_sharp = self.effective_filter_sharpness();
+            let raw_edge_strength = super::cost::filter_strength_from_delta(eff_sharp, delta_u8);
+            let edge_strength = i32::from(self.scale_filter_level(raw_edge_strength));
             if edge_strength > absolute[s] {
                 absolute[s] = edge_strength;
             }
@@ -1469,6 +1468,56 @@ impl<'a> Vp8Encoder<'a> {
         // extend the cleaned pixels (libwebp replicates from its
         // tight planes at import time, i.e. post-cleanup).
         crate::decoder::yuv::pad_yuv_mb_edges(y_bytes, u_bytes, v_bytes, w, h);
+    }
+
+    /// Whether ZenwebpDefault's perceptual luma DC/Y2 quant deltas (`-6`) apply.
+    #[inline]
+    fn use_perceptual_dc_quant(&self) -> bool {
+        self.cost_model == super::api::CostModel::ZenwebpDefault && self.method >= 4
+    }
+
+    /// Compute the frame-level perceptual luma DC/Y2 quantizer delta (`-6..=0`)
+    /// proportional to the base quantizer index so relative step reduction stays
+    /// ~10–15% across the quality curve without overspending bits at high quality
+    /// (`q >= 85`, where a flat `-6` cuts `DC_QUANT` by >40%).
+    #[inline]
+    fn perceptual_dc_delta(&self, base_quant_index: u8) -> i32 {
+        if self.use_perceptual_dc_quant() {
+            -((i32::from(base_quant_index) + 2) / 6).min(6)
+        } else {
+            0
+        }
+    }
+
+    /// Whether ZenwebpDefault's cleaner edge-preserving loop filter
+    /// (`sharpness 0 -> 1` and `179/256 ≈ 0.70x` strength) applies: active at
+    /// `method >= 4` when loop filtering is enabled and the caller/preset left
+    /// sharpness at its default `0`.
+    #[inline]
+    fn use_clean_loop_filter(&self) -> bool {
+        self.use_perceptual_dc_quant() && self.filter_strength > 0 && self.filter_sharpness == 0
+    }
+
+    /// Effective loop-filter sharpness written to the VP8 header and used to
+    /// derive per-segment filter levels.
+    #[inline]
+    fn effective_filter_sharpness(&self) -> u8 {
+        if self.use_clean_loop_filter() {
+            1
+        } else {
+            self.filter_sharpness
+        }
+    }
+
+    /// Scale a computed loop-filter level by `179/256 ≈ 0.70` when
+    /// `use_clean_loop_filter()` is active.
+    #[inline]
+    fn scale_filter_level(&self, level: u8) -> u8 {
+        if self.use_clean_loop_filter() {
+            (((u32::from(level) * 179) + 128) >> 8).min(63) as u8
+        } else {
+            level
+        }
     }
 
     /// Scale a segment mode-selection lambda by the per-macroblock AQ/spatial multiplier.
@@ -2725,9 +2774,8 @@ impl<'a> Vp8Encoder<'a> {
         let dq_uv_ac = (dq_uv_ac * i32::from(sns_strength) / 100).clamp(MIN_DQ_UV, MAX_DQ_UV);
         let dq_uv_dc = (-4 * i32::from(sns_strength) / 100).clamp(-15, 15);
 
-        // Write UV quant deltas to the bitstream header so the decoder knows about them.
-        // Without this, the encoder quantizes UV with offset step sizes but the decoder
-        // dequantizes with base step sizes, causing systematic UV reconstruction errors.
+        // Write UV quant deltas to the bitstream header (luma DC/Y2 deltas are
+        // derived from `base_quant_index_new` after pass 1 below).
         if dq_uv_dc != 0 {
             self.quantization_indices.uvdc_delta = Some(dq_uv_dc as i8);
         }
@@ -2783,18 +2831,20 @@ impl<'a> Vp8Encoder<'a> {
             // reproduces the stale read (0); the tuned default keeps zen's
             // read-through behavior, deriving strength with the same
             // sharpness the decoder will actually filter with. (#38)
+            let eff_sharp = self.effective_filter_sharpness();
             let strength_sharpness =
                 if self.cost_model == super::api::CostModel::StrictLibwebpParity {
                     0
                 } else {
-                    self.filter_sharpness
+                    eff_sharp
                 };
-            let seg_filter = super::cost::compute_filter_level_with_beta(
+            let raw_seg_filter = super::cost::compute_filter_level_with_beta(
                 seg_quant_index,
                 strength_sharpness,
                 self.filter_strength,
                 beta,
             );
+            let seg_filter = self.scale_filter_level(raw_seg_filter);
             seg_quant_indices[seg_idx] = seg_quant_index;
             seg_filters[seg_idx] = seg_filter;
         }
@@ -2802,6 +2852,12 @@ impl<'a> Vp8Encoder<'a> {
         let base_quant_index_new = seg_quant_indices[0];
         let base_filter_new = seg_filters[0];
         self.quantization_indices.yac_abs = base_quant_index_new;
+        let dq_dc = self.perceptual_dc_delta(base_quant_index_new);
+        let (dq_ydc, dq_y2dc, dq_y2ac) = (dq_dc, dq_dc, dq_dc);
+        self.quantization_indices.ydc_delta = (dq_ydc != 0).then_some(dq_ydc as i8);
+        self.quantization_indices.y2dc_delta = (dq_y2dc != 0).then_some(dq_y2dc as i8);
+        self.quantization_indices.y2ac_delta = (dq_y2ac != 0).then_some(dq_y2ac as i8);
+        self.frame.sharpness_level = self.effective_filter_sharpness();
 
         // Update the frame-level filter strength to match segment 0's
         // SNS-modulated value. libwebp's `SetupFilterStrength` does this
@@ -2832,21 +2888,22 @@ impl<'a> Vp8Encoder<'a> {
             let seg_filter = seg_filters[seg_idx];
             let filter_delta = (seg_filter as i8) - (base_filter_new as i8);
 
-            // Apply UV quant deltas (from libwebp's SetupMatrices)
-            // UV DC quant uses dq_uv_dc offset, clamped to [0, 117]
-            // UV AC quant uses dq_uv_ac offset, clamped to [0, 127]
+            // Apply luma DC/Y2 and UV quant deltas (RFC 6386 §9.6 / libwebp SetupMatrices)
+            let ydc_idx = (seg_quant_usize as i32 + dq_ydc).clamp(0, 127) as usize;
+            let y2dc_idx = (seg_quant_usize as i32 + dq_y2dc).clamp(0, 127) as usize;
+            let y2ac_idx = (seg_quant_usize as i32 + dq_y2ac).clamp(0, 127) as usize;
             let uv_dc_idx = (seg_quant_usize as i32 + dq_uv_dc).clamp(0, 117) as usize;
             let uv_ac_idx = (seg_quant_usize as i32 + dq_uv_ac).clamp(0, 127) as usize;
 
             let mut segment = Segment {
-                ydc: DC_QUANT[seg_quant_usize],
+                ydc: DC_QUANT[ydc_idx],
                 yac: AC_QUANT[seg_quant_usize],
-                y2dc: DC_QUANT[seg_quant_usize] * 2,
+                y2dc: DC_QUANT[y2dc_idx] * 2,
                 // Y2 AC uses libwebp's dedicated `kAcTable2` lookup (`quant_enc.c:236`,
                 // verified byte-identical to our `VP8_AC_TABLE2`). Previously we
                 // synthesized the value as `kAcTable * 155/100` which deviates by up
                 // to ~10% at mid-quantizer. Decoder side updated to match (#24).
-                y2ac: VP8_AC_TABLE2[seg_quant_usize] as i16,
+                y2ac: VP8_AC_TABLE2[y2ac_idx] as i16,
                 uvdc: DC_QUANT[uv_dc_idx],
                 uvac: AC_QUANT[uv_ac_idx],
                 quantizer_level: delta,
@@ -2980,16 +3037,18 @@ impl<'a> Vp8Encoder<'a> {
         // it from the config, so its derivation always sees the previous
         // call's value (0 at the default single pass); see the per-segment
         // loop in `encode_image` for the full story. (#38)
+        let eff_sharp = self.effective_filter_sharpness();
         let strength_sharpness = if self.cost_model == super::api::CostModel::StrictLibwebpParity {
             0
         } else {
-            self.filter_sharpness
+            eff_sharp
         };
-        let filter_level = super::cost::compute_filter_level(
+        let raw_filter_level = super::cost::compute_filter_level(
             quant_index,
             strength_sharpness,
             self.filter_strength,
         );
+        let filter_level = self.scale_filter_level(raw_filter_level);
 
         self.frame = Frame {
             width,
@@ -3009,7 +3068,7 @@ impl<'a> Vp8Encoder<'a> {
 
             filter_type: false,
             filter_level,
-            sharpness_level: self.filter_sharpness,
+            sharpness_level: eff_sharp,
         };
 
         self.top_complexity = vec![Complexity::default(); usize::from(mb_width)];
@@ -3022,8 +3081,12 @@ impl<'a> Vp8Encoder<'a> {
         // The probability is P(not skip) - 200 means ~78% expected to have coefficients
         self.macroblock_no_skip_coeff = Some(200);
 
+        let dq_dc = self.perceptual_dc_delta(quant_index);
         let quantization_indices = QuantizationIndices {
             yac_abs: quant_index,
+            ydc_delta: (dq_dc != 0).then_some(dq_dc as i8),
+            y2dc_delta: (dq_dc != 0).then_some(dq_dc as i8),
+            y2ac_delta: (dq_dc != 0).then_some(dq_dc as i8),
             ..Default::default()
         };
         self.quantization_indices = quantization_indices;
@@ -3039,12 +3102,15 @@ impl<'a> Vp8Encoder<'a> {
         // at q0/segs1 zen quantized UV DC with step 157 (index 127) while
         // libwebp — and both DECODERS — use 132 (index 117), diverging every
         // chroma DC. (#38)
+        let ydc_idx = (quant_index_usize as i32 + dq_dc).clamp(0, 127) as usize;
+        let y2dc_idx = (quant_index_usize as i32 + dq_dc).clamp(0, 127) as usize;
+        let y2ac_idx = (quant_index_usize as i32 + dq_dc).clamp(0, 127) as usize;
         for seg_idx in 0..4 {
             let mut segment = Segment {
-                ydc: DC_QUANT[quant_index_usize],
+                ydc: DC_QUANT[ydc_idx],
                 yac: AC_QUANT[quant_index_usize],
-                y2dc: DC_QUANT[quant_index_usize] * 2,
-                y2ac: VP8_AC_TABLE2[quant_index_usize] as i16,
+                y2dc: DC_QUANT[y2dc_idx] * 2,
+                y2ac: VP8_AC_TABLE2[y2ac_idx] as i16,
                 uvdc: DC_QUANT[quant_index_usize.min(117)],
                 uvac: AC_QUANT[quant_index_usize],
                 quantizer_level: 0, // No delta for base segment
@@ -3138,13 +3204,14 @@ impl<'a> Vp8Encoder<'a> {
 
             // If Auto detection changed filter params, recompute frame filter level
             if self.preset == super::api::Preset::Auto {
-                let new_filter = super::cost::compute_filter_level(
+                let eff_sharp = self.effective_filter_sharpness();
+                let new_filter = self.scale_filter_level(super::cost::compute_filter_level(
                     quant_index,
-                    self.filter_sharpness,
+                    eff_sharp,
                     self.filter_strength,
-                );
+                ));
                 self.frame.filter_level = new_filter;
-                self.frame.sharpness_level = self.filter_sharpness;
+                self.frame.sharpness_level = eff_sharp;
             }
         } else {
             // Single segment: no per-region quantizer differentiation.
@@ -4225,7 +4292,7 @@ mod openloop_aq_tests {
                 rgb[idx + 2] = 100u8.wrapping_add(tex);
             }
         }
-        for method in [5u8, 6] {
+        for method in [4u8, 5, 6] {
             let cfg = LossyConfig::new().with_quality(70.0).with_method(method);
             let oneshot = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w as u32, h as u32)
                 .encode()
@@ -4257,6 +4324,49 @@ mod openloop_aq_tests {
                 "PreparedLossyFrame must be bit-identical to oneshot at m{method}"
             );
         }
+    }
+
+    #[test]
+    fn perceptual_dc_and_clean_filter_respects_method_and_user_knobs() {
+        let mut buf = Vec::new();
+        let mut enc = Vp8Encoder::new(&mut buf);
+
+        // Default m4: perceptual DC deltas, zero HF sharpen, sharpness 0->1 and 0.70x filter.
+        enc.apply_encoder_params(&LossyConfig::new().with_method(4).to_params());
+        assert!(enc.use_perceptual_dc_quant());
+        assert!(enc.use_clean_loop_filter());
+        assert_eq!(enc.effective_filter_sharpness(), 1);
+        assert_eq!(enc.scale_filter_level(40), 28);
+
+        // m3 stays untouched.
+        enc.apply_encoder_params(&LossyConfig::new().with_method(3).to_params());
+        assert!(!enc.use_perceptual_dc_quant());
+        assert!(!enc.use_clean_loop_filter());
+        assert_eq!(enc.effective_filter_sharpness(), 0);
+        assert_eq!(enc.scale_filter_level(40), 40);
+
+        // Explicit filter_strength = 0 stays disabled.
+        enc.apply_encoder_params(
+            &LossyConfig::new()
+                .with_method(6)
+                .with_filter_strength(0)
+                .to_params(),
+        );
+        assert!(enc.use_perceptual_dc_quant());
+        assert!(!enc.use_clean_loop_filter());
+        assert_eq!(enc.effective_filter_sharpness(), 0);
+
+        // Explicit sharpness > 0 (or Preset::Photo) is preserved untouched.
+        enc.apply_encoder_params(
+            &LossyConfig::new()
+                .with_method(6)
+                .with_filter_sharpness(3)
+                .to_params(),
+        );
+        assert!(enc.use_perceptual_dc_quant());
+        assert!(!enc.use_clean_loop_filter());
+        assert_eq!(enc.effective_filter_sharpness(), 3);
+        assert_eq!(enc.scale_filter_level(40), 40);
     }
 }
 
