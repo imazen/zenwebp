@@ -279,7 +279,7 @@ impl PsyTarget {
 ///
 /// If a spatial-RDO candidate regresses the veto metric by more than
 /// `max_regression` (in the veto metric's own score units, polarity read from
-/// its [`ScoreSpec`]), the candidate is rejected. When
+/// its [`zenpsy_api::ScoreSpec`]), the candidate is rejected. When
 /// [`Self::with_damped_retry`] is enabled (default), one damped (`0.5×`)
 /// spatial-RDO retry is attempted before falling back to the baseline winner.
 #[derive(Clone, Debug)]
