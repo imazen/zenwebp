@@ -731,7 +731,7 @@ impl<'a> super::Vp8Encoder<'a> {
             } else {
                 self.segments[segment_id].lambda_trellis_i16
             };
-            Some(self.scale_lambda(base, mbx, mby))
+            Some(self.scale_trellis_lambda(base, mbx, mby))
         } else {
             None
         };
