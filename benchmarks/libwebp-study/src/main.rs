@@ -533,7 +533,9 @@ fn run_speed_parts(imgs: &[Img]) {
         summarize_speed(&format!("VP8 {src_label} RGB alloc"), &r_rgb_alloc);
         summarize_speed(&format!("VP8 {src_label} RGBA alloc"), &r_rgba_alloc);
     }
+}
 
+fn run_lossless_parts(imgs: &[Img]) {
     // PART 4: LOSSLESS (VP8L) ENCODE SPEED & SIZE
     println!(
         "\n=== PART 4: LOSSLESS (VP8L) ENCODE SPEED & SIZE (n={}, >1.00x speed = zen faster, <1.00x size = zen smaller) ===",
@@ -1027,5 +1029,8 @@ fn main() {
     }
     if part == "all" || part == "speed" {
         run_speed_parts(&imgs);
+    }
+    if part == "all" || part == "speed" || part == "lossless" {
+        run_lossless_parts(&imgs);
     }
 }

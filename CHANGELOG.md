@@ -14,6 +14,30 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 - Decide default and semantics for `LossyConfig::exact` (lossy transparent-area cleanup opt-out, #78-A).
 - Align duplicate-chunk policy across demuxer (last-wins) and decoder (first-wins) for `ICCP`/`EXIF`/`XMP`/`VP8L` (#78-C).
 
+## [0.5.2] - 2026-12-20
+
+### Fixed
+
+- **VP8L lossless compression parity (`m4`/`m6`):** Fixed `get_backward_references`
+  Phase 1/2 LZ77 candidate evaluation to score raw 1D distances (matching
+  `libwebp`'s `BackwardReferencesLz77` / `BackwardReferencesRle` before the
+  final 2D plane-code pass) and preserved the `box_chain` through
+  `TraceBackwards` (#166). Across the 75-image study (78.1 MPix vs `libwebp 1.6.0`):
+  - `VP8L m4 q75` (default): total size delta dropped from `+0.15%` (`+1.78%`
+    on screenshots) to **`+0.00%`** (`+0.005%`, `+2,256 B` of `49.7 MB`;
+    `+0.13%` on screenshots) while staying **`1.29×` faster** (`1.78×` on
+    screenshots).
+  - `VP8L m6 q75`: improved from `-0.12%` (`-0.21%` on screenshots) to
+    **`-0.16%`** (`-0.80%` on screenshots) at **`1.68×` speed** (`1.82×`
+    geomean).
+
+### Changed
+
+- **Comparative study & docs:** Added `PART=lossless` mode to
+  `./benchmarks/libwebp-study/run.sh`, refreshed lossless tables in
+  `benchmarks/vs_libwebp_2026-12-20.md`, `docs/PERFORMANCE.md`, and `README.md`,
+  and updated crate/README first-sentence claims.
+
 ## [0.5.1] - 2026-12-20
 
 Major lossy & lossless encode performance and perceptual quality release — verified across
