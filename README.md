@@ -19,7 +19,8 @@
 </a>
 
 **zenwebp** is a pure safe-Rust WebP codec that **decodes and encodes faster
-than libwebp while producing smaller lossy files at higher perceptual quality**
+than libwebp, with smaller higher-quality lossy files and matching-to-smaller
+lossless files**
 ([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)).
 It supports lossy (VP8) and lossless (VP8L) encode and decode, alpha, animation,
 and ICC/EXIF/XMP metadata with no C dependencies, `no_std` + `alloc` support,
@@ -29,7 +30,7 @@ and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
 
 ```toml
 [dependencies]
-zenwebp = "0.5.1"
+zenwebp = "0.5.2"
 ```
 
 ```rust
@@ -456,9 +457,9 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 
 ## Performance
 
-Principled comparison of `zenwebp 0.5.1` against fresh upstream C **`libwebp 1.6.0`**
-(`main` commit `8d94efe`, CMake Release with full SSE2/SSE4.1/AVX2 runtime
-dispatch) across **75 standard public images (78.1 MPix)** from
+Principled comparison of `zenwebp 0.5.2` against CMake Release **`libwebp 1.6.0`**
+(`main` commit `8d94efe`, full SSE2/SSE4.1/AVX2 runtime dispatch) across
+**75 standard public images (78.1 MPix)** from
 [`imazen/codec-corpus`](https://github.com/imazen/codec-corpus) v1.1.0 (41 CID22
 validation + 12 CLIC2025 2K + 12 `gb82` + 10 `gb82-sc` screenshots), using
 **shipped runtime SIMD dispatch** (no `-C target-cpu=native`), single-threaded
@@ -473,15 +474,15 @@ verification.
 ### Lossy and lossless decoder
 
 **Bit-exact with libwebp** — 0 pixel diffs across all 300 study streams (plus
-12,825 scraped WebP files and 218 conformance files) and **faster than upstream
-C `libwebp 1.6.0`** on both lossy and lossless:
+12,825 scraped WebP files and 218 conformance files) and **faster than
+`libwebp 1.6.0`** on both lossy and lossless:
 
 | Decode pipeline (75 images, 78.1 MPix) | `zenwebp` | `libwebp 1.6.0` | Speedup |
 |---|---:|---:|---:|
 | Lossy (VP8) RGBA into (`libwebp`-enc) | **262.0 ms (298 MP/s)** | 271.3 ms (288 MP/s) | **1.04×** (68/75 faster) |
 | Lossy (VP8) RGB into (`zenwebp`-enc) | **255.1 ms (306 MP/s)** | 266.8 ms (293 MP/s) | **1.05×** (70/75 faster) |
-| Lossless (VP8L) RGBA into (`libwebp`-enc) | **371.6 ms (210 MP/s)** | 395.9 ms (197 MP/s) | **1.07×** (67/75 faster) |
-| Lossless (VP8L) RGB into (`libwebp`-enc) | **372.3 ms (210 MP/s)** | 394.9 ms (198 MP/s) | **1.06×** (65/75 faster) |
+| Lossless (VP8L) RGBA into (`libwebp`-enc) | **374.0 ms (209 MP/s)** | 394.5 ms (198 MP/s) | **1.05×** (63/75 faster) |
+| Lossless (VP8L) RGB into (`libwebp`-enc) | **372.4 ms (210 MP/s)** | 392.0 ms (199 MP/s) | **1.05×** (64/75 faster) |
 
 Direct-to-sink `push_decoder` (both VP8 and VP8L) and `StreamingDecode` emit
 16-row strips straight into caller/sink slabs — the full decoded frame never
@@ -496,7 +497,7 @@ bandwise `RowEncoder` via `zencodec`):
 
 ### Lossy encoder
 
-`zenwebp` encodes **faster than upstream `libwebp 1.6.0`** at default `m4`–`m6`
+`zenwebp` encodes **faster than `libwebp 1.6.0`** at default `m4`–`m6`
 and beats it across **five independent perceptual metrics** (`fast-ssim2`,
 `butteraugli` 3-norm & max-norm, `cvvdp`, `zensim` Profile B; BD-rate over
 `q ∈ {15..92}`, negative = smaller at identical quality):
@@ -522,10 +523,10 @@ All 300 outputs (75 images × 4 presets) verified 100% pixel-exact through
 
 | Method / Q | Speed vs `libwebp 1.6.0` | Total Size Delta |
 |---|---:|---:|
-| **`m0 q75`** | **1.20× faster** | **-4.86%** (`-52.22%` on screenshots) |
-| **`m4 q75` (default)** | **1.30× faster** | +0.15% |
-| **`m6 q75`** | **1.67× faster** (`1.83×` geomean) | **-0.12%** |
-| **`m6 q100`** | **1.02× faster** (`1.07×` geomean) | **-0.00%** |
+| **`m0 q75`** | **1.17× faster** | **-4.86%** (`-52.22%` on screenshots) |
+| **`m4 q75` (default)** | **1.29× faster** (`1.32×` geomean) | **+0.00%** (`+2,256 B` of `49.7 MB`) |
+| **`m6 q75`** | **1.68× faster** (`1.82×` geomean) | **-0.16%** (`-0.80%` on screenshots) |
+| **`m6 q100`** | 0.99× total (**1.08×** geomean) | **+0.00%** |
 <!-- crates.io:skip-end -->
 
 ## Status
@@ -546,7 +547,7 @@ releases).
 
 ```toml
 [dependencies]
-zenwebp = { version = "0.5.1", default-features = false }
+zenwebp = { version = "0.5.2", default-features = false }
 ```
 
 Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the

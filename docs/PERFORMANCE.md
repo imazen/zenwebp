@@ -1,13 +1,13 @@
 # zenwebp Performance Analysis
 
-Principled comparison against fresh upstream C **`libwebp 1.6.0`** (`main`
+Principled comparison against CMake Release **`libwebp 1.6.0`** (`main`
 commit `8d94efe`, built with `cmake -DCMAKE_BUILD_TYPE=Release` for full
 SSE2 + SSE4.1 + AVX2 runtime dispatch). All benchmarks use **shipped runtime
 SIMD dispatch** (no `-C target-cpu=native`), single-threaded on both sides
 (`thread_level = 0`), with 0-bit pixel-exact verification on all decode and
 lossless roundtrip checks.
 
-- **Last updated:** `2026-12-20` (`zenwebp 0.5.0`, commit `e312da0d`, `rustc 1.100.1`, `gcc 15.2.0`, AMD Ryzen 9 9950X3D).
+- **Last updated:** `2026-12-20` (`zenwebp 0.5.2`, lossless `547a4a6c` / lossy `e312da0d`, `rustc 1.100.1`, `gcc 15.2.0`, AMD Ryzen 9 9950X3D).
 - **Full 75-image study & 1-command reproduction:**
   - Report: [`benchmarks/vs_libwebp_2026-12-20.md`](../benchmarks/vs_libwebp_2026-12-20.md)
   - Reproducible harness: `./benchmarks/libwebp-study/run.sh` (auto-fetches `imazen/codec-corpus` v1.1.0 and builds upstream `libwebp 1.6.0`)
@@ -33,9 +33,9 @@ Corpus: 41 `CID22` validation photos + 12 `CLIC2025` 2K final-test photos + 12
 | **Lossy (VP8) RGBA into** (`libwebp`-enc) | **262.0 ms (298.0 MP/s)** | 271.3 ms (287.8 MP/s) | **1.04×** | 68/75 (91%) |
 | **Lossy (VP8) RGB into** (`libwebp`-enc) | **262.6 ms (297.3 MP/s)** | 273.6 ms (285.4 MP/s) | **1.04×** | 69/75 (92%) |
 | **Lossy (VP8) RGB into** (`zenwebp`-enc) | **255.1 ms (306.0 MP/s)** | 266.8 ms (292.6 MP/s) | **1.05×** | 70/75 (93%) |
-| **Lossless (VP8L) RGBA into** (`libwebp`-enc) | **371.6 ms (210.1 MP/s)** | 395.9 ms (197.2 MP/s) | **1.07×** | 67/75 (89%) |
-| **Lossless (VP8L) RGB into** (`libwebp`-enc) | **372.3 ms (209.7 MP/s)** | 394.9 ms (197.7 MP/s) | **1.06×** | 65/75 (87%) |
-| **Lossless (VP8L) RGBA alloc** (`libwebp`-enc) | **374.9 ms (208.2 MP/s)** | 394.3 ms (198.0 MP/s) | **1.05×** | 63/75 (84%) |
+| **Lossless (VP8L) RGBA into** (`libwebp`-enc) | **374.0 ms (208.8 MP/s)** | 394.5 ms (197.9 MP/s) | **1.05×** | 63/75 (84%) |
+| **Lossless (VP8L) RGB into** (`libwebp`-enc) | **372.4 ms (209.7 MP/s)** | 392.0 ms (199.2 MP/s) | **1.05×** | 64/75 (85%) |
+| **Lossless (VP8L) RGBA alloc** (`libwebp`-enc) | **377.2 ms (207.0 MP/s)** | 393.7 ms (198.3 MP/s) | **1.04×** | 60/75 (80%) |
 
 ### Lossy (VP8) Encode Speed & Multi-Metric BD-Rate (`q ∈ {15..92}`)
 
@@ -58,10 +58,10 @@ with `+1.28` SSIM2 / `+1.30` ZenB.
 
 | Method / Q | `zenwebp` | `libwebp 1.6.0` | Speedup (geomean) | Size Delta |
 |---|---:|---:|---:|---:|
-| **`m0 q75`** | **3.10 s** | 3.71 s | **1.20× (1.13×)** | **-4.86%** (`-52.22%` screens) |
-| **`m4 q75` (default)** | **11.02 s** | 14.31 s | **1.30× (1.33×)** | +0.15% |
-| **`m6 q75`** | **15.32 s** | 25.53 s | **1.67× (1.83×)** | **-0.12%** |
-| **`m6 q100`** | **162.89 s** | 165.50 s | **1.02× (1.07×)** | **-0.00%** |
+| **`m0 q75`** | **3.17 s** | 3.70 s | **1.17× (1.11×)** | **-4.86%** (`-52.22%` screens) |
+| **`m4 q75` (default)** | **11.19 s** | 14.44 s | **1.29× (1.32×)** | **+0.00%** (`+2,256 B` of `49.7 MB`) |
+| **`m6 q75`** | **15.26 s** | 25.63 s | **1.68× (1.82×)** | **-0.16%** (`-0.80%` screens) |
+| **`m6 q100`** | 169.97 s | 167.72 s | 0.99× (**1.08×**) | **+0.00%** |
 
 See [`benchmarks/vs_libwebp_2026-12-20.md`](../benchmarks/vs_libwebp_2026-12-20.md)
 for full per-category tables, PSNR deltas, and caveats.
@@ -75,7 +75,7 @@ for full per-category tables, PSNR deltas, and caveats.
 - **March 2026 (28x slower, +50–100% larger → near parity):** Wired the full VP8L pipeline (`encode_vp8l`) to the public API; replaced `libm::log2` in `fast_slog2` with `kSLog2Table`/`kLog2Table` lookup tables (`59.3B -> 42.6B` instructions); cut `cache_bits` trials from 10 to 2 (`42.6B -> 11.3B`); fixed entropy-bin merge threshold and priority-queue greedy combining; flattened color-cache storage; added SSE2 SIMD transform kernels.
 - **July 2026 (`m0` fast tier + `#70` `m5`/`m6` ladder):** Built true low-effort `m0` with dedicated streaming Select predictor, row-above match seed, fixed-bits color-cache trial, and `P=24` stalled-walk pruning (beats `libwebp m0` by `-38%` to `-52%` bytes on screenshots). Ported predictor transform-bits search and independent `do_no_cache` dual-refs at `m5`/`m6` (`#70`).
 - **August 2026 (`#71` histogram clustering parity):** Ported libwebp's `try_combine` failure gate, stochastic threshold tightening, quartile `GetBinIdForEntropy`, and compact-array position walk (`1.0016x -> 1.0001x`).
-- **December 2026 (PR `#140`, `#151`–`#161`):** Single-pass SIMD ARGB conversion, zero-intermediate bandwise `RowEncoder`, ported libwebp's fast-encode optimizations (Z-order histogram clustering, SIMD hash-chain & entropy kernels, fast backward-reference passes), taking lossless encode from `1.2–2.1x slower` to **`1.20–1.67x faster` than upstream `libwebp 1.6.0`**.
+- **December 2026 (PR `#140`, `#151`–`#161`, `#166`):** Single-pass SIMD ARGB conversion, zero-intermediate bandwise `RowEncoder`, ported libwebp's fast-encode optimizations (Z-order histogram clustering, SIMD hash-chain & entropy kernels, fast backward-reference passes), taking lossless encode from `1.2–2.1x slower` to **`1.17–1.68x faster` than `libwebp 1.6.0`**. PR `#166` fixed Phase 1/2 LZ77 evaluation to use raw 1D distances and preserved `box_chain` for `TraceBackwards`, closing `m4 q75` size delta from `+0.15%` (`+1.78%` screenshots) to **`+0.005%` (`+0.13%` screenshots)** and improving `m6 q75` to **`-0.16%` (`-0.80%` screenshots)**.
 
 *What was tried and didn't help:* `#[autoversion]` on inner entropy (I-cache bloat), scalar bitmask zero-skip, histogram type reordering, flat hash-chain iteration caps at `m0` (`+75%` on smooth gradients vs `P=24` stall pruning).
 

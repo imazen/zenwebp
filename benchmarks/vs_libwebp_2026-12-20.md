@@ -1,29 +1,30 @@
-# Principled Comparative Study: `zenwebp` vs Upstream C `libwebp` (`2026-12-20`)
+# Principled Comparative Study: `zenwebp` vs `libwebp` (`2026-12-20`)
 
 Reproducible head-to-head comparison of pure safe-Rust
-**`zenwebp 0.5.1`** (`e312da0d`) against fresh upstream C **`libwebp 1.6.0`**
-(`main` commit `8d94efe`) across **75 standard public images (78.1 MPix)** covering
-lossy BD-rate (5 independent perceptual metrics + PSNR), lossy encode speed,
-lossy decode speed, lossless encode speed & file size, and lossless decode speed.
+**`zenwebp 0.5.2`** (lossless `547a4a6c`, lossy `e312da0d` — unchanged in `0.5.2`)
+against CMake Release **`libwebp 1.6.0`** (`main` commit `8d94efe`) across
+**75 standard public images (78.1 MPix)** covering lossy BD-rate (5 independent
+perceptual metrics + PSNR), lossy encode speed, lossy decode speed, lossless
+encode speed & file size, and lossless decode speed.
 
 ---
 
 ## Executive Summary
 
 Across every default pipeline (single-threaded, shipped runtime SIMD dispatch,
-no `-C target-cpu=native`), `zenwebp` is faster than upstream CMake Release
-`libwebp 1.6.0` (with full SSE2 + SSE4.1 + AVX2 runtime dispatch) and produces
-smaller lossy files at higher perceptual quality:
+no `-C target-cpu=native`), `zenwebp` is faster than CMake Release
+`libwebp 1.6.0` (with full SSE2 + SSE4.1 + AVX2 runtime dispatch), producing
+smaller higher-quality lossy files and matching-to-smaller lossless files:
 
 | Pipeline | Speed vs `libwebp 1.6.0` | Quality / Size vs `libwebp 1.6.0` |
 |---|---|---|
 | **Lossy (VP8) decode** (75 imgs, 150 streams) | **1.03–1.05× faster** (`296–307 MP/s` vs `285–296 MP/s`) | **0 pixel diffs** across all 150 streams |
-| **Lossless (VP8L) decode** (75 imgs, 150 streams) | **1.05–1.07× faster** (`208–210 MP/s` vs `196–198 MP/s`) | **0 pixel diffs** across all 150 streams |
+| **Lossless (VP8L) decode** (75 imgs, 150 streams) | **1.04–1.05× faster** (`194–210 MP/s` vs `187–199 MP/s`) | **0 pixel diffs** across all 150 streams |
 | **Lossy (VP8) encode `m4`** (default) | **1.03× faster** (`31.1` vs `30.3 MP/s`; 57/75 faster) | **-3.58% mean BD-rate** (5 perceptual metrics; 72/75 wins) |
 | **Lossy (VP8) encode `m5`** | **1.05× faster** (`27.9` vs `26.6 MP/s`; 61/75 faster) | **-4.40% mean BD-rate** (**75/75 = 100% wins**; beats `libwebp m6` at **1.97×** speed) |
 | **Lossy (VP8) encode `m6`** (best) | **1.05× faster** (`14.8` vs `14.1 MP/s`; 54/75 faster) | **-3.35% mean BD-rate** (69/75 wins) |
-| **Lossless (VP8L) encode `m0`–`m6`** (`q=75`) | **1.20× (`m0`), 1.30× (`m4`), 1.67× (`m6`) faster** | `-4.86%` (`m0`), `+0.15%` (`m4`), `-0.12%` (`m6`); 100% pixel-exact |
-| **Lossless (VP8L) encode `m6 q100`** | **1.02× faster** (`1.07×` geomean) | **-0.00%** (`48,715,300` vs `48,715,928` bytes); 100% pixel-exact |
+| **Lossless (VP8L) encode `m0`–`m6`** (`q=75`) | **1.17× (`m0`), 1.29× (`m4`), 1.68× (`m6`) faster** | **`-4.86%` (`m0`), `+0.00%` (`m4`, `+2,256 B` of `49.7 MB`), `-0.16%` (`m6`)**; 100% pixel-exact |
+| **Lossless (VP8L) encode `m6 q100`** | **0.99× total (`1.08×` geomean; `1.56×` screens)** | **`+0.00%`** (`48,716,984` vs `48,715,928` bytes); 100% pixel-exact |
 
 At the same quality parameter (`q = 70`), `zenwebp` simultaneously produces
 **smaller files and higher perceptual quality** across all 5 metrics:
@@ -73,7 +74,7 @@ At the same quality parameter (`q = 70`), `zenwebp` simultaneously produces
   - CPU: AMD Ryzen 9 9950X3D (x86_64, Linux 7.0.0)
   - Rust: `rustc 1.100.1 (20ddd0171 2026-11-25)`
   - C compiler: `cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0`
-  - `zenwebp`: `0.5.0` (`e312da0d`)
+  - `zenwebp`: `0.5.2` (`547a4a6c` for lossless Parts 4–5; `e312da0d` for lossy Parts 1–3, unchanged in `0.5.2`)
   - `libwebp`: `1.6.0` (`8d94efe`)
 
 ### Reproduce in One Command
@@ -88,9 +89,10 @@ first run (to fetch `libwebp` and `imazen/codec-corpus` v1.1.0):
 Useful subsets:
 
 ```bash
-PART=quality ./benchmarks/libwebp-study/run.sh   # Part 1 (lossy BD-rate) only (~5 min)
-PART=speed   ./benchmarks/libwebp-study/run.sh   # Parts 2-5 (speed & lossless) only
-LIMIT=2      ./benchmarks/libwebp-study/run.sh   # Quick 8-image smoke test
+PART=quality  ./benchmarks/libwebp-study/run.sh   # Part 1 (lossy BD-rate) only (~5 min)
+PART=speed    ./benchmarks/libwebp-study/run.sh   # Parts 2-5 (speed & lossless) only
+PART=lossless ./benchmarks/libwebp-study/run.sh   # Parts 4-5 (lossless encode & decode) only
+LIMIT=2       ./benchmarks/libwebp-study/run.sh   # Quick 8-image smoke test
 ```
 
 ---
@@ -192,26 +194,26 @@ Interleaved medians (`1` warmup, `3` pairs for `q=75`; `1` warmup, `1` alternati
 
 | Method / Q | `zenwebp` | `libwebp 1.6.0` | Speedup (geomean) | `zenwebp` bytes | `libwebp` bytes | Size Delta |
 |---|---:|---:|---:|---:|---:|---:|
-| **`VP8L m0 q75`** | **3,097.6 ms** | 3,706.7 ms | **1.20× (1.13×)** | **54,710,374** | 57,506,130 | **-4.86%** |
-| `  cid22` (41) | 558.6 ms | 642.0 ms | 1.15× | 12,772,458 | 12,983,474 | -1.63% |
-| `  clic2k` (12) | 2,019.3 ms | 2,429.5 ms | 1.20× | 35,612,958 | 35,684,448 | -0.20% |
-| `  gb82` (12) | 214.6 ms | 260.1 ms | 1.21× | 4,080,512 | 4,140,654 | -1.45% |
-| `  sc` (10) | 305.1 ms | 375.1 ms | 1.23× | 2,244,446 | 4,697,554 | **-52.22%** |
-| **`VP8L m4 q75` (default)** | **11,020.8 ms** | 14,305.3 ms | **1.30× (1.33×)** | 49,797,358 | 49,724,122 | +0.15% |
-| `  cid22` (41) | 2,242.4 ms | 2,932.1 ms | 1.31× | 11,339,296 | 11,334,944 | +0.04% |
-| `  clic2k` (12) | 6,310.7 ms | 7,275.3 ms | 1.15× | 32,733,256 | 32,702,708 | +0.09% |
-| `  gb82` (12) | 791.6 ms | 1,016.0 ms | 1.28× | 3,644,040 | 3,642,024 | +0.06% |
-| `  sc` (10) | 1,676.1 ms | 3,081.8 ms | **1.84×** | 2,080,766 | 2,044,446 | +1.78% |
-| **`VP8L m6 q75`** | **15,319.2 ms** | 25,532.0 ms | **1.67× (1.83×)** | **49,299,710** | 49,359,060 | **-0.12%** |
-| `  cid22` (41) | 4,654.8 ms | 10,952.0 ms | **2.35×** | 11,170,040 | 11,188,980 | -0.17% |
-| `  clic2k` (12) | 7,693.8 ms | 9,366.1 ms | 1.22× | 32,446,858 | 32,483,306 | -0.11% |
-| `  gb82` (12) | 1,054.8 ms | 1,551.6 ms | 1.47× | 3,609,058 | 3,608,708 | +0.01% |
-| `  sc` (10) | 1,915.8 ms | 3,662.3 ms | **1.91×** | 2,073,754 | 2,078,066 | -0.21% |
-| **`VP8L m6 q100`** | **162,887.4 ms** | 165,504.2 ms | **1.02× (1.07×)** | **48,715,300** | 48,715,928 | **-0.00%** |
-| `  cid22` (41) | 69,771.8 ms | 73,236.9 ms | 1.05× | 11,040,356 | 11,039,852 | +0.00% |
-| `  clic2k` (12) | 62,481.0 ms | 58,150.6 ms | 0.93× | 32,239,736 | 32,239,064 | +0.00% |
-| `  gb82` (12) | 20,723.7 ms | 18,795.0 ms | 0.91× | 3,562,884 | 3,564,886 | -0.06% |
-| `  sc` (10) | 9,911.0 ms | 15,321.6 ms | **1.55×** | 1,872,324 | 1,872,126 | +0.01% |
+| **`VP8L m0 q75`** | **3,168.4 ms** | 3,704.3 ms | **1.17× (1.11×)** | **54,710,374** | 57,506,130 | **-4.86%** |
+| `  cid22` (41) | 567.2 ms | 644.5 ms | 1.14× | 12,772,458 | 12,983,474 | -1.63% |
+| `  clic2k` (12) | 2,066.6 ms | 2,416.8 ms | 1.17× | 35,612,958 | 35,684,448 | -0.20% |
+| `  gb82` (12) | 219.7 ms | 260.4 ms | 1.19× | 4,080,512 | 4,140,654 | -1.45% |
+| `  sc` (10) | 315.0 ms | 382.6 ms | 1.21× | 2,244,446 | 4,697,554 | **-52.22%** |
+| **`VP8L m4 q75` (default)** | **11,194.5 ms** | 14,442.6 ms | **1.29× (1.32×)** | 49,726,378 | 49,724,122 | **+0.00%** |
+| `  cid22` (41) | 2,288.2 ms | 3,004.7 ms | 1.31× | 11,335,250 | 11,334,944 | +0.00% |
+| `  clic2k` (12) | 6,361.1 ms | 7,316.5 ms | 1.15× | 32,701,760 | 32,702,708 | -0.00% |
+| `  gb82` (12) | 801.0 ms | 1,021.4 ms | 1.28× | 3,642,230 | 3,642,024 | +0.01% |
+| `  sc` (10) | 1,744.2 ms | 3,100.0 ms | **1.78×** | 2,047,138 | 2,044,446 | +0.13% |
+| **`VP8L m6 q75`** | **15,260.3 ms** | 25,627.1 ms | **1.68× (1.82×)** | **49,278,800** | 49,359,060 | **-0.16%** |
+| `  cid22` (41) | 4,670.1 ms | 11,014.3 ms | **2.36×** | 11,168,818 | 11,188,980 | -0.18% |
+| `  clic2k` (12) | 7,525.0 ms | 9,342.4 ms | 1.24× | 32,439,634 | 32,483,306 | -0.13% |
+| `  gb82` (12) | 1,058.0 ms | 1,563.5 ms | 1.48× | 3,609,008 | 3,608,708 | +0.01% |
+| `  sc` (10) | 2,007.2 ms | 3,706.8 ms | **1.85×** | 2,061,340 | 2,078,066 | **-0.80%** |
+| **`VP8L m6 q100`** | 169,968.9 ms | 167,716.7 ms | 0.99× (**1.08×**) | 48,716,984 | 48,715,928 | **+0.00%** |
+| `  cid22` (41) | 69,613.5 ms | 74,417.7 ms | 1.07× | 11,039,612 | 11,039,852 | -0.00% |
+| `  clic2k` (12) | 69,647.7 ms | 58,631.0 ms | 0.84× | 32,239,736 | 32,239,064 | +0.00% |
+| `  gb82` (12) | 20,999.0 ms | 19,548.5 ms | 0.93× | 3,565,284 | 3,564,886 | +0.01% |
+| `  sc` (10) | 9,708.8 ms | 15,119.4 ms | **1.56×** | 1,872,352 | 1,872,126 | +0.01% |
 
 ---
 
@@ -221,14 +223,14 @@ Interleaved medians (`3` warmups, `15` timed pairs). **Verified: 0 pixel diffs a
 
 | Decode Case | `zenwebp` | `libwebp 1.6.0` | Speedup (geomean) | Faster Images |
 |---|---:|---:|---:|---:|
-| **`libwebp`-enc RGB into** | **372.3 ms (209.7 MP/s)** | 394.9 ms (197.7 MP/s) | **1.06× (1.07×)** | 65/75 (87%) |
-| **`libwebp`-enc RGBA into** | **371.6 ms (210.1 MP/s)** | 395.9 ms (197.2 MP/s) | **1.07× (1.07×)** | 67/75 (89%) |
-| **`libwebp`-enc RGBA alloc** | **374.9 ms (208.2 MP/s)** | 394.3 ms (198.0 MP/s) | **1.05× (1.06×)** | 63/75 (84%) |
-| **`zenwebp`-enc RGB into** | **371.8 ms (210.0 MP/s)** | 395.2 ms (197.6 MP/s) | **1.06× (1.07×)** | 66/75 (88%) |
-| **`zenwebp`-enc RGBA into** | **372.3 ms (209.7 MP/s)** | 397.5 ms (196.4 MP/s) | **1.07× (1.08×)** | 68/75 (91%) |
-| **`zenwebp`-enc RGBA alloc** | **374.5 ms (208.5 MP/s)** | 395.1 ms (197.6 MP/s) | **1.05× (1.07×)** | 63/75 (84%) |
+| **`libwebp`-enc RGB into** | **372.4 ms (209.7 MP/s)** | 392.0 ms (199.2 MP/s) | **1.05× (1.06×)** | 64/75 (85%) |
+| **`libwebp`-enc RGBA into** | **374.0 ms (208.8 MP/s)** | 394.5 ms (197.9 MP/s) | **1.05× (1.06×)** | 63/75 (84%) |
+| **`libwebp`-enc RGBA alloc** | **377.2 ms (207.0 MP/s)** | 393.7 ms (198.3 MP/s) | **1.04× (1.05×)** | 60/75 (80%) |
+| **`zenwebp`-enc RGB into** | **398.8 ms (195.8 MP/s)** | 418.5 ms (186.6 MP/s) | **1.05× (1.05×)** | 62/75 (83%) |
+| **`zenwebp`-enc RGBA into** | **396.9 ms (196.7 MP/s)** | 418.6 ms (186.5 MP/s) | **1.05× (1.06×)** | 62/75 (83%) |
+| **`zenwebp`-enc RGBA alloc** | **403.1 ms (193.7 MP/s)** | 418.7 ms (186.5 MP/s) | **1.04× (1.04×)** | 56/75 (75%) |
 
-Per-category `libwebp`-enc RGBA into: `cid22` `1.09×` (41/41), `clic2k` `1.06×` (10/12), `gb82` `1.05×` (9/12), `sc` `1.05×` (7/10).
+Per-category `libwebp`-enc RGBA into: `cid22` `1.08×` (39/41), `clic2k` `1.06×` (9/12), `gb82` `1.05×` (8/12), `sc` `1.01×` (7/10).
 
 ---
 
@@ -248,10 +250,10 @@ Per-category `libwebp`-enc RGBA into: `cid22` `1.09×` (41/41), `clic2k` `1.06×
    `1.03–1.07×` faster on all photographic sets (`cid22`, `clic2k`, `gb82`) and
    `1.03–1.05×` faster overall, `libwebp` is `2–4%` faster on `gb82-sc` lossy
    screenshots (where `zenwebp m5` achieves `-6.01%` BD-rate).
-4. **Exhaustive lossless `m6 q100` on large photos (`0.91–0.93×`):** Overall
-   `m6 q100` is `1.02×` faster (`1.07×` geomean, `1.55×` on screenshots) at
-   exact size parity (`-0.00%`), while `libwebp` is `7–9%` faster on `clic2k`
-   and `gb82` at `q=100`.
+4. **Exhaustive lossless `m6 q100` on large photos (`0.84–0.93×`):** Overall
+   `m6 q100` is `0.99×` total (`1.08×` geomean, `1.56×` on screenshots, `1.07×`
+   on `cid22`) at exact size parity (`+0.00%`), while `libwebp` is faster on
+   `clic2k` (`0.84×`) and `gb82` (`0.93×`) at `q=100`.
 5. **Single-threaded comparison:** Both libraries were measured single-threaded
    (`thread_level = 0`). `libwebp` supports an optional 2-thread decode overlap
    (`width >= 512`) and alpha-on-second-thread encode.

@@ -5,10 +5,11 @@ set -euo pipefail
 # full SSE2/SSE4.1/AVX2/NEON runtime dispatch, single-threaded thread_level=0).
 #
 # Usage:
-#   ./benchmarks/libwebp-study/run.sh                # Full 76-image study (all 5 parts)
-#   PART=quality ./benchmarks/libwebp-study/run.sh   # Part 1 (lossy BD-rate) only
-#   PART=speed ./benchmarks/libwebp-study/run.sh     # Parts 2-5 (speed & lossless) only
-#   LIMIT=2 ./benchmarks/libwebp-study/run.sh        # Quick smoke test (2 images/category)
+#   ./benchmarks/libwebp-study/run.sh                  # Full 75-image study (all 5 parts)
+#   PART=quality ./benchmarks/libwebp-study/run.sh     # Part 1 (lossy BD-rate) only
+#   PART=speed ./benchmarks/libwebp-study/run.sh       # Parts 2-5 (speed & lossless) only
+#   PART=lossless ./benchmarks/libwebp-study/run.sh    # Parts 4-5 (lossless encode & decode) only
+#   LIMIT=2 ./benchmarks/libwebp-study/run.sh          # Quick smoke test (2 images/category)
 #
 # Optional env vars:
 #   LIBWEBP_COMMIT    Pinned upstream libwebp commit (default: 8d94efe)

@@ -9,12 +9,12 @@
 
 [package]
 name = "zenwebp"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 license = "(AGPL-3.0-only OR LicenseRef-Imazen-Commercial) AND (MIT OR Apache-2.0)"
 rust-version = "1.93"
 
-description = "Pure safe-Rust WebP codec — decodes and encodes faster than libwebp with smaller lossy files at higher perceptual quality"
+description = "Pure safe-Rust WebP codec — decodes and encodes faster than libwebp with smaller higher-quality lossy and matching-to-smaller lossless files"
 repository = "https://github.com/imazen/zenwebp"
 documentation = "https://docs.rs/zenwebp"
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
