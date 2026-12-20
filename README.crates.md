@@ -11,12 +11,12 @@
   </picture>
 </a>
 
-zenwebp is a pure-Rust WebP codec — lossy (VP8) and lossless (VP8L) encode and
-decode, plus alpha, animation, and ICC/EXIF/XMP metadata. No C dependencies,
-`#![forbid(unsafe_code)]`, and `no_std`-compatible (just `alloc`). It is
-SIMD-accelerated on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128) via
-runtime CPU detection, matching libwebp's feature set while running faster on
-decode and producing smaller lossy files at equal perceptual quality.
+**zenwebp** is a pure-Rust (`#![forbid(unsafe_code)]`) WebP codec that **decodes
+and encodes faster than libwebp while producing smaller lossy files at higher
+perceptual quality** ([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)).
+It supports lossy (VP8) and lossless (VP8L) encode and decode, alpha, animation,
+and ICC/EXIF/XMP metadata with no C dependencies, `no_std` + `alloc` support,
+and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
 
 ## Quick start
 
