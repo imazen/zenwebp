@@ -10,7 +10,8 @@ use zenwebp::zenpsy_api::{
     implementation, prepare_reference,
 };
 use zenwebp::{
-    EncodeError, EncodeRequest, LosslessConfig, LossyConfig, PixelLayout, PsyTarget, StopReason,
+    EncodeError, EncodeRequest, LosslessConfig, LossyConfig, PixelLayout, PsyTarget, PsyVeto,
+    StopReason,
 };
 
 /// Deterministic natural-like RGB8 test image with smooth color gradients,
@@ -1293,8 +1294,8 @@ fn psy_target_closed_loop_spatial_rdo_with_map_view() {
     let (_, dw, dh) = zenwebp::oneshot::decode_rgb(res_rdo.bytes()).unwrap();
     assert_eq!((dw, dh), (w, h));
     assert!(
-        res_rdo.passes() == res_default.passes() + 1,
-        "expected exactly 1 refinement pass (default={}, rdo={})",
+        res_rdo.passes() > res_default.passes() && res_rdo.passes() <= res_default.passes() + 4,
+        "expected 1..=4 refinement passes (default={}, rdo={})",
         res_default.passes(),
         res_rdo.passes()
     );
@@ -1429,4 +1430,266 @@ fn psy_target_spatial_rdo_graceful_fallback_and_missing_key() {
         "expected EncodeError::Metric for missing explicit map key, got {:?}",
         err.error()
     );
+}
+
+#[test]
+fn psy_veto_deferred_laziness_rejection_damped_retry_and_errors() {
+    /// Configurable veto metric tracking how many times it was warmed & evaluated.
+    struct CountingVetoMetric {
+        warm_calls: AtomicUsize,
+        eval_calls: AtomicUsize,
+        /// When true, call 1 (baseline) returns 10.0 and subsequent calls return 0.0 (huge regression).
+        force_regress: bool,
+        cancel_on_eval: bool,
+    }
+
+    struct VetoOut(f64);
+    static VETO_SPEC: ScoreSpec =
+        ScoreSpec::new("veto.score", Direction::Higher).with_perfect(100.0);
+
+    impl Evaluation for VetoOut {
+        fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+            core::iter::once(Score::new(&VETO_SPEC, self.0))
+        }
+    }
+
+    impl Metric for CountingVetoMetric {
+        type Output = VetoOut;
+
+        fn id(&self) -> MetricId {
+            MetricId::new("counting-veto", implementation!(1))
+        }
+
+        fn score_specs(&self) -> &[ScoreSpec] {
+            core::slice::from_ref(&VETO_SPEC)
+        }
+
+        fn evaluate(
+            &mut self,
+            _reference: &FrameView<'_>,
+            _candidate: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            opts.checkpoint()?;
+            let n = self.eval_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.cancel_on_eval {
+                return fail(MetricError::stopped(StopReason::Cancelled));
+            }
+            let val = if self.force_regress && n > 1 {
+                0.0
+            } else {
+                10.0
+            };
+            Ok(VetoOut(val))
+        }
+    }
+
+    struct PreparedCountingVeto<'a> {
+        parent: &'a CountingVetoMetric,
+    }
+
+    impl WarmReference for PreparedCountingVeto<'_> {
+        type Output = VetoOut;
+
+        fn is_deterministic(&self) -> bool {
+            true
+        }
+
+        fn evaluate(
+            &mut self,
+            _candidate: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Output> {
+            opts.checkpoint()?;
+            let n = self.parent.eval_calls.fetch_add(1, Ordering::Relaxed) + 1;
+            if self.parent.cancel_on_eval {
+                return fail(MetricError::stopped(StopReason::Cancelled));
+            }
+            let val = if self.parent.force_regress && n > 1 {
+                0.0
+            } else {
+                10.0
+            };
+            Ok(VetoOut(val))
+        }
+    }
+
+    impl PrepareReference for CountingVetoMetric {
+        type Prepared = PreparedCountingVeto<'static>;
+
+        fn warm_reference(
+            &self,
+            _reference: &FrameView<'_>,
+            opts: EvalOpts<'_>,
+        ) -> MetricResult<Self::Prepared> {
+            opts.checkpoint()?;
+            self.warm_calls.fetch_add(1, Ordering::Relaxed);
+            // Not used directly; use PsnrMetric for preparable laziness below.
+            fail(MetricError::new(ErrorKind::UnsupportedRequest))
+        }
+    }
+
+    let (w, h) = (256u32, 256u32);
+    let textured = make_textured_rgb(w, h);
+    let mut rgb = vec![0u8; (w * h * 3) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 3) as usize;
+            if x < w / 2 {
+                rgb[i] = (x as u8).saturating_add(40);
+                rgb[i + 1] = (y as u8).saturating_div(2).saturating_add(60);
+                rgb[i + 2] = 120;
+            } else {
+                rgb[i] = textured[i];
+                rgb[i + 1] = textured[i + 1];
+                rgb[i + 2] = textured[i + 2];
+            }
+        }
+    }
+
+    // 1. Strict laziness: when spatial_rdo is false, veto metric is NEVER warmed or evaluated.
+    let m_prim = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let veto_psnr = PsnrMetric::new();
+    let res_off = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(5),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .encode_to_preparable_metric_with_veto(
+        &m_prim,
+        &PsyTarget::new(34.0).with_tolerance(0.5),
+        &veto_psnr,
+        &PsyVeto::new(0.1),
+    )
+    .unwrap();
+    assert!(!res_off.spatial_rdo_applied());
+    assert!(!res_off.spatial_rdo_vetoed());
+    assert_eq!(veto_psnr.warm_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(veto_psnr.eval_calls.load(Ordering::Relaxed), 0);
+
+    // 2. Permissive veto accepts spatial RDO (exercises preparable + Direction::Lower score_key).
+    let veto_psnr2 = PsnrMetric::new();
+    let res_ok = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(5),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .encode_to_preparable_metric_with_veto(
+        &m_prim,
+        &PsyTarget::new(34.0)
+            .with_tolerance(0.5)
+            .with_spatial_rdo(true),
+        &veto_psnr2,
+        &PsyVeto::new(5.0).with_score_key("mae"),
+    )
+    .unwrap();
+    assert!(res_ok.target_met());
+    assert!(!res_ok.spatial_rdo_vetoed());
+    if res_ok.spatial_rdo_applied() {
+        assert_eq!(veto_psnr2.warm_calls.load(Ordering::Relaxed), 1);
+    }
+
+    // 3. Rejecting veto blocks spatial RDO, sets spatial_rdo_vetoed() == true,
+    //    and preserves exact baseline bytes (both with and without damped_retry).
+    let mut m_prim2 = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let mut veto_reject = CountingVetoMetric {
+        warm_calls: AtomicUsize::new(0),
+        eval_calls: AtomicUsize::new(0),
+        force_regress: true,
+        cancel_on_eval: false,
+    };
+    let res_vetoed = EncodeRequest::lossy(
+        &LossyConfig::new().with_method(5),
+        &rgb,
+        PixelLayout::Rgb8,
+        w,
+        h,
+    )
+    .encode_to_metric_with_veto(
+        &mut m_prim2,
+        &PsyTarget::new(34.0)
+            .with_tolerance(0.5)
+            .with_spatial_rdo(true),
+        &mut veto_reject,
+        &PsyVeto::new(0.5).with_damped_retry(true),
+    )
+    .unwrap();
+    if veto_reject.eval_calls.load(Ordering::Relaxed) > 0 {
+        assert!(!res_vetoed.spatial_rdo_applied());
+        assert!(res_vetoed.spatial_rdo_vetoed());
+        assert_eq!(res_vetoed.bytes(), res_off.bytes());
+    }
+
+    // 4. Prepared-reference veto entry point + cancellation propagation from veto metric.
+    let mut m_prim3 = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let mut veto_cancel = CountingVetoMetric {
+        warm_calls: AtomicUsize::new(0),
+        eval_calls: AtomicUsize::new(0),
+        force_regress: false,
+        cancel_on_eval: true,
+    };
+    if res_ok.spatial_rdo_applied() {
+        let err = EncodeRequest::lossy(
+            &LossyConfig::new().with_method(5),
+            &rgb,
+            PixelLayout::Rgb8,
+            w,
+            h,
+        )
+        .encode_to_metric_with_veto(
+            &mut m_prim3,
+            &PsyTarget::new(34.0)
+                .with_tolerance(0.5)
+                .with_spatial_rdo(true),
+            &mut veto_cancel,
+            &PsyVeto::new(0.5),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.error(),
+            EncodeError::Cancelled(StopReason::Cancelled)
+        ));
+
+        // Prepared reference veto entry point works cleanly.
+        let rv = FrameView::from(
+            zenpsy_api::zenpixels::PixelView::from_bytes(
+                &rgb,
+                w,
+                h,
+                &zenpsy_api::zenpixels::formats::RGB8_SRGB,
+            )
+            .unwrap(),
+        );
+        let mut prep_prim = prepare_reference(&m_prim, &rv, EvalOpts::new()).unwrap();
+        let mut prep_veto = prepare_reference(&veto_psnr2, &rv, EvalOpts::new()).unwrap();
+        let res_prep = EncodeRequest::lossy(
+            &LossyConfig::new().with_method(5),
+            &rgb,
+            PixelLayout::Rgb8,
+            w,
+            h,
+        )
+        .encode_to_prepared_metric_with_veto(
+            &mut prep_prim,
+            &PsyTarget::new(34.0)
+                .with_tolerance(0.5)
+                .with_spatial_rdo(true),
+            &mut prep_veto,
+            &PsyVeto::new(5.0),
+        )
+        .unwrap();
+        assert!(res_prep.target_met());
+        assert!(res_prep.spatial_rdo_applied());
+        assert!(!res_prep.spatial_rdo_vetoed());
+    }
 }

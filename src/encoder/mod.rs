@@ -84,7 +84,7 @@ pub(crate) use api::{alloc_failed_error, alpha_is_opaque, validate_frame_dimensi
 pub use config::{EncoderConfig, LosslessConfig, LossyConfig};
 #[cfg(feature = "__expert")]
 pub use config::{InternalParams, SharpYuvSetting};
-pub use psy_target::{PsyEncodeResult, PsyTarget};
+pub use psy_target::{PsyEncodeResult, PsyTarget, PsyVeto};
 pub use validation::ValidationError;
 #[doc(hidden)]
 pub use vp8l::{Vp8lConfig, Vp8lQuality, encode_vp8l};

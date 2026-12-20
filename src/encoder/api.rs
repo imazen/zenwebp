@@ -1635,6 +1635,104 @@ impl<'a> EncodeRequest<'a> {
         })
     }
 
+    /// Encode to WebP bytes against a primary [`zenpsy_api::Metric`] with a
+    /// deferred secondary veto metric ([`super::psy_target::PsyVeto`]) guarding
+    /// closed-loop spatial RDO against single-metric Goodharting.
+    ///
+    /// The veto metric is never called during the main quality search; it runs
+    /// only when a spatial-RDO candidate beats the baseline winner on `metric`.
+    #[track_caller]
+    pub fn encode_to_metric_with_veto<
+        M: zenpsy_api::Metric + ?Sized,
+        V: zenpsy_api::Metric + ?Sized,
+    >(
+        self,
+        metric: &mut M,
+        target: &super::psy_target::PsyTarget,
+        veto_metric: &mut V,
+        veto: &super::psy_target::PsyVeto,
+    ) -> EncodeResult<super::psy_target::PsyEncodeResult> {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::psy_target::encode_to_metric_with_veto(
+                input,
+                metric,
+                target,
+                veto_metric,
+                veto,
+                stop,
+                progress,
+            )
+        })
+    }
+
+    /// Encode to WebP bytes against a [`zenpsy_api::PrepareReference`] primary
+    /// metric with a lazily prepared secondary veto metric
+    /// ([`super::psy_target::PsyVeto`]).
+    ///
+    /// `veto_metric` is prepared only if a spatial-RDO candidate beats the
+    /// baseline winner on `metric` (zero setup cost otherwise).
+    #[track_caller]
+    pub fn encode_to_preparable_metric_with_veto<
+        M: zenpsy_api::PrepareReference + ?Sized,
+        V: zenpsy_api::PrepareReference + ?Sized,
+    >(
+        self,
+        metric: &M,
+        target: &super::psy_target::PsyTarget,
+        veto_metric: &V,
+        veto: &super::psy_target::PsyVeto,
+    ) -> EncodeResult<super::psy_target::PsyEncodeResult> {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::psy_target::encode_to_preparable_metric_with_veto(
+                input,
+                metric,
+                target,
+                veto_metric,
+                veto,
+                stop,
+                progress,
+            )
+        })
+    }
+
+    /// Encode to WebP bytes against caller-owned prepared primary and veto
+    /// references ([`zenpsy_api::PreparedReference`]).
+    #[track_caller]
+    pub fn encode_to_prepared_metric_with_veto<
+        P: zenpsy_api::WarmReference,
+        V: zenpsy_api::WarmReference,
+    >(
+        self,
+        prepared: &mut zenpsy_api::PreparedReference<P>,
+        target: &super::psy_target::PsyTarget,
+        veto_prepared: &mut zenpsy_api::PreparedReference<V>,
+        veto: &super::psy_target::PsyVeto,
+    ) -> EncodeResult<super::psy_target::PsyEncodeResult> {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::psy_target::encode_to_prepared_metric_with_veto(
+                input,
+                prepared,
+                target,
+                veto_prepared,
+                veto,
+                stop,
+                progress,
+            )
+        })
+    }
+
     /// Validate and unpack this request into [`super::psy_target::PsyEncodeInput`].
     fn into_psy_input(self) -> EncodeResult<super::psy_target::PsyEncodeInput<'a>> {
         let params = self.config.to_params();
