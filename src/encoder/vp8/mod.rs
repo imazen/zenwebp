@@ -95,6 +95,9 @@ struct CachedSegmentAnalysis {
     mid_alpha: i32,
     segment_map: Vec<u8>,
     mb_alphas: Vec<u8>,
+    /// Precomputed open-loop trellis lambda scale (`256 = 1.0x`) for
+    /// `ZenwebpDefault` at `method >= 5 && sns_strength > 0`; empty otherwise.
+    openloop_lambda_scale: Vec<u16>,
     uv_alpha_avg: i32,
     /// Resolved `(sns_strength, filter_strength, filter_sharpness, num_segments)`
     /// when `Preset::Auto` classified the YUV frame.
@@ -518,6 +521,11 @@ struct Vp8Encoder<'a> {
     /// Optional per-MB alpha bias (`-80..=80`) added to DCT `mb_alphas` before
     /// k-means segment assignment for spatial RDO guidance.
     mb_alpha_bias: Option<Vec<i8>>,
+    /// When true, `mb_lambda_scale` applies only to trellis RDOQ lambdas
+    /// (open-loop activity AQ) and leaves mode-selection lambdas unscaled.
+    /// Explicit spatial guidance (`with_spatial_cues` / `PsyTarget`) sets this
+    /// to `false` so both mode-selection and trellis lambdas scale.
+    aq_trellis_only: bool,
     /// Loop filter strength (0-100)
     filter_strength: u8,
     /// Loop filter sharpness (0-7)
@@ -635,6 +643,7 @@ impl<'a> Vp8Encoder<'a> {
             segment_quant_overrides: None,
             mb_lambda_scale: Vec::new(),
             mb_alpha_bias: None,
+            aq_trellis_only: false,
             filter_strength: 60,
             filter_sharpness: 0,
             num_segments: 4,
@@ -1462,16 +1471,90 @@ impl<'a> Vp8Encoder<'a> {
         crate::decoder::yuv::pad_yuv_mb_edges(y_bytes, u_bytes, v_bytes, w, h);
     }
 
-    /// Scale a segment lambda by the per-macroblock spatial RDO multiplier
-    /// (`256 = 1.0x`). Zero overhead (single branch) when spatial guidance is inactive.
+    /// Scale a segment mode-selection lambda by the per-macroblock AQ/spatial multiplier.
     #[inline(always)]
     pub(super) fn scale_lambda(&self, base: u32, mbx: usize, mby: usize) -> u32 {
+        if self.mb_lambda_scale.is_empty() || self.aq_trellis_only {
+            return base;
+        }
+        let idx = mby * usize::from(self.macroblock_width) + mbx;
+        let scale = u64::from(self.mb_lambda_scale[idx]);
+        ((u64::from(base) * scale + 128) >> 8).max(1) as u32
+    }
+
+    /// Scale a segment trellis lambda by the per-macroblock AQ/spatial multiplier
+    /// (`256 = 1.0x`). Zero overhead (single branch) when inactive.
+    #[inline(always)]
+    pub(super) fn scale_trellis_lambda(&self, base: u32, mbx: usize, mby: usize) -> u32 {
         if self.mb_lambda_scale.is_empty() {
             return base;
         }
         let idx = mby * usize::from(self.macroblock_width) + mbx;
         let scale = u64::from(self.mb_lambda_scale[idx]);
         ((u64::from(base) * scale + 128) >> 8).max(1) as u32
+    }
+
+    /// Compute per-macroblock open-loop trellis lambda multipliers (`256 = 1.0x`)
+    /// from three signals already produced by the analysis pass:
+    /// 1. `a_act = (256 - mb_alpha).max(16)` — DCT luma+chroma complexity
+    /// 2. `m_act = mb_masking + 16` — mean 4x4 WHT AC energy × Weber luminance − edge/flat penalty
+    /// 3. `min_act = mb_min_activity + 16` — min 4x4 WHT AC energy × Weber luminance
+    ///    (keeps sharp edges bordering flat regions low-activity to avoid ringing)
+    ///
+    /// Uses a single `libm::log` and `libm::exp` per macroblock via
+    /// `(log(a) + log(m) + log(min)) / 3 = log(a * m * min) / 3`, centered on
+    /// the frame mean and clamped to `[160, 384]` (`0.625x .. 1.50x`).
+    fn compute_openloop_trellis_lambda_scale(
+        mb_alphas: &[u8],
+        mb_masking: &[u8],
+        mb_min_activity: &[u8],
+    ) -> Vec<u16> {
+        const K_OVER_3: f64 = 0.35 / 3.0;
+        const CLAMP_LO: f64 = 160.0;
+        const CLAMP_HI: f64 = 384.0;
+
+        let n = mb_alphas.len();
+        if n == 0 || mb_masking.len() != n || mb_min_activity.len() != n {
+            return Vec::new();
+        }
+        let mut log_prods = Vec::with_capacity(n);
+        let mut sum = 0.0f64;
+        for i in 0..n {
+            let a_act = (256u32 - u32::from(mb_alphas[i])).max(16);
+            let m_act = u32::from(mb_masking[i]) + 16;
+            let min_act = u32::from(mb_min_activity[i]) + 16;
+            let lp = libm::log(f64::from(a_act * m_act * min_act));
+            log_prods.push(lp);
+            sum += lp;
+        }
+        let mean = sum / (n as f64);
+        let mut scales = Vec::with_capacity(n);
+        for lp in log_prods {
+            let scale = (256.0 * libm::exp(K_OVER_3 * (lp - mean))).clamp(CLAMP_LO, CLAMP_HI);
+            scales.push(libm::round(scale) as u16);
+        }
+        scales
+    }
+
+    fn populate_openloop_activity_lambda(
+        &mut self,
+        mb_alphas: &[u8],
+        mb_masking: &[u8],
+        mb_min_activity: &[u8],
+    ) {
+        if !self.mb_lambda_scale.is_empty()
+            || self.cost_model != super::api::CostModel::ZenwebpDefault
+            || self.sns_strength == 0
+            || self.method < 5
+        {
+            return;
+        }
+        let scales =
+            Self::compute_openloop_trellis_lambda_scale(mb_alphas, mb_masking, mb_min_activity);
+        if !scales.is_empty() {
+            self.mb_lambda_scale = scales;
+            self.aq_trellis_only = true;
+        }
     }
 
     fn apply_encoder_params(&mut self, params: &super::api::EncoderParams) {
@@ -1496,9 +1579,11 @@ impl<'a> Vp8Encoder<'a> {
         if let Some(plan) = &params.spatial_guidance {
             self.mb_lambda_scale = plan.mb_lambda_scale.clone();
             self.mb_alpha_bias = plan.mb_alpha_bias.clone();
+            self.aq_trellis_only = false;
         } else {
             self.mb_lambda_scale.clear();
             self.mb_alpha_bias = None;
+            self.aq_trellis_only = false;
         }
         self.filter_strength = params.filter_strength.min(100);
         self.filter_sharpness = params.filter_sharpness.min(7);
@@ -2597,6 +2682,11 @@ impl<'a> Vp8Encoder<'a> {
         }
 
         self.apply_segment_quantization(quality, &centers, mid_alpha, analysis.uv_alpha_avg);
+        self.populate_openloop_activity_lambda(
+            &analysis.mb_alphas,
+            &analysis.mb_masking,
+            &analysis.mb_min_activity,
+        );
         Ok(())
     }
 
@@ -3030,6 +3120,15 @@ impl<'a> Vp8Encoder<'a> {
                         c.uv_alpha_avg,
                     );
                 }
+                if self.mb_lambda_scale.is_empty()
+                    && !c.openloop_lambda_scale.is_empty()
+                    && self.method >= 5
+                    && self.sns_strength > 0
+                    && self.cost_model == super::api::CostModel::ZenwebpDefault
+                {
+                    self.mb_lambda_scale = c.openloop_lambda_scale.clone();
+                    self.aq_trellis_only = true;
+                }
             } else {
                 // DCT-based segment analysis and assignment.
                 // For Preset::Auto, this also runs content detection and may override
@@ -3283,11 +3382,26 @@ impl PreparedLossyFrame {
             if eff_segs > 1 && params.smooth_segment_map {
                 super::cost::smooth_segment_map(&mut segment_map, mb_w, mb_h);
             }
+            let eff_sns = auto_tuning.map_or(params.sns_strength.min(100), |t| t.0);
+            let openloop_lambda_scale = if params.cost_model
+                == super::api::CostModel::ZenwebpDefault
+                && method >= 5
+                && eff_sns > 0
+            {
+                Vp8Encoder::compute_openloop_trellis_lambda_scale(
+                    &analysis.mb_alphas,
+                    &analysis.mb_masking,
+                    &analysis.mb_min_activity,
+                )
+            } else {
+                Vec::new()
+            };
             Some(CachedSegmentAnalysis {
                 centers,
                 mid_alpha,
                 segment_map,
                 mb_alphas: mb_alphas_ref.to_vec(),
+                openloop_lambda_scale,
                 uv_alpha_avg: analysis.uv_alpha_avg,
                 auto_tuning,
             })
@@ -4054,6 +4168,98 @@ pub(crate) fn encode_frame_lossy_with_diagnostics(
 }
 
 /// wasm SIMD128 (and x86, same domain) SSE kernels vs the scalar reference.
+#[cfg(test)]
+mod openloop_aq_tests {
+    use super::*;
+    use crate::LossyConfig;
+    use crate::encoder::api::{EncodeRequest, NoProgress, PixelLayout};
+
+    #[test]
+    fn openloop_scale_bounds_uniform_and_ordering() {
+        // Uniform frame stays at neutral 256 (1.0x).
+        let uniform = Vp8Encoder::compute_openloop_trellis_lambda_scale(
+            &[120, 120, 120, 120],
+            &[80, 80, 80, 80],
+            &[40, 40, 40, 40],
+        );
+        assert_eq!(uniform, alloc::vec![256, 256, 256, 256]);
+
+        // Mixed frame: flat MB < edge-on-smooth MB < isotropic textured MB, all within [160, 384].
+        let scales = Vp8Encoder::compute_openloop_trellis_lambda_scale(
+            &[255, 80, 10],
+            &[0, 160, 240],
+            &[0, 0, 220],
+        );
+        assert_eq!(scales.len(), 3);
+        for &s in &scales {
+            assert!((160..=384).contains(&s), "scale out of clamp: {s}");
+        }
+        assert!(
+            scales[0] < 256,
+            "flat MB should be finer (<256): {scales:?}"
+        );
+        assert!(
+            scales[1] < scales[2],
+            "edge-on-smooth (min_act=0) must stay finer than isotropic texture: {scales:?}"
+        );
+        assert!(
+            scales[2] > 256,
+            "isotropic textured MB should be coarser (>256): {scales:?}"
+        );
+    }
+
+    #[test]
+    fn prepared_frame_matches_oneshot_with_openloop_aq() {
+        let (w, h) = (64usize, 64usize);
+        let mut rgb = alloc::vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 3;
+                let tex = if x >= 32 {
+                    (((x * 7 + y * 13) & 3) as u8) * 40
+                } else {
+                    0
+                };
+                rgb[idx] = (x * 3) as u8 ^ tex;
+                rgb[idx + 1] = (y * 3) as u8 ^ tex;
+                rgb[idx + 2] = 100u8.wrapping_add(tex);
+            }
+        }
+        for method in [5u8, 6] {
+            let cfg = LossyConfig::new().with_quality(70.0).with_method(method);
+            let oneshot = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w as u32, h as u32)
+                .encode()
+                .expect("oneshot encode");
+
+            let params = cfg.to_params();
+            let mut prepared = PreparedLossyFrame::from_pixels(
+                &rgb,
+                PixelLayout::Rgb8,
+                w as u32,
+                h as u32,
+                w * 3,
+                true,
+                &params,
+                &enough::Unstoppable,
+            )
+            .expect("prepare");
+            let (cached, _stats) = prepared
+                .encode_trial(70, None, &enough::Unstoppable, &NoProgress)
+                .expect("cached encode");
+            // EncodeRequest wraps the raw VP8 payload in a 20-byte RIFF/WEBP/VP8 header
+            // (plus 1 zero padding byte when payload length is odd).
+            assert_eq!(&oneshot[0..4], b"RIFF");
+            assert_eq!(&oneshot[12..16], b"VP8 ");
+            let vp8_len = u32::from_le_bytes(oneshot[16..20].try_into().unwrap()) as usize;
+            assert_eq!(
+                &oneshot[20..20 + vp8_len],
+                cached.as_slice(),
+                "PreparedLossyFrame must be bit-identical to oneshot at m{method}"
+            );
+        }
+    }
+}
+
 #[cfg(all(
     test,
     any(

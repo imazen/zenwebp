@@ -1691,7 +1691,7 @@ impl<'a> super::Vp8Encoder<'a> {
 
                 // Get trellis lambda if enabled for mode selection (method >= 6)
                 let trellis_lambda_i4 = if self.do_trellis_i4_mode {
-                    Some(self.scale_lambda(segment.lambda_trellis_i4, mbx, mby))
+                    Some(self.scale_trellis_lambda(segment.lambda_trellis_i4, mbx, mby))
                 } else {
                     None
                 };
@@ -2496,7 +2496,7 @@ impl<'a> super::Vp8Encoder<'a> {
         y1_quant_zz: &mut [[i16; 16]; 16],
         y1_dequant: &mut [[i16; 16]; 16],
     ) -> u16 {
-        let trellis_lambda = self.scale_lambda(segment.lambda_trellis_i16, mbx, mby);
+        let trellis_lambda = self.scale_trellis_lambda(segment.lambda_trellis_i16, mbx, mby);
         let seed_ctx = self.cost_model == crate::encoder::api::CostModel::StrictLibwebpParity;
         let mut top_nz_t = if seed_ctx {
             [

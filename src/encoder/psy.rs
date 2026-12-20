@@ -276,15 +276,41 @@ fn edge_strength_4x4(block: &[u8], stride: usize) -> u32 {
 /// # Arguments
 /// * `src` - Y source pixels for this macroblock (accessed with given stride)
 /// * `stride` - Row stride of source buffer
+#[cfg(test)]
 pub(crate) fn compute_masking_alpha(src: &[u8], stride: usize) -> u8 {
+    compute_masking_and_min_activity(src, stride).0
+}
+
+/// Compute both the SNS masking alpha and the min-subblock activity (`0..=255`).
+///
+/// The min-subblock activity uses the minimum 4x4 WHT AC energy across all 16
+/// subblocks of the macroblock (with Weber luminance weighting), so a sharp
+/// edge bordering a smooth region stays low-activity (protected against ringing)
+/// while isotropic texture across the whole MB stays high-activity.
+pub(crate) fn compute_masking_and_min_activity(src: &[u8], stride: usize) -> (u8, u8) {
     let (total_ac_energy, total_luminance, max_edge_strength, min_block_activity) =
         compute_masking_stats(src, stride);
-    finalize_masking_alpha(
+    let masking = finalize_masking_alpha(
         total_ac_energy,
         total_luminance,
         max_edge_strength,
         min_block_activity,
-    )
+    );
+    let avg_luminance = total_luminance / 16;
+    let lum_factor = if avg_luminance < 50 {
+        200u32
+    } else if avg_luminance > 200 {
+        280u32
+    } else {
+        256u32
+    };
+    let min_sqrt = if min_block_activity > 0 {
+        (libm::sqrtf(min_block_activity as f32) * 8.0).min(255.0) as u32
+    } else {
+        0
+    };
+    let min_act = ((min_sqrt * lum_factor) >> 8).min(255) as u8;
+    (masking, min_act)
 }
 
 #[inline]
@@ -936,5 +962,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_min_activity_distinguishes_edge_on_smooth_from_isotropic_texture() {
+        // Sharp step edge bordering a flat half: high average AC energy, zero min 4x4 AC energy.
+        let mut edge_on_smooth = [20u8; 256];
+        for y in 0..16 {
+            for x in 0..6 {
+                edge_on_smooth[y * 16 + x] = 235;
+            }
+        }
+        // Isotropic texture across every 4x4 subblock.
+        let mut isotropic = [0u8; 256];
+        for y in 0..16 {
+            for x in 0..16 {
+                isotropic[y * 16 + x] = if (x + y) & 1 == 0 { 90 } else { 180 };
+            }
+        }
+        let (_edge_mask, edge_min) = compute_masking_and_min_activity(&edge_on_smooth, 16);
+        let (_iso_mask, iso_min) = compute_masking_and_min_activity(&isotropic, 16);
+        assert_eq!(edge_min, 0, "flat 4x4 subblock must pin min_activity to 0");
+        assert!(
+            iso_min > 180,
+            "isotropic texture should have high min_activity, got {iso_min}"
+        );
     }
 }

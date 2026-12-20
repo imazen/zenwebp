@@ -242,6 +242,16 @@ pub fn analyze_macroblock(
     sns_strength: u8,
     cost_model: crate::encoder::api::CostModel,
 ) -> (u8, i32, usize) {
+    let (a, uv, mode, _, _) = analyze_macroblock_with_masking(it, method, sns_strength, cost_model);
+    (a, uv, mode)
+}
+
+fn analyze_macroblock_with_masking(
+    it: &mut AnalysisIterator,
+    method: u8,
+    sns_strength: u8,
+    cost_model: crate::encoder::api::CostModel,
+) -> (u8, i32, usize, u8, u8) {
     // libwebp's `MBAnalyze` uses `FastMBAnalyze` at method <= 1, which returns
     // `best_alpha = 0` (it only does the fast DC-variance mode split, not the
     // full per-mode histogram/susceptibility analysis). The full analysis runs
@@ -269,18 +279,29 @@ pub fn analyze_macroblock(
     // Blend with masking alpha for perceptual adaptive quantization.
     // Only when method >= 4 AND sns_strength > 0 (user hasn't disabled SNS)
     // AND cost_model is ZenwebpDefault (libwebp parity disables this blend).
-    let alpha = if method >= 4
+    let (alpha, masking, min_act) = if method >= 4
         && sns_strength > 0
         && cost_model == crate::encoder::api::CostModel::ZenwebpDefault
     {
-        let masking = crate::encoder::psy::compute_masking_alpha(&it.yuv_in[Y_OFF_ENC..], BPS);
-        crate::encoder::psy::blend_masking_alpha(alpha, masking, method)
+        let (masking, min_act) =
+            crate::encoder::psy::compute_masking_and_min_activity(&it.yuv_in[Y_OFF_ENC..], BPS);
+        (
+            crate::encoder::psy::blend_masking_alpha(alpha, masking, method),
+            masking,
+            min_act,
+        )
     } else {
-        alpha
+        (alpha, 128, 128)
     };
 
     // Finalize: invert and clip
-    (final_alpha_value(alpha), best_uv_alpha, uv_mode)
+    (
+        final_alpha_value(alpha),
+        best_uv_alpha,
+        uv_mode,
+        masking,
+        min_act,
+    )
 }
 
 /// Per-macroblock mode hint from the analysis pass.
@@ -304,6 +325,10 @@ pub enum MbModeHint {
 pub struct AnalysisResult {
     /// Per-macroblock alpha values (finalized, for segment assignment)
     pub mb_alphas: Vec<u8>,
+    /// Per-macroblock perceptual masking alpha (`0` = flat/edge/dark, `255` = textured)
+    pub(crate) mb_masking: Vec<u8>,
+    /// Per-macroblock min-4x4-subblock activity (`0` = contains flat/edge-on-smooth, `255` = isotropic texture)
+    pub(crate) mb_min_activity: Vec<u8>,
     /// Histogram of alpha values
     pub alpha_histogram: [u32; 256],
     /// Average UV alpha across all macroblocks (raw, for UV quant delta)
@@ -478,6 +503,8 @@ pub(crate) fn analyze_image_cancellable(
 
     let total_mbs = it.mb_w * it.mb_h;
     let mut mb_alphas = Vec::with_capacity(total_mbs);
+    let mut mb_masking = Vec::with_capacity(total_mbs);
+    let mut mb_min_activity = Vec::with_capacity(total_mbs);
     let mut alpha_histogram = [0u32; 256];
     let mut uv_alpha_sum: i64 = 0;
 
@@ -508,12 +535,14 @@ pub(crate) fn analyze_image_cancellable(
             mb_mode_hints.push(hint);
         }
 
-        let (alpha, uv_alpha, uv_mode) =
-            analyze_macroblock(&mut it, method, sns_strength, cost_model);
+        let (alpha, uv_alpha, uv_mode, masking, min_act) =
+            analyze_macroblock_with_masking(&mut it, method, sns_strength, cost_model);
         if collect_mode_hints {
             mb_uv_hints.push(uv_mode as u8);
         }
         mb_alphas.push(alpha);
+        mb_masking.push(masking);
+        mb_min_activity.push(min_act);
         alpha_histogram[alpha as usize] += 1;
         uv_alpha_sum += uv_alpha as i64;
 
@@ -531,6 +560,8 @@ pub(crate) fn analyze_image_cancellable(
 
     Ok(AnalysisResult {
         mb_alphas,
+        mb_masking,
+        mb_min_activity,
         alpha_histogram,
         uv_alpha_avg,
         mb_mode_hints: if collect_mode_hints {
