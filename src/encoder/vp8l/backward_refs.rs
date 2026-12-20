@@ -306,14 +306,14 @@ pub(super) fn backward_references_lz77_box(
     cache_bits: u8,
     hash_chain_best: &HashChain,
     stop: &dyn enough::Stop,
-) -> Result<BackwardRefs, enough::StopReason> {
+) -> Result<(BackwardRefs, HashChain), enough::StopReason> {
     // may_stop collapses Unstoppable: checks below are a None-test.
     let stop = stop.may_stop().then_some(stop);
     use alloc::vec;
 
     let pix_count = xsize * ysize;
     if pix_count == 0 {
-        return Ok(BackwardRefs::new());
+        return Ok((BackwardRefs::new(), HashChain::empty(0)));
     }
 
     // counts[i] = how many times pixel at i is repeated starting from i
@@ -462,8 +462,10 @@ pub(super) fn backward_references_lz77_box(
         }
     }
 
-    // Use the box chain with standard LZ77 to produce final refs
-    backward_references_lz77(argb, xsize, ysize, cache_bits, &box_chain, &stop)
+    // Use the box chain with standard LZ77 to produce final refs, returning
+    // `box_chain` so Phase 2 TraceBackwards can reuse it (matching libwebp).
+    let refs = backward_references_lz77(argb, xsize, ysize, cache_bits, &box_chain, &stop)?;
+    Ok((refs, box_chain))
 }
 
 /// Maximum color cache bits.
@@ -841,9 +843,13 @@ fn get_backward_references_inner(
                         best_nc_cost: &mut u64,
                         best_nc_lz77_type: &mut u32| {
         // The no-cache candidate first (libwebp evaluates i == 1 first).
+        // Matches libwebp's GetBackwardReferences (VP8LHistogramCreate uses
+        // raw 1D distances here; 2D locality is applied in Phase 3 after
+        // TraceBackwards, preventing RLE's vertical dist=width copies from
+        // prematurely beating un-traced LZ77_STANDARD and skipping Phase 2).
         let mut cost_no_cache = None;
         if do_no_cache {
-            histo = Histogram::from_refs_with_plane_codes(&refs_tmp, 0, width, &stop)?;
+            histo = Histogram::from_refs(&refs_tmp, 0, &stop)?;
             let bit_cost = estimate_histogram_bits_with_parity(&histo, parity);
             cost_no_cache = Some(bit_cost);
             if bit_cost < *best_nc_cost {
@@ -868,12 +874,7 @@ fn get_backward_references_inner(
             // cache_bits == 0: same stream as the no-cache candidate.
             Some(cost) if cache_bits == 0 => cost,
             _ => {
-                histo = Histogram::from_refs_with_plane_codes(
-                    &refs_with_cache,
-                    cache_bits,
-                    width,
-                    &stop,
-                )?;
+                histo = Histogram::from_refs(&refs_with_cache, cache_bits, &stop)?;
                 estimate_histogram_bits_with_parity(&histo, parity)
             }
         };
@@ -919,8 +920,8 @@ fn get_backward_references_inner(
 
     // Try LZ77 Box for palette images
     if try_box {
-        let refs_box = backward_references_lz77_box(argb, width, height, 0, &hash_chain, &stop)?;
-        let prev_best_lz77_type = best_lz77_type;
+        let (refs_box, box_chain) =
+            backward_references_lz77_box(argb, width, height, 0, &hash_chain, &stop)?;
 
         evaluate(
             refs_box,
@@ -934,10 +935,8 @@ fn get_backward_references_inner(
             &mut best_nc_lz77_type,
         )?;
 
-        if best_lz77_type == LZ77_BOX && prev_best_lz77_type != LZ77_BOX {
-            // Save box chain for potential TraceBackwards use
-            hash_chain_box = Some(HashChain::empty(size));
-            // Rebuild box chain since we need it for TraceBackwards
+        if best_lz77_type == LZ77_BOX || (do_no_cache && best_nc_lz77_type == LZ77_BOX) {
+            hash_chain_box = Some(box_chain);
         }
     }
 
@@ -966,8 +965,9 @@ fn get_backward_references_inner(
             &stop,
         )?;
 
-        // Compare TraceBackwards result against current best
-        histo = Histogram::from_refs_with_plane_codes(&optimized, cache_bits_best, width, &stop)?;
+        // Compare TraceBackwards result against current best (raw 1D distances,
+        // matching Phase 1 & libwebp's VP8LHistogramCreate before 2D locality).
+        histo = Histogram::from_refs(&optimized, cache_bits_best, &stop)?;
         let cost_trace = estimate_histogram_bits_with_parity(&histo, parity);
 
         if cost_trace < best_cost {
@@ -996,7 +996,7 @@ fn get_backward_references_inner(
             &stop,
         )?;
 
-        histo = Histogram::from_refs_with_plane_codes(&optimized, 0, width, &stop)?;
+        histo = Histogram::from_refs(&optimized, 0, &stop)?;
         let cost_trace = estimate_histogram_bits_with_parity(&histo, parity);
 
         if cost_trace < best_nc_cost {
@@ -1129,5 +1129,29 @@ mod tests {
         // Both should produce valid, compact output
         assert!(refs_lz77.len() < 100); // Should compress well
         assert!(refs_rle.len() < 100);
+    }
+
+    #[test]
+    fn test_lz77_box_returns_populated_hash_chain() {
+        // 2D tiled UI-like pattern (<=16 palette colors): box LZ77 must return
+        // a populated HashChain so Phase 2 TraceBackwards can find box matches
+        // rather than operating on an empty chain.
+        let (w, h) = (32, 32);
+        let mut pixels = vec![0u32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let c = ((x / 4) ^ (y / 4)) & 3;
+                pixels[y * w + x] = 0xFF000000 | (c as u32 * 0x00404040);
+            }
+        }
+        let hc = HashChain::new(&pixels, 75, w, false, false, &enough::Unstoppable).unwrap();
+        let (refs, box_chain) =
+            backward_references_lz77_box(&pixels, w, h, 0, &hc, &enough::Unstoppable).unwrap();
+        assert!(!refs.is_empty());
+        let non_zero_matches = (0..w * h).filter(|&i| box_chain.find_copy(i).1 > 0).count();
+        assert!(
+            non_zero_matches > (w * h) / 2,
+            "box_chain should contain real matches for TraceBackwards, got {non_zero_matches}"
+        );
     }
 }
