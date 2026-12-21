@@ -576,6 +576,10 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
         compute: &zencodec::estimate::ComputeEnvironment,
     ) -> zencodec::estimate::ResourceEstimate {
         use zencodec::estimate::{ResourceEstimate, ThreadingInformation};
+        // Streaming working-set allowance covering allocator and cold-run
+        // overhead beyond the live-allocation heuristic.
+        const STREAMING_WORKING_SET_MARGIN: u64 = 2 << 20;
+
         let bpp = image.pixel_format().layout().bytes_per_pixel() as u8;
         // zenwebp encode is single-threaded; model it as SERIAL.
         let inner = self.resolve_inner(image);
@@ -593,7 +597,11 @@ impl zencodec::encode::EncoderConfig for WebpEncoderConfig {
             };
         let time_ms = (e.time_ms * attempts as f32) as u64;
         ResourceEstimate::new(e.peak_memory_bytes.saturating_add(input), time_ms)
-            .with_peak_memory_bytes_max(e.peak_memory_bytes_max.saturating_add(input))
+            .with_peak_memory_bytes_max(
+                e.peak_memory_bytes_max
+                    .saturating_add(input)
+                    .saturating_add(STREAMING_WORKING_SET_MARGIN),
+            )
             .with_threading(ThreadingInformation::SERIAL)
             .at_cores(compute.cores())
     }

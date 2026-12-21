@@ -1212,6 +1212,35 @@ fn estimate_decode_resources_reports_peak_and_serial() {
     assert_eq!(threading.max_efficient_threads(), Some(1));
 }
 
+#[test]
+fn estimate_encode_resources_includes_streaming_working_set_margin() {
+    use zencodec::encode::EncoderConfig;
+    use zencodec::estimate::{ComputeEnvironment, ImageCharacteristics};
+
+    let compute = ComputeEnvironment::default();
+    let image = ImageCharacteristics::new(200, 200, PixelFormat::RGBA8_SRGB);
+    let input = image.uncompressed_frame_bytes();
+    let margin = 2u64 << 20;
+
+    for cfg in [WebpEncoderConfig::lossy(), WebpEncoderConfig::lossless()] {
+        let est = cfg.estimate_encode_resources(&image, &compute);
+        let raw = crate::heuristics::estimate_encode(200, 200, 4, cfg.inner());
+        assert_eq!(
+            est.peak_memory_bytes_est().unwrap(),
+            raw.peak_memory_bytes.saturating_add(input)
+        );
+        assert_eq!(
+            est.peak_memory_bytes_max().unwrap(),
+            raw.peak_memory_bytes_max
+                .saturating_add(input)
+                .saturating_add(margin)
+        );
+        assert!(
+            est.peak_memory_bytes_max().unwrap() >= est.peak_memory_bytes_est().unwrap() + margin
+        );
+    }
+}
+
 /// Exact byte-for-byte parity between `push_decoder` and the full-decode
 /// path on a lossy-no-alpha VP8 stream (hits the native streaming path).
 #[test]
