@@ -7,6 +7,20 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 
 ## [Unreleased]
 
+### Breaking (queued for `0.6.0`)
+
+- **Upgraded `zenyuv` from `0.1.3` to `0.2.0` and decoupled `SharpYuvConfig`:**
+  Eliminates duplicate `zenyuv` (`0.1` + `0.2`) and `linear-srgb` (`0.6` + `0.7`)
+  entries in downstream lockfiles (`zenjpeg 0.9.1`, `mozjpeg-rs 0.10.0`), and uses
+  `zenyuv 0.2`'s strided `imgref` API directly on MB-aligned planes (removing
+  per-band and sharp-YUV tight-copy scratch allocations).
+- **`zenwebp::SharpYuvConfig` is now an owned `#[non_exhaustive]` enum**
+  (`Libwebp` | `Newton { max_iterations, convergence_threshold, refine_y }`)
+  instead of a re-export of `zenyuv::SharpYuvConfig`, decoupling `zenwebp`'s
+  public API from future `zenyuv` upgrades and making `Libwebp` vs `Newton`
+  selection explicit. Use `SharpYuvConfig::libwebp()` (default) or
+  `SharpYuvConfig::newton().with_max_iterations(...)`.
+
 ### QUEUED BREAKING CHANGES
 
 <!-- Not yet landed. Batch into a future 0.x minor once approved. -->

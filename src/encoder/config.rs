@@ -39,19 +39,163 @@
 use crate::{Limits, Preset};
 use whereat::At;
 
+/// Configuration for Sharp YUV chroma subsampling (lossy VP8).
+///
+/// Owned by `zenwebp` (decoupled from `zenyuv`'s internal types so `zenyuv`
+/// upgrades remain SemVer-compatible).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub enum SharpYuvConfig {
+    /// Standard libwebp SharpYUV algorithm (iterative linear-light luma/chroma
+    /// optimization against the VP8 fancy-upsampling filter).
+    ///
+    /// This is the default when sharp YUV is enabled via `with_sharp_yuv(true)`
+    /// or `SharpYuvSetting::On`.
+    #[default]
+    Libwebp,
+    /// Newton-refinement chroma optimizer (backed by `zenyuv`).
+    #[non_exhaustive]
+    Newton {
+        /// Maximum Newton-step iterations per 2×2 block (default: 2).
+        max_iterations: u32,
+        /// Early-exit threshold on reconstruction error (default: 0.1).
+        /// Must be finite and `>= 0.0`.
+        convergence_threshold: f32,
+        /// Whether to run the post-chroma luma (Y) refinement pass (default: true).
+        refine_y: bool,
+    },
+}
+
+impl SharpYuvConfig {
+    /// Default Sharp YUV configuration ([`Self::Libwebp`]).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::Libwebp
+    }
+
+    /// Standard libwebp SharpYUV algorithm.
+    #[inline]
+    #[must_use]
+    pub const fn libwebp() -> Self {
+        Self::Libwebp
+    }
+
+    /// Newton-refinement Sharp YUV configuration with defaults
+    /// (`max_iterations = 2`, `convergence_threshold = 0.1`, `refine_y = true`).
+    #[inline]
+    #[must_use]
+    pub const fn newton() -> Self {
+        Self::Newton {
+            max_iterations: 2,
+            convergence_threshold: 0.1,
+            refine_y: true,
+        }
+    }
+
+    /// Set the maximum Newton-step iterations per 2×2 block.
+    ///
+    /// Switches from [`Self::Libwebp`] to [`Self::Newton`] (with default
+    /// `convergence_threshold` and `refine_y`) when called on `Libwebp`.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_iterations(self, max_iterations: u32) -> Self {
+        match self {
+            Self::Newton {
+                convergence_threshold,
+                refine_y,
+                ..
+            } => Self::Newton {
+                max_iterations,
+                convergence_threshold,
+                refine_y,
+            },
+            Self::Libwebp => Self::Newton {
+                max_iterations,
+                convergence_threshold: 0.1,
+                refine_y: true,
+            },
+        }
+    }
+
+    /// Set the early-exit reconstruction error threshold (`>= 0.0`, finite).
+    ///
+    /// Switches from [`Self::Libwebp`] to [`Self::Newton`] when called on `Libwebp`.
+    #[inline]
+    #[must_use]
+    pub const fn with_convergence_threshold(self, convergence_threshold: f32) -> Self {
+        match self {
+            Self::Newton {
+                max_iterations,
+                refine_y,
+                ..
+            } => Self::Newton {
+                max_iterations,
+                convergence_threshold,
+                refine_y,
+            },
+            Self::Libwebp => Self::Newton {
+                max_iterations: 2,
+                convergence_threshold,
+                refine_y: true,
+            },
+        }
+    }
+
+    /// Enable or disable the post-chroma luma (Y) refinement pass.
+    ///
+    /// Switches from [`Self::Libwebp`] to [`Self::Newton`] when called on `Libwebp`.
+    #[inline]
+    #[must_use]
+    pub const fn with_refine_y(self, refine_y: bool) -> Self {
+        match self {
+            Self::Newton {
+                max_iterations,
+                convergence_threshold,
+                ..
+            } => Self::Newton {
+                max_iterations,
+                convergence_threshold,
+                refine_y,
+            },
+            Self::Libwebp => Self::Newton {
+                max_iterations: 2,
+                convergence_threshold: 0.1,
+                refine_y,
+            },
+        }
+    }
+
+    /// Convert a [`Self::Newton`] variant to `zenyuv::SharpYuvConfig`.
+    pub(crate) const fn to_zenyuv(self) -> Option<zenyuv::SharpYuvConfig> {
+        match self {
+            Self::Libwebp => None,
+            Self::Newton {
+                max_iterations,
+                convergence_threshold,
+                refine_y,
+            } => Some(
+                zenyuv::SharpYuvConfig::new()
+                    .with_max_iterations(max_iterations)
+                    .with_convergence_threshold(convergence_threshold)
+                    .with_refine_y(refine_y),
+            ),
+        }
+    }
+}
+
 /// How `InternalParams::sharp_yuv` should be applied. Expert-only.
 ///
 /// `Off` / `On` mirror the boolean form; `Custom(_)` lets the caller
-/// pass a tuned `zenyuv::SharpYuvConfig` (e.g., a non-default chroma
-/// downsample matrix). `None` on `InternalParams::sharp_yuv` means the
-/// default `LossyConfig::sharp_yuv` is unchanged.
+/// pass a tuned [`SharpYuvConfig`]. `None` on `InternalParams::sharp_yuv`
+/// means the default `LossyConfig::sharp_yuv` is unchanged.
 #[cfg(feature = "__expert")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum SharpYuvSetting {
     Off,
     On,
-    Custom(zenyuv::SharpYuvConfig),
+    Custom(SharpYuvConfig),
 }
 
 /// Bundle of advanced encoder tuning knobs. Expert-only.
@@ -278,7 +422,7 @@ pub struct LossyConfig {
     pub preset: Option<Preset>,
     /// Sharp YUV configuration. `None` = disabled (standard chroma downsampling).
     /// `Some(config)` = iterative chroma refinement with given parameters.
-    pub sharp_yuv: Option<zenyuv::SharpYuvConfig>,
+    pub sharp_yuv: Option<SharpYuvConfig>,
     /// Spatial noise shaping strength (0-100). None = use preset default.
     pub sns_strength: Option<u8>,
     /// Loop filter strength (0-100). None = use preset default.
@@ -464,7 +608,7 @@ impl LossyConfig {
     #[must_use]
     pub fn with_sharp_yuv(mut self, enable: bool) -> Self {
         self.sharp_yuv = if enable {
-            Some(zenyuv::SharpYuvConfig::default())
+            Some(SharpYuvConfig::Libwebp)
         } else {
             None
         };
@@ -475,7 +619,7 @@ impl LossyConfig {
     /// see [`LossyConfig::with_internal_params`].
     #[cfg(feature = "__expert")]
     #[must_use]
-    pub fn with_sharp_yuv_config(mut self, config: zenyuv::SharpYuvConfig) -> Self {
+    pub fn with_sharp_yuv_config(mut self, config: SharpYuvConfig) -> Self {
         self.sharp_yuv = Some(config);
         self
     }
@@ -1035,7 +1179,7 @@ impl EncoderConfig {
     pub fn with_sharp_yuv(mut self, enable: bool) -> Self {
         if let Self::Lossy(cfg) = &mut self {
             cfg.sharp_yuv = if enable {
-                Some(zenyuv::SharpYuvConfig::default())
+                Some(SharpYuvConfig::Libwebp)
             } else {
                 None
             };
@@ -1521,11 +1665,14 @@ impl LossyConfig {
             }
         }
 
-        if let Some(cfg) = self.sharp_yuv
-            && (!cfg.convergence_threshold.is_finite() || cfg.convergence_threshold < 0.0)
+        if let Some(SharpYuvConfig::Newton {
+            convergence_threshold,
+            ..
+        }) = self.sharp_yuv
+            && (!convergence_threshold.is_finite() || convergence_threshold < 0.0)
         {
             return Err(ValidationError::SharpYuvConvergenceThresholdInvalid {
-                value: cfg.convergence_threshold,
+                value: convergence_threshold,
             });
         }
 
@@ -1617,11 +1764,14 @@ impl InternalParams {
                 valid: PARTITION_LIMIT_RANGE,
             });
         }
-        if let Some(SharpYuvSetting::Custom(cfg)) = &self.sharp_yuv
-            && (!cfg.convergence_threshold.is_finite() || cfg.convergence_threshold < 0.0)
+        if let Some(SharpYuvSetting::Custom(SharpYuvConfig::Newton {
+            convergence_threshold,
+            ..
+        })) = &self.sharp_yuv
+            && (!convergence_threshold.is_finite() || *convergence_threshold < 0.0)
         {
             return Err(ValidationError::SharpYuvConvergenceThresholdInvalid {
-                value: cfg.convergence_threshold,
+                value: *convergence_threshold,
             });
         }
         Ok(())

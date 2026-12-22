@@ -933,7 +933,7 @@ fn zenyuv_encode_planes(
     let mut u_bytes = alloc::vec![0u8; chroma_size];
     let mut v_bytes = alloc::vec![0u8; chroma_size];
 
-    let mut ctx = YuvContext::new(Range::Limited, Matrix::WebpEncoder);
+    let mut ctx = YuvContext::new(Range::Limited, Matrix::WebpEncoder).with_max_pixels(u64::MAX);
 
     // L2-hot bandwise fast path for non-sharp Box mode: avoids allocating
     // full-frame tight RGB (w*h*3), tight Y (w*h), and alpha (w*h) buffers
@@ -955,7 +955,6 @@ fn zenyuv_encode_planes(
         } else {
             Vec::new()
         };
-        let mut y_scratch = Vec::new();
 
         let mut y_off = 0usize;
         while y_off < h {
@@ -984,7 +983,6 @@ fn zenyuv_encode_planes(
             };
             convert_rgb_rows_into_yuv_band(
                 &mut ctx,
-                &mut y_scratch,
                 rgb_band,
                 w,
                 band_h,
@@ -1006,30 +1004,27 @@ fn zenyuv_encode_planes(
     let rgb = to_tight_rgb(image_data, color, w, h, src_stride_bytes);
     let rgb: &[u8] = &rgb;
 
-    // Fast path: when w is already mb-aligned, luma rows match and chroma rows
-    // match (cw = w/2 = chroma_width). We can write directly into the mb-aligned
-    // buffers and only need vertical padding.
-    let mb_aligned_width = w == luma_width;
-
-    // Two-pass: Y-only + our SIMD gamma chroma overwrite. The tuned default
-    // uses zenyuv's fast maddubs Y (±1 vs the exact formula); under
-    // StrictLibwebpParity we compute Y with the exact `rgb_to_y` (VP8RGBToY),
-    // which is byte-identical to libwebp's Y.
-    let mut fill_y = |dst: &mut [u8]| match prec {
-        ChromaPrec::TunedByteRound => ctx.encode_420_y_only_u8(rgb, dst, w, h),
+    // Two-pass: Y-only (strided directly into the mb-aligned buffer) + our SIMD
+    // gamma chroma overwrite. The tuned default uses zenyuv's fast maddubs Y
+    // (±1 vs the exact formula); under StrictLibwebpParity we compute Y with
+    // the exact `rgb_to_y` (VP8RGBToY), which is byte-identical to libwebp's Y.
+    match prec {
+        ChromaPrec::TunedByteRound => {
+            ctx.encode_420_y_only_u8(
+                imgref::ImgRef::new(rgb, w * 3, h),
+                imgref::ImgRefMut::new_stride(&mut y_bytes, w, h, luma_width),
+            )
+            .expect("validated geometry");
+        }
         ChromaPrec::LibwebpExact => {
-            for (i, y) in dst.iter_mut().enumerate().take(w * h) {
-                *y = rgb_to_y(&rgb[i * 3..i * 3 + 3]);
+            for row in 0..h {
+                let src_row = &rgb[row * w * 3..(row + 1) * w * 3];
+                let dst_row = &mut y_bytes[row * luma_width..row * luma_width + w];
+                for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                    *dst = rgb_to_y(px);
+                }
             }
         }
-    };
-    if mb_aligned_width {
-        fill_y(&mut y_bytes[..w * h]);
-        pad_plane_vertical(&mut y_bytes, luma_width, h, luma_height);
-    } else {
-        let mut y_tight = alloc::vec![0u8; w * h];
-        fill_y(&mut y_tight);
-        pad_plane(&y_tight, &mut y_bytes, w, h, luma_width, luma_height);
     }
     // Tight alpha plane for the weighted-chroma fixup (parity precision +
     // alpha-carrying layouts only; both RGBA and BGRA store alpha last).
@@ -1069,110 +1064,30 @@ fn zenyuv_encode_planes(
     // a correct baseline and can only improve. The iteration minimizes
     // ||RGB_original - RGB_reconstructed|| using the BT.601-Limited inverse matrix.
     if let YuvEncodeMode::SharpWith(config) = mode {
-        if mb_aligned_width {
-            // Tight Y is the first w*h bytes of the mb-aligned buffer.
-            // Tight chroma is cw-strided, which equals chroma_width when aligned.
-            zenyuv::sharp::refine_chroma_420_u8(
-                rgb,
-                &y_bytes[..w * h],
-                &mut u_bytes[..cw * ch],
-                &mut v_bytes[..cw * ch],
-                w,
-                h,
+        let mut ws = zenyuv::sharp::SharpYuvWorkspace::new(cw);
+        zenyuv::sharp::refine_chroma_420_u8(
+            imgref::ImgRef::new(rgb, w * 3, h),
+            imgref::ImgRef::new_stride(&y_bytes, w, h, luma_width),
+            imgref::ImgRefMut::new_stride(&mut u_bytes, cw, ch, chroma_width),
+            imgref::ImgRefMut::new_stride(&mut v_bytes, cw, ch, chroma_width),
+            Range::Limited,
+            Matrix::WebpEncoder,
+            &config,
+            &mut ws,
+        );
+        // Step 4: Refine Y to compensate for chroma-induced luma error.
+        if config.refine_y {
+            zenyuv::sharp::refine_y_420_u8(
+                imgref::ImgRef::new(rgb, w * 3, h),
+                imgref::ImgRefMut::new_stride(&mut y_bytes, w, h, luma_width),
+                imgref::ImgRef::new_stride(&u_bytes, cw, ch, chroma_width),
+                imgref::ImgRef::new_stride(&v_bytes, cw, ch, chroma_width),
                 Range::Limited,
                 Matrix::WebpEncoder,
-                &config,
             );
-            // Step 4: Refine Y to compensate for chroma-induced luma error.
-            if config.refine_y {
-                zenyuv::sharp::refine_y_420_u8(
-                    rgb,
-                    &mut y_bytes[..w * h],
-                    &u_bytes[..cw * ch],
-                    &v_bytes[..cw * ch],
-                    w,
-                    h,
-                    Range::Limited,
-                    Matrix::WebpEncoder,
-                );
-            }
-            // Re-pad luma and chroma vertically after refinement.
-            pad_plane_vertical(&mut y_bytes, luma_width, h, luma_height);
-            pad_plane_vertical(&mut u_bytes, chroma_width, ch, chroma_height);
-            pad_plane_vertical(&mut v_bytes, chroma_width, ch, chroma_height);
-        } else {
-            // Need tight Y and tight chroma for the refine function.
-            // y_bytes is mb-aligned (luma_width stride), extract tight (w stride).
-            let mut y_tight = alloc::vec![0u8; w * h];
-            for row in 0..h {
-                y_tight[row * w..(row + 1) * w]
-                    .copy_from_slice(&y_bytes[row * luma_width..row * luma_width + w]);
-            }
-            let mut u_tight = alloc::vec![0u8; cw * ch];
-            let mut v_tight = alloc::vec![0u8; cw * ch];
-            for row in 0..ch {
-                u_tight[row * cw..(row + 1) * cw]
-                    .copy_from_slice(&u_bytes[row * chroma_width..row * chroma_width + cw]);
-                v_tight[row * cw..(row + 1) * cw]
-                    .copy_from_slice(&v_bytes[row * chroma_width..row * chroma_width + cw]);
-            }
-            zenyuv::sharp::refine_chroma_420_u8(
-                rgb,
-                &y_tight,
-                &mut u_tight,
-                &mut v_tight,
-                w,
-                h,
-                Range::Limited,
-                Matrix::WebpEncoder,
-                &config,
-            );
-            // Step 4: Refine Y to compensate for chroma-induced luma error.
-            if config.refine_y {
-                zenyuv::sharp::refine_y_420_u8(
-                    rgb,
-                    &mut y_tight,
-                    &u_tight,
-                    &v_tight,
-                    w,
-                    h,
-                    Range::Limited,
-                    Matrix::WebpEncoder,
-                );
-            }
-            // Copy refined Y back to mb-aligned buffer with padding.
-            for row in 0..h {
-                y_bytes[row * luma_width..row * luma_width + w]
-                    .copy_from_slice(&y_tight[row * w..(row + 1) * w]);
-            }
-            // Copy refined chroma back to mb-aligned buffers with padding.
-            for row in 0..ch {
-                u_bytes[row * chroma_width..row * chroma_width + cw]
-                    .copy_from_slice(&u_tight[row * cw..(row + 1) * cw]);
-                v_bytes[row * chroma_width..row * chroma_width + cw]
-                    .copy_from_slice(&v_tight[row * cw..(row + 1) * cw]);
-            }
-            // Horizontal + vertical padding for chroma.
-            for row in 0..ch {
-                let last_u = u_bytes[row * chroma_width + cw - 1];
-                let last_v = v_bytes[row * chroma_width + cw - 1];
-                for x in cw..chroma_width {
-                    u_bytes[row * chroma_width + x] = last_u;
-                    v_bytes[row * chroma_width + x] = last_v;
-                }
-            }
-            // Horizontal padding for luma.
-            for row in 0..h {
-                let last_y = y_bytes[row * luma_width + w - 1];
-                for x in w..luma_width {
-                    y_bytes[row * luma_width + x] = last_y;
-                }
-            }
-            pad_plane_vertical(&mut y_bytes, luma_width, h, luma_height);
-            pad_plane_vertical(&mut u_bytes, chroma_width, ch, chroma_height);
-            pad_plane_vertical(&mut v_bytes, chroma_width, ch, chroma_height);
         }
     }
+    pad_yuv_mb_edges(&mut y_bytes, &mut u_bytes, &mut v_bytes, w, h);
 
     (y_bytes, u_bytes, v_bytes)
 }
@@ -1505,7 +1420,6 @@ pub(crate) fn gamma_chroma_band(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_rgb_rows_into_yuv_band(
     ctx: &mut zenyuv::YuvContext,
-    y_scratch: &mut Vec<u8>,
     rgb: &[u8],
     w: usize,
     band_h: usize,
@@ -1524,17 +1438,12 @@ pub(crate) fn convert_rgb_rows_into_yuv_band(
     }
     match prec {
         ChromaPrec::TunedByteRound => {
-            if w == luma_width {
-                let y_off = y_row_offset * luma_width;
-                ctx.encode_420_y_only_u8(rgb, &mut y_bytes[y_off..y_off + w * band_h], w, band_h);
-            } else {
-                y_scratch.resize(w * band_h, 0);
-                ctx.encode_420_y_only_u8(rgb, y_scratch, w, band_h);
-                for r in 0..band_h {
-                    let dst = (y_row_offset + r) * luma_width;
-                    y_bytes[dst..dst + w].copy_from_slice(&y_scratch[r * w..(r + 1) * w]);
-                }
-            }
+            let y_off = y_row_offset * luma_width;
+            ctx.encode_420_y_only_u8(
+                imgref::ImgRef::new(rgb, w * 3, band_h),
+                imgref::ImgRefMut::new_stride(&mut y_bytes[y_off..], w, band_h, luma_width),
+            )
+            .expect("validated geometry");
         }
         ChromaPrec::LibwebpExact => {
             for r in 0..band_h {

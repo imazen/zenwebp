@@ -47,7 +47,13 @@ fn external_zenyuv_vs_webp_fixed_limited_bt601_444() {
                 let mut cr = [0u8; 1];
                 let mut ctx =
                     zenyuv::YuvContext::new(zenyuv::Range::Limited, zenyuv::Matrix::Bt601);
-                ctx.encode_444_u8(&rgb, &mut y, &mut cb, &mut cr, 1, 1);
+                ctx.encode_444_u8(
+                    imgref::ImgRef::new(&rgb[..], 3, 1),
+                    imgref::ImgRefMut::new(&mut y[..], 1, 1),
+                    imgref::ImgRefMut::new(&mut cb[..], 1, 1),
+                    imgref::ImgRefMut::new(&mut cr[..], 1, 1),
+                )
+                .unwrap();
 
                 if rgb == [0, 0, 0] || rgb == [255, 255, 255] {
                     let y_anchor = if r == 0 { 16 } else { 235 };

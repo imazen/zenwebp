@@ -195,11 +195,19 @@ fn sharp_yuv_variants_encode() {
     );
     let custom = encode(
         &baseline_cfg().with_internal_params(InternalParams {
-            sharp_yuv: Some(SharpYuvSetting::Custom(zenyuv::SharpYuvConfig {
-                max_iterations: 4,
-                convergence_threshold: 0.05,
-                refine_y: false,
-            })),
+            sharp_yuv: Some(SharpYuvSetting::Custom(
+                crate::SharpYuvConfig::newton()
+                    .with_max_iterations(4)
+                    .with_convergence_threshold(0.05)
+                    .with_refine_y(false),
+            )),
+            ..Default::default()
+        }),
+        &rgb,
+    );
+    let newton_default = encode(
+        &baseline_cfg().with_internal_params(InternalParams {
+            sharp_yuv: Some(SharpYuvSetting::Custom(crate::SharpYuvConfig::newton())),
             ..Default::default()
         }),
         &rgb,
@@ -212,11 +220,23 @@ fn sharp_yuv_variants_encode() {
     );
     assert_ne!(on, baseline, "sharp_yuv=On must change emitted bytes");
     assert_ne!(
+        newton_default, on,
+        "SharpYuvConfig::newton() must dispatch to Newton refinement, not Libwebp"
+    );
+    assert_ne!(
         custom, on,
         "Custom sharp_yuv config must differ from On default"
     );
+    assert_eq!(
+        crate::SharpYuvConfig::default(),
+        crate::SharpYuvConfig::Libwebp
+    );
+    assert_eq!(
+        crate::SharpYuvConfig::default().with_max_iterations(3),
+        crate::SharpYuvConfig::newton().with_max_iterations(3)
+    );
     // All decode.
-    for bytes in [&off, &on, &custom] {
+    for bytes in [&off, &on, &newton_default, &custom] {
         let _ = webp::Decoder::new(bytes).decode().expect("decodable");
     }
 }

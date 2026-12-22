@@ -187,7 +187,8 @@ impl LossyYuvWriter {
             chroma_w,
             prec,
             is_gray,
-            ctx: zenyuv::YuvContext::new(zenyuv::Range::Limited, zenyuv::Matrix::WebpEncoder),
+            ctx: zenyuv::YuvContext::new(zenyuv::Range::Limited, zenyuv::Matrix::WebpEncoder)
+                .with_max_pixels(u64::MAX),
             pending_rgb: Vec::new(),
             rgb_scratch: Vec::new(),
             y_scratch: Vec::new(),
@@ -308,7 +309,6 @@ impl LossyYuvWriter {
                 let chunk_h = (even_h - off).min(16);
                 crate::decoder::yuv::convert_rgb_rows_into_yuv_band(
                     &mut self.ctx,
-                    &mut self.y_scratch,
                     &bytes[off * w * 3..(off + chunk_h) * w * 3],
                     w,
                     chunk_h,
@@ -381,7 +381,6 @@ impl LossyYuvWriter {
             };
             crate::decoder::yuv::convert_rgb_rows_into_yuv_band(
                 &mut self.ctx,
-                &mut self.y_scratch,
                 &self.rgb_scratch[..batch_h * w * 3],
                 w,
                 batch_h,
@@ -421,7 +420,6 @@ impl LossyYuvWriter {
             };
             crate::decoder::yuv::convert_rgb_rows_into_yuv_band(
                 &mut self.ctx,
-                &mut self.y_scratch,
                 &self.pending_rgb,
                 self.w,
                 1,

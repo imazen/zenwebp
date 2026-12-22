@@ -340,7 +340,7 @@ pub struct EncoderParams {
     pub(crate) target_psnr: f32,
     /// Sharp YUV configuration. `None` = disabled (standard chroma downsampling).
     /// `Some(config)` = iterative chroma refinement with given parameters.
-    pub(crate) sharp_yuv: Option<zenyuv::SharpYuvConfig>,
+    pub(crate) sharp_yuv: Option<super::config::SharpYuvConfig>,
     /// Alpha channel quality (0-100). 100 = lossless alpha, <100 = quantize alpha levels.
     pub(crate) alpha_quality: u8,
     /// Alpha plane effort (0-6). `None` = follow `method`.
@@ -575,7 +575,7 @@ pub struct EncoderConfig {
     /// Sharp YUV configuration. `None` = disabled (standard chroma downsampling).
     /// `Some(config)` = iterative chroma refinement with given parameters.
     /// Use `.sharp_yuv(true)` for default config, `.sharp_yuv_config(cfg)` for custom.
-    pub sharp_yuv: Option<zenyuv::SharpYuvConfig>,
+    pub sharp_yuv: Option<super::config::SharpYuvConfig>,
     /// Spatial noise shaping strength override (0-100). `None` = use preset default.
     pub sns_strength: Option<u8>,
     /// Loop filter strength override (0-100). `None` = use preset default.
@@ -737,21 +737,21 @@ impl EncoderConfig {
     #[must_use]
     pub fn sharp_yuv(mut self, enable: bool) -> Self {
         self.sharp_yuv = if enable {
-            Some(zenyuv::SharpYuvConfig::default())
+            Some(super::config::SharpYuvConfig::Libwebp)
         } else {
             None
         };
         self
     }
 
-    /// Enable sharp YUV with a custom zenyuv configuration.
+    /// Enable sharp YUV with an explicit configuration.
     /// Implicitly enables sharp YUV.
     ///
-    /// Any non-default config routes through zenyuv's Newton-refinement
-    /// converter (which these knobs parameterize) rather than the libwebp
-    /// SharpYUV port that plain [`Self::sharp_yuv`]`(true)` uses.
+    /// [`SharpYuvConfig::Libwebp`](super::config::SharpYuvConfig::Libwebp) runs
+    /// the libwebp SharpYUV port; [`SharpYuvConfig::Newton`](super::config::SharpYuvConfig::Newton)
+    /// runs `zenyuv`'s Newton-refinement converter.
     #[must_use]
-    pub fn sharp_yuv_config(mut self, config: zenyuv::SharpYuvConfig) -> Self {
+    pub fn sharp_yuv_config(mut self, config: super::config::SharpYuvConfig) -> Self {
         self.sharp_yuv = Some(config);
         self
     }

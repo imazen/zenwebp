@@ -1420,12 +1420,11 @@ fn webp_custom_params_extended_knobs_and_validation() {
     // 5. __expert SharpYuvSetting::Custom round-trip & replay fidelity.
     #[cfg(feature = "__expert")]
     {
-        use zenwebp::SharpYuvSetting;
-        let custom_cfg = zenyuv::SharpYuvConfig {
-            max_iterations: 2,
-            convergence_threshold: 0.25,
-            refine_y: false,
-        };
+        use zenwebp::{SharpYuvConfig, SharpYuvSetting};
+        let custom_cfg = SharpYuvConfig::newton()
+            .with_max_iterations(2)
+            .with_convergence_threshold(0.25)
+            .with_refine_y(false);
         let sy_params = EncodeParams::new().with_custom(
             WebpCustomParams::new().with_sharp_yuv_setting(SharpYuvSetting::Custom(custom_cfg)),
         );
@@ -1435,12 +1434,17 @@ fn webp_custom_params_extended_knobs_and_validation() {
         let sy_resolved = sy_pt.resolved_custom_as::<WebpCustomParams>().unwrap();
         assert_eq!(sy_resolved.sharp_yuv(), Some(true));
         match sy_resolved.sharp_yuv_setting() {
-            Some(SharpYuvSetting::Custom(c)) => {
-                assert_eq!(c.max_iterations, 2);
-                assert_eq!(c.convergence_threshold, 0.25);
-                assert!(!c.refine_y);
+            Some(SharpYuvSetting::Custom(SharpYuvConfig::Newton {
+                max_iterations,
+                convergence_threshold,
+                refine_y,
+                ..
+            })) => {
+                assert_eq!(max_iterations, 2);
+                assert_eq!(convergence_threshold, 0.25);
+                assert!(!refine_y);
             }
-            other => panic!("expected SharpYuvSetting::Custom, got {other:?}"),
+            other => panic!("expected SharpYuvSetting::Custom(Newton), got {other:?}"),
         }
         let direct = lossy
             .dyn_job_with(&sy_params)

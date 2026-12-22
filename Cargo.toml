@@ -56,11 +56,14 @@ self_cell = { version = "1.2" }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 garb = { version = "0.3.0", default-features = false }
 linear-srgb = { version = "0.7.1", default-features = false }
-zenyuv = { version = "0.1.3", default-features = false }
+zenyuv = { version = "0.2.0", default-features = false }
 archmage = { version = "0.9.33", features = ["macros"] }
 magetypes = { version = "0.9.33" }
 rgb = { version = "0.8.53", optional = true, default-features = false, features = ["as-bytes"] }
-imgref = { version = "1.12.3", optional = true, default-features = false }
+# Unconditional because `zenyuv 0.2` takes `imgref::ImgRef`/`ImgRefMut` on its
+# encode entry points; the `imgref` Cargo feature still gates zenwebp's public
+# `pixel::decode_to_img` / `encode_img` helpers.
+imgref = { version = "1.12.3", default-features = false }
 # `target-zensim` / `ablation` (`zensim 0.3.0`) are deferred out of 0.5.0
 # until `zensim 0.3.0` publishes on crates.io.
 #
@@ -133,7 +136,7 @@ std = ["thiserror/std", "whereat/std", "byteorder-lite/std", "linear-srgb/std"]
 # Type-safe pixel format support via the `rgb` crate.
 pixel-types = ["dep:rgb"]
 # imgref integration for Img<Vec<P>> / Img<&[P]> decode/encode.
-imgref = ["dep:imgref", "pixel-types"]
+imgref = ["pixel-types"]
 # Enable AVX-512 autoversion variants (passthrough to archmage).
 avx512 = ["archmage/avx512", "linear-srgb/avx512"]
 # Test-only: cause the SIMD tier parity tests to PANIC if any token is

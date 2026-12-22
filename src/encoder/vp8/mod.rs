@@ -1245,7 +1245,10 @@ impl<'a> Vp8Encoder<'a> {
         } else if params.sharp_yuv.is_some()
             && !matches!(color, PixelLayout::L8 | PixelLayout::La8)
             && (params.cost_model == super::api::CostModel::StrictLibwebpParity
-                || params.sharp_yuv == Some(zenyuv::SharpYuvConfig::default()))
+                || matches!(
+                    params.sharp_yuv,
+                    Some(super::config::SharpYuvConfig::Libwebp)
+                ))
         {
             if width >= 4 && height >= 4 {
                 let early_out_iter0 =
@@ -1276,7 +1279,10 @@ impl<'a> Vp8Encoder<'a> {
                     prec,
                 )
             }
-        } else if let Some(sharp_cfg) = &params.sharp_yuv {
+        } else if let Some(zenyuv_cfg) = params
+            .sharp_yuv
+            .and_then(super::config::SharpYuvConfig::to_zenyuv)
+        {
             crate::decoder::yuv::convert_image_sharp_yuv_with_config_strided_bytes(
                 data,
                 color,
@@ -1284,7 +1290,7 @@ impl<'a> Vp8Encoder<'a> {
                 height,
                 stride_bytes,
                 force_opaque,
-                *sharp_cfg,
+                zenyuv_cfg,
             )
         } else {
             match color {

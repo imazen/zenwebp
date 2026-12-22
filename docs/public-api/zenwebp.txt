@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1143 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 927 lines (1151 hidden + 286 excluded-feature)
+# files: zenwebp.txt 1144 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 955 lines (1201 hidden + 286 excluded-feature)
 
 ## summary
 #
@@ -17,7 +17,7 @@
 #   inherent methods                          361
 #   struct fields                             280
 #   enum variants                             199
-#   re-exports                                 19
+#   re-exports                                 20
 #   trait roster entries (type × trait)       319
 #   auto-trait-complete types                  46
 #   auto-trait exceptions                      15
@@ -26,7 +26,7 @@
 #   (root)                          454
 #   decoder                          97
 #   detect                           25
-#   encoder                         294
+#   encoder                         295
 #   heuristics                       14
 #   metadata                         10
 #   mux                             154
@@ -34,7 +34,7 @@
 #   pixel                            11
 #   zencodec                         57
 
-## items (1055 lines)
+## items (1056 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -238,6 +238,7 @@ pub mod encoder
 pub use encoder::EncoderConfig
 pub use encoder::LosslessConfig
 pub use encoder::LossyConfig
+pub use encoder::SharpYuvConfig
 pub use encoder::ZensimEncodeMetrics
 pub use encoder::ZensimTarget
 pub mod encoder::analysis

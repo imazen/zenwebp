@@ -15,7 +15,7 @@ use super::WebpEncoderConfig;
 use crate::{EncoderConfig, Preset};
 
 #[cfg(feature = "__expert")]
-use crate::SharpYuvSetting;
+use crate::{SharpYuvConfig, SharpYuvSetting};
 
 /// Canonical bit representation for `f32` so [`WebpCustomParams`] keeps `Eq`.
 #[inline]
@@ -35,7 +35,8 @@ const fn canon_f32_bits(v: f32) -> u32 {
 enum CustomSharpYuv {
     Off,
     On,
-    Custom {
+    CustomLibwebp,
+    CustomNewton {
         max_iterations: u32,
         convergence_threshold_bits: u32,
         refine_y: bool,
@@ -48,10 +49,15 @@ impl CustomSharpYuv {
         match setting {
             SharpYuvSetting::Off => Self::Off,
             SharpYuvSetting::On => Self::On,
-            SharpYuvSetting::Custom(cfg) => Self::Custom {
-                max_iterations: cfg.max_iterations,
-                convergence_threshold_bits: canon_f32_bits(cfg.convergence_threshold),
-                refine_y: cfg.refine_y,
+            SharpYuvSetting::Custom(SharpYuvConfig::Libwebp) => Self::CustomLibwebp,
+            SharpYuvSetting::Custom(SharpYuvConfig::Newton {
+                max_iterations,
+                convergence_threshold,
+                refine_y,
+            }) => Self::CustomNewton {
+                max_iterations,
+                convergence_threshold_bits: canon_f32_bits(convergence_threshold),
+                refine_y,
             },
         }
     }
@@ -60,11 +66,12 @@ impl CustomSharpYuv {
         match self {
             Self::Off => SharpYuvSetting::Off,
             Self::On => SharpYuvSetting::On,
-            Self::Custom {
+            Self::CustomLibwebp => SharpYuvSetting::Custom(SharpYuvConfig::Libwebp),
+            Self::CustomNewton {
                 max_iterations,
                 convergence_threshold_bits,
                 refine_y,
-            } => SharpYuvSetting::Custom(zenyuv::SharpYuvConfig {
+            } => SharpYuvSetting::Custom(SharpYuvConfig::Newton {
                 max_iterations,
                 convergence_threshold: f32::from_bits(convergence_threshold_bits),
                 refine_y,
@@ -868,7 +875,7 @@ impl WebpEncoderConfig {
                 if let Some(sharp) = sharp_yuv {
                     vp8.sharp_yuv = match sharp.to_setting() {
                         SharpYuvSetting::Off => None,
-                        SharpYuvSetting::On => Some(zenyuv::SharpYuvConfig::default()),
+                        SharpYuvSetting::On => Some(SharpYuvConfig::Libwebp),
                         SharpYuvSetting::Custom(cfg) => Some(cfg),
                     };
                 }
@@ -1132,9 +1139,7 @@ fn resolved_custom(inner: &EncoderConfig) -> WebpCustomParams {
             {
                 custom.sharp_yuv = Some(match vp8.sharp_yuv {
                     None => CustomSharpYuv::Off,
-                    Some(config) if config == zenyuv::SharpYuvConfig::default() => {
-                        CustomSharpYuv::On
-                    }
+                    Some(SharpYuvConfig::Libwebp) => CustomSharpYuv::On,
                     Some(config) => CustomSharpYuv::from_setting(SharpYuvSetting::Custom(config)),
                 });
             }

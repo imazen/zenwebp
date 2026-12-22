@@ -1157,18 +1157,10 @@ mod tests {
         sharp.sharp_yuv = true;
         check(sharp.clone(), &mut digests);
         for config in [
-            SharpYuvConfig {
-                max_iterations: 3,
-                ..Default::default()
-            },
-            SharpYuvConfig {
-                convergence_threshold: 0.2,
-                ..Default::default()
-            },
-            SharpYuvConfig {
-                refine_y: false,
-                ..Default::default()
-            },
+            SharpYuvConfig::newton(),
+            SharpYuvConfig::newton().with_max_iterations(3),
+            SharpYuvConfig::newton().with_convergence_threshold(0.2),
+            SharpYuvConfig::newton().with_refine_y(false),
         ] {
             let mut variant = base.clone();
             variant.internal.params.sharp_yuv = Some(SharpYuvSetting::Custom(config));
