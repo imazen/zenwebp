@@ -56,7 +56,6 @@ self_cell = { version = "1.2" }
 bytemuck = { version = "1.25.2", default-features = false, features = ["extern_crate_alloc"] }
 garb = { version = "0.3.0", default-features = false }
 linear-srgb = { version = "0.7.1", default-features = false }
-zenyuv = { version = "0.1.3", default-features = false }
 archmage = { version = "0.9.33", features = ["macros"] }
 magetypes = { version = "0.9.33" }
 rgb = { version = "0.8.53", optional = true, default-features = false, features = ["as-bytes"] }
@@ -153,7 +152,7 @@ mode_debug = ["std"]
 _profiling = ["std"]
 # WASM profiling - minimal deps for wasm32 benchmarking.
 _wasm_profiling = ["std"]
-# Deprecated no-op: YUV conversion now always uses zenyuv.
+# Deprecated no-op: YUV conversion now always uses built-in SIMD.
 # Kept for backwards compatibility so existing Cargo.toml entries
 # with `features = ["fast-yuv"]` don't break.
 fast-yuv = []

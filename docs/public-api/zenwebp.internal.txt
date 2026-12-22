@@ -10,30 +10,31 @@
 ## summary
 #
 #   pub modules                                33
-#   pub types (struct/enum/trait/alias)        77
-#   pub consts/statics                         77
+#   pub types (struct/enum/trait/alias)        80
+#   pub consts/statics                         79
 #   free functions                            175
-#   inherent methods                          228
+#   inherent methods                          234
 #   struct fields                             289
-#   enum variants                             100
+#   enum variants                             103
 #   re-exports                                  5
-#   trait roster entries (type × trait)       201
-#   auto-trait-complete types                  32
+#   trait roster entries (type × trait)       214
+#   auto-trait-complete types                  33
 #
 # per-module pub lines:
-#   (root)                           69
+#   (root)                           73
 #   __expert                          5
 #   __test_helpers                   32
 #   common                           62
 #   decoder                          30
-#   encoder                         672
+#   encoder                         682
 #   heuristics                        2
 #   mux                               5
 #   sweep                           100
 #   zencodec                          7
 
-## items (872 lines)
+## items (884 lines)
 
+#[non_exhaustive] pub enum SharpYuvConfig [also: encoder, encoder::config]
 #[non_exhaustive] pub enum SharpYuvSetting [also: encoder, encoder::config]
 #[non_exhaustive] pub enum encoder::cost::ImageContentType [also: encoder::cost::classifier]
 #[non_exhaustive] pub struct InternalParams [also: encoder, encoder::config]
@@ -46,6 +47,8 @@
 #[repr(i8)] pub enum decoder::LumaMode [also: common::types]
 #[repr(u8)] pub enum encoder::vp8l::transforms::PredictorMode
 #[repr(u8)] pub enum encoder::vp8l::transforms::TransformType
+pub const fn encoder::config::SharpYuvConfig::libwebp() -> Self
+pub const fn encoder::config::SharpYuvConfig::new() -> Self
 pub const fn encoder::cost::quantization_bias(u32) -> u32
 pub const fn encoder::quantize::quantization_bias(u32) -> u32
 pub const fn encoder::vp8l::transforms::PredictorMode::all() -> [encoder::vp8l::transforms::PredictorMode; 14]
@@ -241,13 +244,19 @@ pub fn encoder::config::LossyConfig::with_preset_value(self, Preset) -> Self
 pub fn encoder::config::LossyConfig::with_quality(self, f32) -> Self
 pub fn encoder::config::LossyConfig::with_segments(self, u8) -> Self
 pub fn encoder::config::LossyConfig::with_sharp_yuv(self, bool) -> Self
-pub fn encoder::config::LossyConfig::with_sharp_yuv_config(self, zenyuv::sharp::SharpYuvConfig) -> Self
+pub fn encoder::config::LossyConfig::with_sharp_yuv_config(self, encoder::config::SharpYuvConfig) -> Self
 pub fn encoder::config::LossyConfig::with_smooth_segment_map(self, bool) -> Self
 pub fn encoder::config::LossyConfig::with_sns_strength(self, u8) -> Self
 pub fn encoder::config::LossyConfig::with_target_psnr(self, f32) -> Self
 pub fn encoder::config::LossyConfig::with_target_size(self, u32) -> Self
 pub fn encoder::config::LossyConfig::with_target_zensim<T: core::convert::Into<encoder::zensim_target::ZensimTarget>>(self, T) -> Self
+pub fn encoder::config::SharpYuvConfig::clone(&self) -> Self
+pub fn encoder::config::SharpYuvConfig::default() -> Self
+pub fn encoder::config::SharpYuvConfig::eq(&self, &Self) -> bool
+pub fn encoder::config::SharpYuvConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub fn encoder::config::SharpYuvSetting::assert_fields_are_eq(&self)
 pub fn encoder::config::SharpYuvSetting::clone(&self) -> Self
+pub fn encoder::config::SharpYuvSetting::eq(&self, &Self) -> bool
 pub fn encoder::config::SharpYuvSetting::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn encoder::cost::PsyConfig::clone(&self) -> Self
 pub fn encoder::cost::PsyConfig::default() -> Self
@@ -543,13 +552,14 @@ pub LossyConfig::partition_limit: core::option::Option<u8>
 pub LossyConfig::preset: core::option::Option<Preset>
 pub LossyConfig::quality: f32
 pub LossyConfig::segments: core::option::Option<u8>
-pub LossyConfig::sharp_yuv: core::option::Option<zenyuv::sharp::SharpYuvConfig>
+pub LossyConfig::sharp_yuv: core::option::Option<encoder::config::SharpYuvConfig>
 pub LossyConfig::smooth_segment_map: bool
 pub LossyConfig::sns_strength: core::option::Option<u8>
 pub LossyConfig::target_psnr: f32
 pub LossyConfig::target_size: u32
 pub LossyConfig::target_zensim: core::option::Option<encoder::zensim_target::ZensimTarget>
-pub SharpYuvSetting::Custom(zenyuv::sharp::SharpYuvConfig)
+pub SharpYuvConfig::Libwebp
+pub SharpYuvSetting::Custom(encoder::config::SharpYuvConfig)
 pub SharpYuvSetting::Off
 pub SharpYuvSetting::On
 pub ZensimEncodeMetrics::achieved_score: f32
@@ -632,13 +642,14 @@ pub encoder::LossyConfig::partition_limit: core::option::Option<u8>
 pub encoder::LossyConfig::preset: core::option::Option<Preset>
 pub encoder::LossyConfig::quality: f32
 pub encoder::LossyConfig::segments: core::option::Option<u8>
-pub encoder::LossyConfig::sharp_yuv: core::option::Option<zenyuv::sharp::SharpYuvConfig>
+pub encoder::LossyConfig::sharp_yuv: core::option::Option<encoder::config::SharpYuvConfig>
 pub encoder::LossyConfig::smooth_segment_map: bool
 pub encoder::LossyConfig::sns_strength: core::option::Option<u8>
 pub encoder::LossyConfig::target_psnr: f32
 pub encoder::LossyConfig::target_size: u32
 pub encoder::LossyConfig::target_zensim: core::option::Option<encoder::zensim_target::ZensimTarget>
-pub encoder::SharpYuvSetting::Custom(zenyuv::sharp::SharpYuvConfig)
+pub encoder::SharpYuvConfig::Libwebp
+pub encoder::SharpYuvSetting::Custom(encoder::config::SharpYuvConfig)
 pub encoder::SharpYuvSetting::Off
 pub encoder::SharpYuvSetting::On
 pub encoder::Vp8lConfig::cache_bits: core::option::Option<u8>
@@ -691,13 +702,14 @@ pub encoder::config::LossyConfig::partition_limit: core::option::Option<u8>
 pub encoder::config::LossyConfig::preset: core::option::Option<Preset>
 pub encoder::config::LossyConfig::quality: f32
 pub encoder::config::LossyConfig::segments: core::option::Option<u8>
-pub encoder::config::LossyConfig::sharp_yuv: core::option::Option<zenyuv::sharp::SharpYuvConfig>
+pub encoder::config::LossyConfig::sharp_yuv: core::option::Option<encoder::config::SharpYuvConfig>
 pub encoder::config::LossyConfig::smooth_segment_map: bool
 pub encoder::config::LossyConfig::sns_strength: core::option::Option<u8>
 pub encoder::config::LossyConfig::target_psnr: f32
 pub encoder::config::LossyConfig::target_size: u32
 pub encoder::config::LossyConfig::target_zensim: core::option::Option<encoder::zensim_target::ZensimTarget>
-pub encoder::config::SharpYuvSetting::Custom(zenyuv::sharp::SharpYuvConfig)
+pub encoder::config::SharpYuvConfig::Libwebp
+pub encoder::config::SharpYuvSetting::Custom(encoder::config::SharpYuvConfig)
 pub encoder::config::SharpYuvSetting::Off
 pub encoder::config::SharpYuvSetting::On
 pub encoder::cost::AnalysisIterator::height: usize
@@ -907,7 +919,7 @@ pub sweep::SweepPlan::q_coarsenings: u32
 pub sweep::SweepVariant::Lossless(sweep::LosslessVariant)
 pub sweep::SweepVariant::Lossy(sweep::LossyVariant)
 
-## trait impls (54 types)
+## trait impls (55 types)
 
 CostModel: TrivialClone
 ImageMetadata<'a>: TrivialClone
@@ -932,7 +944,8 @@ encoder::config::EncoderConfig: Clone, Debug, Forget, Move
 encoder::config::InternalParams: Clone, Debug, Default, Forget, Move
 encoder::config::LosslessConfig: Clone, Debug, Default, Forget, Move
 encoder::config::LossyConfig: Clone, Debug, Default, Forget, Move
-encoder::config::SharpYuvSetting: Clone, Debug, Forget, Move
+encoder::config::SharpYuvConfig: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, TrivialClone
+encoder::config::SharpYuvSetting: Clone, Copy, Debug, Eq, Forget, Move, PartialEq, TrivialClone
 encoder::cost::PsyConfig: Clone, Debug, Default
 encoder::cost::Residual<'a>: Forget, Move
 encoder::cost::level_costs::LevelCosts: Clone, Default, Forget, Move
@@ -966,4 +979,4 @@ sweep::SweepVariant: Clone, Debug, Forget, Move
 
 ## auto traits
 
-32 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+33 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

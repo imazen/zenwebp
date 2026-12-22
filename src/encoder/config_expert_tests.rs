@@ -195,11 +195,7 @@ fn sharp_yuv_variants_encode() {
     );
     let custom = encode(
         &baseline_cfg().with_internal_params(InternalParams {
-            sharp_yuv: Some(SharpYuvSetting::Custom(zenyuv::SharpYuvConfig {
-                max_iterations: 4,
-                convergence_threshold: 0.05,
-                refine_y: false,
-            })),
+            sharp_yuv: Some(SharpYuvSetting::Custom(crate::SharpYuvConfig::libwebp())),
             ..Default::default()
         }),
         &rgb,
@@ -211,9 +207,13 @@ fn sharp_yuv_variants_encode() {
         "sharp_yuv=Off must match LossyConfig default"
     );
     assert_ne!(on, baseline, "sharp_yuv=On must change emitted bytes");
-    assert_ne!(
+    assert_eq!(
         custom, on,
-        "Custom sharp_yuv config must differ from On default"
+        "Custom(SharpYuvConfig::Libwebp) must match sharp_yuv=On"
+    );
+    assert_eq!(
+        crate::SharpYuvConfig::default(),
+        crate::SharpYuvConfig::Libwebp
     );
     // All decode.
     for bytes in [&off, &on, &custom] {

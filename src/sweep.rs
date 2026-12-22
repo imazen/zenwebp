@@ -1156,26 +1156,12 @@ mod tests {
         let mut sharp = base.clone();
         sharp.sharp_yuv = true;
         check(sharp.clone(), &mut digests);
-        for config in [
-            SharpYuvConfig {
-                max_iterations: 3,
-                ..Default::default()
-            },
-            SharpYuvConfig {
-                convergence_threshold: 0.2,
-                ..Default::default()
-            },
-            SharpYuvConfig {
-                refine_y: false,
-                ..Default::default()
-            },
-        ] {
-            let mut variant = base.clone();
-            variant.internal.params.sharp_yuv = Some(SharpYuvSetting::Custom(config));
-            check(variant.clone(), &mut digests);
-            variant.sharp_yuv = true; // The sweep flag wins over the internal bundle.
-            assert_eq!(fingerprint_of(&variant), fingerprint_of(&sharp));
-        }
+        let mut custom_sharp = base.clone();
+        custom_sharp.internal.params.sharp_yuv =
+            Some(SharpYuvSetting::Custom(SharpYuvConfig::Libwebp));
+        assert_eq!(fingerprint_of(&custom_sharp), fingerprint_of(&sharp));
+        custom_sharp.sharp_yuv = true; // The sweep flag matches Libwebp.
+        assert_eq!(fingerprint_of(&custom_sharp), fingerprint_of(&sharp));
         let mut pinned_zero = base.clone();
         pinned_zero.internal.params.partition_limit = Some(0);
         check(pinned_zero, &mut digests);

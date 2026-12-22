@@ -67,10 +67,8 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
     digest.float(target_psnr);
     // Automatic retries and an explicit zero partition limit differ.
     digest.optional(partition_limit, Fingerprint::byte);
-    digest.optional(sharp_yuv, |digest, sharp| {
-        digest.write(&sharp.max_iterations.to_le_bytes());
-        digest.float(sharp.convergence_threshold);
-        digest.byte(u8::from(sharp.refine_y));
+    digest.optional(sharp_yuv, |digest, sharp| match sharp {
+        crate::encoder::SharpYuvConfig::Libwebp => digest.byte(0),
     });
     digest.optional(segment_quant_overrides, |digest, offsets| {
         digest.write(&offsets.map(|offset| offset as u8));

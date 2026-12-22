@@ -359,19 +359,20 @@ encoder writes to `Vec<u8>`. Only `EncodeRequest::encode_to` (writing to a
 ## Production Supply Chain
 
 Default non-dev builds (`[dependencies]`, excluding dev/test/bench crates) resolve
-**34 crates** (20 direct, 14 transitive; `+1` `winarm-cpufeatures` on Windows ARM64):
+**32 crates** (19 direct, 13 transitive, zero duplicate versions; `+1`
+`winarm-cpufeatures` on Windows ARM64):
 
-- **Imazen-maintained (16):** `archmage`, `archmage-macros`, `enough`, `garb`,
-  `how-far`, `linear-srgb` (`0.7.1` direct, `0.6.15` via `zenyuv`), `magemath`,
-  `magetypes`, `whereat`, `zencodec`, `zenmeta`, `zenpixels`, `zenpixels-convert`,
-  `zenpsy-api`, `zenyuv` (plus `winarm-cpufeatures` on Windows ARM64) — maintained
-  in-house under the same security, semver, and `#![forbid(unsafe_code)]` standards.
-- **Widely audited external (13):** `bytemuck` + `bytemuck_derive` (POD casting and
-  fallible zeroed heap allocations), `hashbrown` (Rust `std` SwissTable), `libm`
-  (`no_std` math), `num-traits`, `rgb` (`pixel-types` default feature),
+- **Imazen-maintained (14):** `archmage`, `archmage-macros`, `enough`, `garb`,
+  `how-far`, `linear-srgb`, `magemath`, `magetypes`, `whereat`, `zencodec`,
+  `zenmeta`, `zenpixels`, `zenpixels-convert`, `zenpsy-api` (plus
+  `winarm-cpufeatures` on Windows ARM64) — maintained in-house under the same
+  security, semver, and pure safe-Rust standards.
+- **Widely audited external (13):** `bytemuck` + `bytemuck_derive` (POD casting
+  and fallible zeroed heap allocations), `hashbrown` (Rust `std` SwissTable),
+  `libm` (`no_std` math), `num-traits`, `rgb` (`pixel-types` default feature),
   `safe_unaligned_simd` (minimal safe wrapper over `core::arch` unaligned SIMD
-  loads/stores), `thiserror` + `thiserror-impl`, and compile-time-only proc-macro
-  support (`proc-macro2`, `quote`, `syn`, `unicode-ident`).
+  loads/stores), `thiserror` + `thiserror-impl`, and compile-time-only
+  proc-macro support (`proc-macro2`, `quote`, `syn`, `unicode-ident`).
 - **Other runtime dependencies (5 in default builds, +1 optional):**
   - `byteorder-lite` (`Unlicense OR MIT`): tiny, zero-dep, `no_std`-compatible
     little/big-endian byte reader/writer (by the `image-rs` maintainers).
