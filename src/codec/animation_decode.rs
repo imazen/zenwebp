@@ -175,16 +175,21 @@ pub(super) struct NativeAnimationFrameDecoder {
     pub(super) info: Arc<ImageInfo>,
     pub(super) total_frames: u32,
     pub(super) anim_loop_count: Option<u32>,
-    /// Resource limits for frame count and animation duration enforcement.
+    /// Resource limits for frame count, animation duration, and cumulative pixel enforcement.
     pub(super) limits: ResourceLimits,
     /// Accumulated duration of all yielded frames in milliseconds.
     pub(super) accumulated_duration_ms: u64,
+    /// Accumulated decoded pixels across all yielded frames.
+    pub(super) accumulated_pixels: u64,
 }
 
 impl NativeAnimationFrameDecoder {
     /// Decode and discard frames before `start_frame_index` (needed for
     /// correct compositing state). Called lazily on first `render_next_frame`.
-    fn skip_to_start(&mut self, pulse: &dyn how_far::Pulse) -> Result<(), At<DecodeError>> {
+    fn skip_to_start(
+        &mut self,
+        pulse: &dyn how_far::Pulse,
+    ) -> Result<(), At<zencodec::CodecError>> {
         if self.frames_skipped {
             return Ok(());
         }
@@ -198,7 +203,8 @@ impl NativeAnimationFrameDecoder {
                     Ok(None) => Ok(None),
                     Err(e) => Err(e),
                 })
-                .at()?;
+                .at()
+                .map_err(zencodec::CodecError::of)?;
             let Some(duration) = done else {
                 break;
             };
@@ -351,29 +357,36 @@ impl NativeAnimationFrameDecoder {
         }
     }
 
-    fn record_frame(&mut self, duration_ms: u32) -> Result<(), At<DecodeError>> {
+    fn record_frame(&mut self, duration_ms: u32) -> Result<(), At<zencodec::CodecError>> {
         self.next_frame_index = self
             .next_frame_index
             .checked_add(1)
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+            .ok_or_else(|| zencodec::CodecError::of(at!(DecodeError::ImageTooLarge)))?;
         self.accumulated_duration_ms = self
             .accumulated_duration_ms
             .checked_add(u64::from(duration_ms))
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+            .ok_or_else(|| zencodec::CodecError::of(at!(DecodeError::ImageTooLarge)))?;
+        let frame_pixels =
+            u64::from(self.stored_width).saturating_mul(u64::from(self.stored_height));
+        self.accumulated_pixels = self
+            .accumulated_pixels
+            .checked_add(frame_pixels)
+            .ok_or_else(|| zencodec::CodecError::of(at!(DecodeError::ImageTooLarge)))?;
         self.limits
             .check_frames(self.next_frame_index)
             .and_then(|_| self.limits.check_animation_ms(self.accumulated_duration_ms))
-            .map_err(|e| at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
+            .and_then(|_| self.limits.check_total_pixels(self.accumulated_pixels))
+            .map_err(super::wrap_limit_error)
     }
 
     fn advance(
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
         copy_to_frame_buf: bool,
-    ) -> Result<Option<u32>, At<DecodeError>> {
+    ) -> Result<Option<u32>, At<zencodec::CodecError>> {
         if self.failed {
-            return Err(at!(DecodeError::InvalidParameter(
-                "animation decoder has failed".into()
+            return Err(zencodec::CodecError::of(at!(
+                DecodeError::InvalidParameter("animation decoder has failed".into())
             )));
         }
         // One unit per decoded frame to the job's pulse when it can report;
@@ -387,12 +400,15 @@ impl NativeAnimationFrameDecoder {
         let base: &dyn how_far::Pulse = job_report.unwrap_or(&how_far::NoPulse);
         let ctl = how_far::WithStop::borrowed(base, &stops);
         let result = (|| {
-            enough::Stop::check(&ctl).map_err(|e| at!(DecodeError::from(e)))?;
+            enough::Stop::check(&ctl)
+                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::from(e))))?;
             self.skip_to_start(&ctl).at()?;
             let decoded = if copy_to_frame_buf {
-                self.decode_next_into_buf(&ctl)?
+                self.decode_next_into_buf(&ctl)
+                    .map_err(zencodec::CodecError::of)?
             } else {
-                self.decode_next_in_place(&ctl)?
+                self.decode_next_in_place(&ctl)
+                    .map_err(zencodec::CodecError::of)?
             };
             if !decoded {
                 return Ok(None);
@@ -432,11 +448,7 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<AnimationFrame<'_>>, At<zencodec::CodecError>> {
         let borrow_direct = self.can_borrow_canvas_directly();
-        let Some(idx) = self
-            .advance(pulse, !borrow_direct)
-            .at()
-            .map_err(zencodec::CodecError::of)?
-        else {
+        let Some(idx) = self.advance(pulse, !borrow_direct)? else {
             return Ok(None);
         };
 
@@ -462,11 +474,7 @@ impl zencodec::decode::AnimationFrameDecoder for NativeAnimationFrameDecoder {
         &mut self,
         pulse: Option<&dyn zencodec::Pulse>,
     ) -> Result<Option<OwnedAnimationFrame>, At<zencodec::CodecError>> {
-        let Some(idx) = self
-            .advance(pulse, true)
-            .at()
-            .map_err(zencodec::CodecError::of)?
-        else {
+        let Some(idx) = self.advance(pulse, true)? else {
             return Ok(None);
         };
 
