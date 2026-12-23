@@ -2373,9 +2373,15 @@ mod tests {
             file.push(0);
         }
         let config = crate::DecodeConfig::default();
-        let (px, _, _, layout) = crate::DecodeRequest::new(&config, &file)
+        let buf = crate::DecodeRequest::new(&config, &file)
             .decode()
             .expect("encoded VP8L stream must decode");
+        let layout = match buf.format().layout() {
+            zenpixels::SampleLayout::RGBA8 => crate::PixelLayout::Rgba8,
+            zenpixels::SampleLayout::RGB8 => crate::PixelLayout::Rgb8,
+            other => panic!("unexpected layout {other:?}"),
+        };
+        let px = buf.as_contiguous_bytes().unwrap().to_vec();
         (px, layout)
     }
 

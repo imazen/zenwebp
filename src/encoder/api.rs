@@ -1003,6 +1003,7 @@ enum PixelSource<'a> {
         /// When true, ignore the alpha channel of 4-bpp inputs (`RGBX8`/`BGRX8`).
         force_opaque: bool,
     },
+    View(alloc::boxed::Box<zenpixels::PixelView<'a>>),
     Planar(alloc::boxed::Box<zenpixels::PlanarView<'a>>),
 }
 
@@ -1078,6 +1079,35 @@ impl<'a> EncodeRequest<'a> {
         }
     }
 
+    /// Create a lossy encoding request from a [`zenpixels::PixelView`].
+    ///
+    /// Supports strided and banded U8 views (`RGB8`, `RGBA8`, `BGRA8`, `RGBX8`,
+    /// `BGRX8`, `GRAY8`, `GRAYA8`) zero-copy when strided, plus linear `F32`
+    /// (`RGBF32_LINEAR`, `RGBAF32_LINEAR`, `GRAYF32_LINEAR`). Color-space ICC
+    /// signaling from [`PixelView::format`](zenpixels::PixelView::format) is
+    /// forwarded automatically (preserving embedded RGB ICC profiles and
+    /// synthesizing ICC for non-sRGB primaries such as Display P3) unless
+    /// overridden via [`with_icc_profile`](Self::with_icc_profile) or
+    /// [`with_metadata`](Self::with_metadata).
+    #[must_use]
+    pub fn lossy_view(config: &'a config::LossyConfig, pixels: zenpixels::PixelView<'a>) -> Self {
+        let (width, height) = (pixels.width(), pixels.height());
+        Self {
+            config: ConfigKind::Lossy(config),
+            source: PixelSource::View(alloc::boxed::Box::new(pixels)),
+            width,
+            height,
+            icc_profile: None,
+            exif_metadata: None,
+            xmp_metadata: None,
+            stop: &enough::Unstoppable,
+            progress: &NO_PROGRESS,
+            pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
+        }
+    }
+
     /// Create a lossy encoding request directly from native YUV 4:2:0 (or YUVA 4:2:0)
     /// planes borrowed via [`zenpixels::PlanarView`].
     ///
@@ -1137,6 +1167,55 @@ impl<'a> EncodeRequest<'a> {
                 stride: None,
                 force_opaque: false,
             },
+            width,
+            height,
+            icc_profile: None,
+            exif_metadata: None,
+            xmp_metadata: None,
+            stop: &enough::Unstoppable,
+            progress: &NO_PROGRESS,
+            pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
+        }
+    }
+
+    /// Create a lossless encoding request from a [`zenpixels::PixelView`].
+    ///
+    /// Accepts the same formats and applies the same automatic color-space ICC
+    /// forwarding as [`Self::lossy_view`].
+    #[must_use]
+    pub fn lossless_view(
+        config: &'a config::LosslessConfig,
+        pixels: zenpixels::PixelView<'a>,
+    ) -> Self {
+        let (width, height) = (pixels.width(), pixels.height());
+        Self {
+            config: ConfigKind::Lossless(config),
+            source: PixelSource::View(alloc::boxed::Box::new(pixels)),
+            width,
+            height,
+            icc_profile: None,
+            exif_metadata: None,
+            xmp_metadata: None,
+            stop: &enough::Unstoppable,
+            progress: &NO_PROGRESS,
+            pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
+        }
+    }
+
+    /// Create an encoding request with an enum configuration from a [`zenpixels::PixelView`].
+    ///
+    /// Accepts the same formats and applies the same automatic color-space ICC
+    /// forwarding as [`Self::lossy_view`].
+    #[must_use]
+    pub fn new_view(config: &'a config::EncoderConfig, pixels: zenpixels::PixelView<'a>) -> Self {
+        let (width, height) = (pixels.width(), pixels.height());
+        Self {
+            config: ConfigKind::Enum(config),
+            source: PixelSource::View(alloc::boxed::Box::new(pixels)),
             width,
             height,
             icc_profile: None,
@@ -1489,6 +1568,23 @@ impl<'a> EncodeRequest<'a> {
                 stride,
                 force_opaque,
             } => (*pixels, *color_type, *stride, *force_opaque),
+            PixelSource::View(view) => {
+                if let Some((layout, force_opaque)) =
+                    crate::codec::encode::u8_layout_info(view.format())
+                    && let Some((bytes, stride_bytes)) = view.as_strided()
+                {
+                    (
+                        bytes,
+                        layout,
+                        Some(EncodeStride::Bytes(stride_bytes)),
+                        force_opaque,
+                    )
+                } else {
+                    return Err(at!(EncodeError::UnsupportedOperation(
+                        zencodec::UnsupportedOperation::PixelFormat,
+                    )));
+                }
+            }
             PixelSource::Planar(_) => {
                 return Err(at!(EncodeError::TargetZensimUnsupportedLayout(
                     PixelLayout::Yuv420
@@ -1739,6 +1835,23 @@ impl<'a> EncodeRequest<'a> {
                 stride,
                 force_opaque,
             } => (pixels, color_type, stride, force_opaque),
+            PixelSource::View(view) => {
+                if let Some((layout, force_opaque)) =
+                    crate::codec::encode::u8_layout_info(view.format())
+                    && let Some((bytes, stride_bytes)) = view.as_strided()
+                {
+                    (
+                        bytes,
+                        layout,
+                        Some(EncodeStride::Bytes(stride_bytes)),
+                        force_opaque,
+                    )
+                } else {
+                    return Err(at!(EncodeError::UnsupportedOperation(
+                        zencodec::UnsupportedOperation::PixelFormat,
+                    )));
+                }
+            }
             PixelSource::Planar(_) => {
                 return Err(at!(EncodeError::UnsupportedOperation(
                     zencodec::UnsupportedOperation::PixelFormat,
@@ -1927,6 +2040,49 @@ impl<'a> EncodeRequest<'a> {
                             stride_bytes,
                             color_type,
                             force_opaque,
+                        )
+                    },
+                )
+            }
+            PixelSource::View(view) => {
+                let input = crate::codec::encode::pixels_to_webp_input(&view).at()?;
+                let effective_alpha = input.layout.has_alpha() && !input.force_opaque;
+                let resolved_icc: Option<alloc::borrow::Cow<'_, [u8]>> = match self.icc_profile {
+                    Some(explicit) => Some(alloc::borrow::Cow::Borrowed(explicit)),
+                    None => crate::codec::color::resolve_webp_icc(
+                        view.format(),
+                        None,
+                        None,
+                        zencodec::ColorEmitPolicy::default(),
+                        effective_alpha,
+                    )
+                    .at()?,
+                };
+                crate::pulse::encode_with_pulse(
+                    self.pulse,
+                    self.stop,
+                    self.progress,
+                    |stop, progress| {
+                        let mut encoder = WebPEncoder::new(output);
+                        encoder.set_params(params);
+                        encoder.set_stop(stop);
+                        encoder.set_progress(progress);
+                        if let Some(icc) = resolved_icc.as_deref() {
+                            encoder.set_icc_profile(icc.to_vec());
+                        }
+                        if let Some(exif) = self.exif_metadata {
+                            encoder.set_exif_metadata(exif.to_vec());
+                        }
+                        if let Some(xmp) = self.xmp_metadata {
+                            encoder.set_xmp_metadata(xmp.to_vec());
+                        }
+                        encoder.encode_with_opaque(
+                            &input.bytes,
+                            input.width,
+                            input.height,
+                            input.stride_bytes,
+                            input.layout,
+                            input.force_opaque,
                         )
                     },
                 )

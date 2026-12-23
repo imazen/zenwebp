@@ -68,11 +68,12 @@ fn pixel_decodes_of_animated_files_return_the_first_frame() {
     assert_eq!(decoder::decode_rgba(&data).unwrap(), (first.clone(), W, H));
     assert_eq!(decoder::decode_rgb(&data).unwrap(), (rgb.clone(), W, H));
     let config = DecodeConfig::default();
-    let (px, w, h, layout) = DecodeRequest::new(&config, &data).decode().unwrap();
-    assert_eq!((w, h), (W, H));
-    match layout {
-        PixelLayout::Rgba8 => assert!(px == first),
-        PixelLayout::Rgb8 => assert!(px == rgb),
+    let decoded = DecodeRequest::new(&config, &data).decode().unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (W, H));
+    let px = decoded.as_contiguous_bytes().unwrap();
+    match decoded.format().layout() {
+        zenpixels::SampleLayout::RGBA8 => assert!(px == first.as_slice()),
+        zenpixels::SampleLayout::RGB8 => assert!(px == rgb.as_slice()),
         other => panic!("unexpected layout {other:?}"),
     }
     let mut buf = vec![0u8; (W * H * 4) as usize];

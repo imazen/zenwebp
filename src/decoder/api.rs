@@ -523,13 +523,19 @@ impl<'a> DecodeRequest<'a> {
         self
     }
 
-    /// Decode to the image's native pixel format (RGB or RGBA).
+    /// Decode to the image's native pixel format as a [`zenpixels::PixelBuf`].
     ///
-    /// Returns RGBA if the image has alpha, RGB otherwise. This avoids
-    /// both unnecessary alpha expansion and alpha stripping.
+    /// Returns [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8) when the
+    /// image has alpha, or [`SampleLayout::RGB8`](zenpixels::SampleLayout::RGB8)
+    /// when opaque — avoiding unnecessary alpha expansion or stripping.
+    /// Attaches the embedded ICC profile (`ICCP` chunk) to the buffer's
+    /// [`PixelFormat`](zenpixels::PixelFormat) and [`ColorOrigin`](zenpixels::ColorOrigin)
+    /// when present; otherwise tags the buffer as sRGB.
     ///
-    /// The returned [`PixelLayout`](crate::PixelLayout) indicates the format.
-    pub fn decode(self) -> DecodeResult<(Vec<u8>, u32, u32, crate::PixelLayout)> {
+    /// For raw byte slices without color-space metadata, use
+    /// [`decode_rgba`](Self::decode_rgba), [`decode_rgb`](Self::decode_rgb),
+    /// or the `*_into` methods.
+    pub fn decode(self) -> DecodeResult<zenpixels::PixelBuf> {
         let (pixels, w, h, has_alpha) = decode_native_internal(
             self.data,
             &self.config.to_options(),
@@ -537,12 +543,31 @@ impl<'a> DecodeRequest<'a> {
             self.stop,
             self.pulse,
         )?;
+        let mut source_color = zencodec::SourceColor::default().with_channel_count(3);
+        if let Ok(Some(icc)) = crate::metadata::icc_profile(self.data) {
+            source_color = source_color
+                .with_icc_profile(icc)
+                .with_color_authority(zencodec::color::ColorAuthority::Icc);
+        }
         let layout = if has_alpha {
-            crate::PixelLayout::Rgba8
+            zenpixels::SampleLayout::RGBA8
         } else {
-            crate::PixelLayout::Rgb8
+            zenpixels::SampleLayout::RGB8
         };
-        Ok((pixels, w, h, layout))
+        let spec = zencodec::helpers::pixel_format_for_decoded_pixels(layout, &source_color, None)
+            .map_err(|e| {
+                e.at()
+                    .at_crate(crate::at_crate_info())
+                    .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
+            })?;
+        let buf = zenpixels::PixelBuf::from_bytes(pixels, w, h, spec)
+            .map_err(|e| {
+                e.at()
+                    .at_crate(crate::at_crate_info())
+                    .map_error(|_| DecodeError::InvalidParameter("pixel count mismatch".into()))
+            })?
+            .with_origin(source_color.color_origin());
+        Ok(buf)
     }
 
     /// Decode to RGBA pixels. Lossy VP8 images without an `ALPH` chunk set alpha
@@ -2595,6 +2620,24 @@ fn native_to_rgba(
 // ============================================================================
 // Convenience decode functions (webpx-compatible API)
 // ============================================================================
+
+/// Decode WebP data to its native pixel format as a [`zenpixels::PixelBuf`].
+///
+/// Returns `RGBA8` when the image has alpha or `RGB8` when opaque, tagged with
+/// the embedded ICC profile (`ICCP` chunk) when present or sRGB otherwise.
+///
+/// # Example
+///
+/// ```rust,no_run
+/// let webp_data: &[u8] = &[]; // your WebP data
+/// let pixels = zenwebp::oneshot::decode(webp_data)?;
+/// println!("{}x{} ({:?})", pixels.width(), pixels.height(), pixels.format());
+/// # Ok::<(), whereat::At<zenwebp::DecodeError>>(())
+/// ```
+#[track_caller]
+pub fn decode(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
+    DecodeRequest::new(&DecodeConfig::default(), data).decode()
+}
 
 /// Decode WebP data to RGBA pixels.
 ///

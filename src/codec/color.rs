@@ -50,7 +50,7 @@ pub(super) fn encode_buffer_error(error: At<zenpixels::BufferError>) -> At<Encod
 }
 
 /// Shared still/animation lowering: WebP has ICC as its sole color carrier.
-pub(super) fn resolve_webp_icc<'a>(
+pub(crate) fn resolve_webp_icc<'a>(
     spec: &'a PixelFormat,
     authored_icc: Option<&'a Arc<[u8]>>,
     mut cicp: Option<zencodec::Cicp>,

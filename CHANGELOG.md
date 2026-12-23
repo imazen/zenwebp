@@ -23,6 +23,15 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
   with `zenwebp`'s own `#[non_exhaustive]` `SharpYuvConfig` enum (`Libwebp`
   default) backed by the exact libwebp SharpYUV port, and removed the unused
   `ValidationError::SharpYuvConvergenceThresholdInvalid` variant.
+- **`zenpixels`-native packed decode & encode API:**
+  - `DecodeRequest::decode(self)` now returns `DecodeResult<zenpixels::PixelBuf>`
+    (instead of `(Vec<u8>, u32, u32, PixelLayout)`), returning native `RGB8` or
+    `RGBA8` tagged with the embedded `ICCP` color space (or `sRGB`) and `ColorOrigin`.
+    Raw-byte callers can continue using `decode_rgb` / `decode_rgba` / `*_into`.
+  - Added `oneshot::decode(data) -> DecodeResult<zenpixels::PixelBuf>`.
+  - Added `EncodeRequest::{lossy_view, lossless_view, new_view}` accepting
+    `zenpixels::PixelView<'_>` (supporting strided zero-copy U8, banded views,
+    linear F32, and automatic ICC forwarding/synthesis from `PixelFormat`).
 
 ### QUEUED BREAKING CHANGES
 

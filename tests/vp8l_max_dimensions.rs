@@ -30,10 +30,15 @@ fn roundtrip_max_dim(w: u32, h: u32) {
     .expect("encode 16384-edge VP8L");
 
     // Decode path: must not reject the max-dimension file.
-    let (pixels, dw, dh, _) = DecodeRequest::new(&DecodeConfig::default(), &webp)
+    let buf = DecodeRequest::new(&DecodeConfig::default(), &webp)
         .decode()
         .expect("decode 16384-edge VP8L (was rejected by the dimension-mask bug)");
-    assert_eq!((dw, dh), (w, h), "decoded dimensions must match");
+    assert_eq!(
+        (buf.width(), buf.height()),
+        (w, h),
+        "decoded dimensions must match"
+    );
+    let pixels = buf.as_contiguous_bytes().unwrap();
     let rgb: Vec<u8> = rgba
         .as_chunks::<4>()
         .0
@@ -41,8 +46,8 @@ fn roundtrip_max_dim(w: u32, h: u32) {
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
     match pixels.len() {
-        n if n == (w * h * 4) as usize => assert_eq!(pixels, rgba),
-        _ => assert_eq!(pixels, rgb),
+        n if n == (w * h * 4) as usize => assert_eq!(pixels, rgba.as_slice()),
+        _ => assert_eq!(pixels, rgb.as_slice()),
     }
 
     // Demuxer path: canvas dimensions must report 16384, not 0.

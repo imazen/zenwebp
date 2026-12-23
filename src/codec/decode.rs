@@ -24,7 +24,7 @@ use super::{
     to_image_info, wrap_sink_to_codec,
 };
 use crate::mux::AnimationDecoder;
-use crate::{DecodeConfig, DecodeError, DecodeRequest, PixelLayout};
+use crate::{DecodeConfig, DecodeError, DecodeRequest};
 
 // ── Decoding ────────────────────────────────────────────────────────────────
 
@@ -1304,18 +1304,8 @@ impl WebpDecoder<'_> {
             return Ok(output);
         }
 
-        let (pixels, w, h, layout) = self.decode_request(data).decode().at()?;
-        let buf = match layout {
-            PixelLayout::Rgb8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGB8_SRGB)
-                .map_err(decoded_pixel_count_error)?,
-            PixelLayout::Rgba8 => PixelBuf::from_bytes(pixels, w, h, PixelFormat::RGBA8_SRGB)
-                .map_err(decoded_pixel_count_error)?,
-            _ => {
-                let (rgba_pixels, rw, rh) = self.decode_request(data).decode_rgba().at()?;
-                PixelBuf::from_bytes(rgba_pixels, rw, rh, PixelFormat::RGBA8_SRGB)
-                    .map_err(decoded_pixel_count_error)?
-            }
-        };
+        let buf = self.decode_request(data).decode().at()?;
+        let (w, h) = (buf.width(), buf.height());
         let has_alpha = buf.format().layout().order().has_alpha_slot();
         self.finalize_decode_output(data, buf, w, h, has_alpha, None)
     }

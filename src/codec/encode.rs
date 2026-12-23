@@ -936,7 +936,7 @@ pub(super) fn can_stream_lossy(inner: &EncoderConfig) -> bool {
 }
 
 /// Map a supported U8 [`PixelFormat`] to `(PixelLayout, force_opaque)`.
-pub(super) fn u8_layout_info(desc: &PixelFormat) -> Option<(PixelLayout, bool)> {
+pub(crate) fn u8_layout_info(desc: &PixelFormat) -> Option<(PixelLayout, bool)> {
     match desc.layout() {
         SampleLayout::RGB8 => Some((PixelLayout::Rgb8, false)),
         SampleLayout::RGBA8 => Some((PixelLayout::Rgba8, false)),
@@ -1339,19 +1339,19 @@ pub(super) fn as_f32_slice(data: &[u8]) -> Cow<'_, [f32]> {
     }
 }
 
-pub(super) struct EncodedPixels<'a> {
-    pub(super) bytes: Cow<'a, [u8]>,
-    pub(super) layout: PixelLayout,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) stride_bytes: usize,
-    pub(super) force_opaque: bool,
+pub(crate) struct EncodedPixels<'a> {
+    pub(crate) bytes: Cow<'a, [u8]>,
+    pub(crate) layout: PixelLayout,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) stride_bytes: usize,
+    pub(crate) force_opaque: bool,
 }
 
 /// Convert a type-erased [`PixelView`] into native WebP encoder input with
 /// arbitrary byte-stride zero-copy for all supported U8 layouts (`RGB8`,
 /// `RGBA8`, `BGRA8`, `RGBX8`, `BGRX8`, `GRAY8`, `GRAYA8`).
-pub(super) fn pixels_to_webp_input<'a>(
+pub(crate) fn pixels_to_webp_input<'a>(
     pixels: &PixelView<'a>,
 ) -> Result<EncodedPixels<'a>, At<EncodeError>> {
     let desc = pixels.format();
