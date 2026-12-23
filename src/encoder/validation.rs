@@ -206,13 +206,6 @@ pub enum ValidationError {
         /// The valid inclusive range.
         valid: RangeInclusive<u8>,
     },
-
-    /// `SharpYuvConfig::convergence_threshold` is non-finite or negative.
-    #[error("sharp_yuv.convergence_threshold must be finite and >= 0.0, got {value}")]
-    SharpYuvConvergenceThresholdInvalid {
-        /// The invalid value.
-        value: f32,
-    },
 }
 
 // Codec-agnostic error taxonomy (zencodec PR #103/#116, origin-first two-level

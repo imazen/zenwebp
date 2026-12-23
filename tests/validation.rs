@@ -248,17 +248,10 @@ fn target_zensim_validation_inactive_without_feature() {
 }
 
 #[test]
-fn sharp_yuv_negative_threshold_rejected() {
+fn sharp_yuv_libwebp_validates() {
     let mut cfg = LossyConfig::new();
-    cfg.sharp_yuv = Some(zenwebp::SharpYuvConfig {
-        max_iterations: 2,
-        convergence_threshold: -0.1,
-        refine_y: true,
-    });
-    assert!(matches!(
-        cfg.validate(),
-        Err(ValidationError::SharpYuvConvergenceThresholdInvalid { .. })
-    ));
+    cfg.sharp_yuv = Some(zenwebp::SharpYuvConfig::Libwebp);
+    cfg.validate().expect("SharpYuvConfig::Libwebp validates");
 }
 
 // ---------------------------------------------------------------------------
@@ -425,16 +418,9 @@ mod expert {
     }
 
     #[test]
-    fn internal_params_sharp_yuv_custom_invalid() {
+    fn internal_params_sharp_yuv_custom_validates() {
         let mut p = InternalParams::default();
-        p.sharp_yuv = Some(SharpYuvSetting::Custom(zenwebp::SharpYuvConfig {
-            max_iterations: 2,
-            convergence_threshold: f32::NAN,
-            refine_y: true,
-        }));
-        assert!(matches!(
-            p.validate(),
-            Err(ValidationError::SharpYuvConvergenceThresholdInvalid { .. })
-        ));
+        p.sharp_yuv = Some(SharpYuvSetting::Custom(zenwebp::SharpYuvConfig::Libwebp));
+        p.validate().expect("SharpYuvSetting::Custom validates");
     }
 }

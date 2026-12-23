@@ -14,7 +14,6 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-#[cfg(feature = "std")]
 use archmage::prelude::*;
 
 /// `_mm_mulhi_epu16` emulation
@@ -624,85 +623,8 @@ fn gamma_downsample_uv_2_weighted(p1: &[u8], p2: &[u8], a1: u32, a2: u32) -> (u8
     uv_from_channels_x4(ch(0), ch(1), ch(2))
 }
 
-/// Convert image to YUV420 using sharp (iterative) chroma downsampling
-/// with an explicit [`SharpYuvConfig`](zenyuv::SharpYuvConfig).
-#[allow(dead_code)]
-pub(crate) fn convert_image_sharp_yuv_with_config(
-    image_data: &[u8],
-    color: crate::encoder::PixelLayout,
-    width: u16,
-    height: u16,
-    stride: usize,
-    config: zenyuv::SharpYuvConfig,
-) -> (
-    alloc::vec::Vec<u8>,
-    alloc::vec::Vec<u8>,
-    alloc::vec::Vec<u8>,
-) {
-    convert_image_sharp_yuv_with_config_strided_bytes(
-        image_data,
-        color,
-        width,
-        height,
-        stride * color.bytes_per_pixel(),
-        false,
-        config,
-    )
-}
-
-/// Byte-stride variant of [`convert_image_sharp_yuv_with_config`].
-pub(crate) fn convert_image_sharp_yuv_with_config_strided_bytes(
-    image_data: &[u8],
-    color: crate::encoder::PixelLayout,
-    width: u16,
-    height: u16,
-    stride_bytes: usize,
-    force_opaque: bool,
-    config: zenyuv::SharpYuvConfig,
-) -> (
-    alloc::vec::Vec<u8>,
-    alloc::vec::Vec<u8>,
-    alloc::vec::Vec<u8>,
-) {
-    use crate::encoder::PixelLayout;
-
-    // Sharp YUV only applies to RGB/RGBA/BGR/BGRA inputs (chroma subsampling matters).
-    // For grayscale, fall back to standard conversion.
-    match color {
-        PixelLayout::L8 => {
-            return convert_image_y_strided_bytes::<1>(image_data, width, height, stride_bytes);
-        }
-        PixelLayout::La8 => {
-            return convert_image_y_strided_bytes::<2>(image_data, width, height, stride_bytes);
-        }
-        PixelLayout::Yuv420 => {
-            unreachable!("sharp YUV should not be called with Yuv420 input");
-        }
-        PixelLayout::Argb8 => {
-            unreachable!("sharp YUV should not be called with Argb8 input");
-        }
-        _ => {}
-    }
-
-    zenyuv_encode_planes(
-        image_data,
-        color,
-        width,
-        height,
-        stride_bytes,
-        force_opaque,
-        YuvEncodeMode::SharpWith(config),
-        // Sharp does its own iterative chroma refinement on top of a tuned base.
-        ChromaPrec::TunedByteRound,
-    )
-}
-
-/// Fast non-sharp RGB/RGBA/BGR/BGRA → YUV420 conversion using zenyuv for Y
-/// (SIMD) and scalar gamma-corrected chroma downsampling for U/V.
-///
-/// The Y plane is computed by zenyuv's SIMD kernel (AVX2/NEON/WASM SIMD128),
-/// which is ~2-3x faster than the pure scalar path. U/V use zenwebp's existing
-/// gamma-corrected formula to match libwebp's default chroma quality.
+/// Fast RGB/RGBA/BGR/BGRA → YUV420 conversion using `#[attune]` SIMD for exact
+/// `VP8RGBToY` luma and gamma-corrected chroma downsampling for U/V.
 pub(crate) fn convert_image_yuv_fast(
     image_data: &[u8],
     color: crate::encoder::PixelLayout,
@@ -732,14 +654,13 @@ pub(crate) fn convert_image_yuv_fast_strided_bytes(
     force_opaque: bool,
     prec: ChromaPrec,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    zenyuv_encode_planes(
+    encode_yuv_planes(
         image_data,
         color,
         width,
         height,
         stride_bytes,
         force_opaque,
-        YuvEncodeMode::Box,
         prec,
     )
 }
@@ -809,31 +730,6 @@ pub(crate) fn pack_layout_rows_to_rgb(
     }
 }
 
-/// Return a tightly-packed RGB buffer (`width * height * 3` bytes). Uses garb's
-/// strided variants, which process the whole frame in a single SIMD pass.
-///
-/// If the source is already tightly-packed Rgb8 (stride == width), returns a
-/// borrowed view and avoids the copy.
-fn to_tight_rgb<'a>(
-    src: &'a [u8],
-    color: crate::encoder::PixelLayout,
-    w: usize,
-    h: usize,
-    src_stride_bytes: usize,
-) -> alloc::borrow::Cow<'a, [u8]> {
-    use alloc::borrow::Cow;
-
-    use crate::encoder::PixelLayout;
-    let tight_rgb_stride = w * 3;
-    if color == PixelLayout::Rgb8 && src_stride_bytes == tight_rgb_stride {
-        return Cow::Borrowed(&src[..tight_rgb_stride * h]);
-    }
-
-    let mut rgb = alloc::vec![0u8; w * h * 3];
-    pack_layout_rows_to_rgb(src, color, w, h, src_stride_bytes, &mut rgb);
-    Cow::Owned(rgb)
-}
-
 /// Copy a tight `src_w x src_h` plane into a `dst_w x dst_h` buffer with edge replication
 /// on the right and bottom borders.
 pub(crate) fn pad_plane(
@@ -878,37 +774,22 @@ fn pad_plane_vertical(dst: &mut [u8], row_w: usize, src_h: usize, dst_h: usize) 
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum YuvEncodeMode {
-    /// Non-sharp: zenyuv for Y (SIMD), gamma-corrected scalar for chroma.
-    /// Matches libwebp's default chroma quality.
-    Box,
-    /// Sharp YUV: zenyuv's iterative chroma optimization with explicit config.
-    SharpWith(zenyuv::SharpYuvConfig),
-}
-
-/// Unified zenyuv-backed encoder for RGB/RGBA/BGR/BGRA → YUV420 (mb-aligned).
+/// L2-hot bandwise RGB/RGBA/BGR/BGRA → YUV420 (mb-aligned) converter.
 ///
-/// Optimizations over the naive path:
-/// - For Rgb8 with tight stride, avoids the RGB intermediate copy entirely.
-/// - When the image width is already a multiple of 16 (mb-aligned), writes Y/U/V
-///   directly into the mb-aligned output buffers (no tight intermediate). Only
-///   vertical padding needs a copy.
-/// - For [`YuvEncodeMode::Box`], overwrites zenyuv's linear-averaged chroma with
-///   our gamma-corrected scalar computation for libwebp-parity perceptual quality.
+/// Processes 16-row strips so RGB packing, exact SIMD `VP8RGBToY` luma, and
+/// gamma-corrected U/V chroma stay cache-hot without allocating full-frame
+/// intermediate RGB, Y, or alpha buffers.
 #[allow(clippy::too_many_arguments)]
-fn zenyuv_encode_planes(
+fn encode_yuv_planes(
     image_data: &[u8],
     color: crate::encoder::PixelLayout,
     width: u16,
     height: u16,
     src_stride_bytes: usize,
     force_opaque: bool,
-    mode: YuvEncodeMode,
     prec: ChromaPrec,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     use crate::encoder::PixelLayout;
-    use zenyuv::{Matrix, Range, YuvContext};
 
     let w = usize::from(width);
     let h = usize::from(height);
@@ -920,8 +801,6 @@ fn zenyuv_encode_planes(
     let chroma_height = 8 * mb_height;
     let y_size = luma_width * luma_height;
     let chroma_size = chroma_width * chroma_height;
-    let cw = w.div_ceil(2);
-    let ch = h.div_ceil(2);
 
     debug_assert!(matches!(
         color,
@@ -933,248 +812,289 @@ fn zenyuv_encode_planes(
     let mut u_bytes = alloc::vec![0u8; chroma_size];
     let mut v_bytes = alloc::vec![0u8; chroma_size];
 
-    let mut ctx = YuvContext::new(Range::Limited, Matrix::WebpEncoder);
-
-    // L2-hot bandwise fast path for non-sharp Box mode: avoids allocating
-    // full-frame tight RGB (w*h*3), tight Y (w*h), and alpha (w*h) buffers
-    // while keeping each 16-row strip cache-hot across RGB pack, Y, and UV.
-    if matches!(mode, YuvEncodeMode::Box) {
-        const BAND_H: usize = 16;
-        let is_tight_rgb = color == PixelLayout::Rgb8 && src_stride_bytes == w * 3;
-        let need_alpha = !force_opaque
-            && prec == ChromaPrec::LibwebpExact
-            && matches!(color, PixelLayout::Rgba8 | PixelLayout::Bgra8);
-        let max_band = h.min(BAND_H);
-        let mut rgb_scratch = if is_tight_rgb {
-            Vec::new()
-        } else {
-            alloc::vec![0u8; max_band * w * 3]
-        };
-        let mut alpha_scratch = if need_alpha {
-            alloc::vec![0u8; max_band * w]
-        } else {
-            Vec::new()
-        };
-        let mut y_scratch = Vec::new();
-
-        let mut y_off = 0usize;
-        while y_off < h {
-            let band_h = (h - y_off).min(BAND_H);
-            let src_start = y_off * src_stride_bytes;
-            let src_slice = &image_data[src_start..];
-            let rgb_band: &[u8] = if is_tight_rgb {
-                &src_slice[..band_h * w * 3]
-            } else {
-                let band_rgb = &mut rgb_scratch[..band_h * w * 3];
-                pack_layout_rows_to_rgb(src_slice, color, w, band_h, src_stride_bytes, band_rgb);
-                band_rgb
-            };
-            let alpha_band: Option<&[u8]> = if need_alpha {
-                let a_dst = &mut alpha_scratch[..band_h * w];
-                for r in 0..band_h {
-                    let row = &src_slice[r * src_stride_bytes..r * src_stride_bytes + w * 4];
-                    let dst_row = &mut a_dst[r * w..(r + 1) * w];
-                    for (dst, px) in dst_row.iter_mut().zip(row.as_chunks::<4>().0) {
-                        *dst = px[3];
-                    }
-                }
-                Some(a_dst)
-            } else {
-                None
-            };
-            convert_rgb_rows_into_yuv_band(
-                &mut ctx,
-                &mut y_scratch,
-                rgb_band,
-                w,
-                band_h,
-                y_off,
-                &mut y_bytes,
-                &mut u_bytes,
-                &mut v_bytes,
-                luma_width,
-                chroma_width,
-                prec,
-                alpha_band,
-            );
-            y_off += band_h;
-        }
-        pad_yuv_mb_edges(&mut y_bytes, &mut u_bytes, &mut v_bytes, w, h);
-        return (y_bytes, u_bytes, v_bytes);
-    }
-
-    let rgb = to_tight_rgb(image_data, color, w, h, src_stride_bytes);
-    let rgb: &[u8] = &rgb;
-
-    // Fast path: when w is already mb-aligned, luma rows match and chroma rows
-    // match (cw = w/2 = chroma_width). We can write directly into the mb-aligned
-    // buffers and only need vertical padding.
-    let mb_aligned_width = w == luma_width;
-
-    // Two-pass: Y-only + our SIMD gamma chroma overwrite. The tuned default
-    // uses zenyuv's fast maddubs Y (±1 vs the exact formula); under
-    // StrictLibwebpParity we compute Y with the exact `rgb_to_y` (VP8RGBToY),
-    // which is byte-identical to libwebp's Y.
-    let mut fill_y = |dst: &mut [u8]| match prec {
-        ChromaPrec::TunedByteRound => ctx.encode_420_y_only_u8(rgb, dst, w, h),
-        ChromaPrec::LibwebpExact => {
-            for (i, y) in dst.iter_mut().enumerate().take(w * h) {
-                *y = rgb_to_y(&rgb[i * 3..i * 3 + 3]);
-            }
-        }
-    };
-    if mb_aligned_width {
-        fill_y(&mut y_bytes[..w * h]);
-        pad_plane_vertical(&mut y_bytes, luma_width, h, luma_height);
-    } else {
-        let mut y_tight = alloc::vec![0u8; w * h];
-        fill_y(&mut y_tight);
-        pad_plane(&y_tight, &mut y_bytes, w, h, luma_width, luma_height);
-    }
-    // Tight alpha plane for the weighted-chroma fixup (parity precision +
-    // alpha-carrying layouts only; both RGBA and BGRA store alpha last).
-    // Omitted when `force_opaque` is set (RGBX8/BGRX8 padding byte).
-    let alpha_plane: Option<alloc::vec::Vec<u8>> = if !force_opaque
+    const BAND_H: usize = 16;
+    let is_tight_rgb = color == PixelLayout::Rgb8 && src_stride_bytes == w * 3;
+    let need_alpha = !force_opaque
         && prec == ChromaPrec::LibwebpExact
-        && matches!(color, PixelLayout::Rgba8 | PixelLayout::Bgra8)
-    {
-        Some(
-            (0..h)
-                .flat_map(|y| {
-                    image_data[y * src_stride_bytes..y * src_stride_bytes + w * 4]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|p| p[3])
-                })
-                .collect(),
-        )
+        && matches!(color, PixelLayout::Rgba8 | PixelLayout::Bgra8);
+    let max_band = h.min(BAND_H);
+    let mut rgb_scratch = if is_tight_rgb {
+        Vec::new()
     } else {
-        None
+        alloc::vec![0u8; max_band * w * 3]
     };
-    gamma_chroma_overwrite(
-        rgb,
-        w,
-        h,
-        &mut u_bytes,
-        &mut v_bytes,
-        chroma_width,
-        chroma_height,
-        prec,
-        alpha_plane.as_deref(),
+    let mut alpha_scratch = if need_alpha {
+        alloc::vec![0u8; max_band * w]
+    } else {
+        Vec::new()
+    };
+
+    let mut y_off = 0usize;
+    while y_off < h {
+        let band_h = (h - y_off).min(BAND_H);
+        let src_start = y_off * src_stride_bytes;
+        let src_slice = &image_data[src_start..];
+        let rgb_band: &[u8] = if is_tight_rgb {
+            &src_slice[..band_h * w * 3]
+        } else {
+            let band_rgb = &mut rgb_scratch[..band_h * w * 3];
+            pack_layout_rows_to_rgb(src_slice, color, w, band_h, src_stride_bytes, band_rgb);
+            band_rgb
+        };
+        let alpha_band: Option<&[u8]> = if need_alpha {
+            let a_dst = &mut alpha_scratch[..band_h * w];
+            for r in 0..band_h {
+                let row = &src_slice[r * src_stride_bytes..r * src_stride_bytes + w * 4];
+                let dst_row = &mut a_dst[r * w..(r + 1) * w];
+                for (dst, px) in dst_row.iter_mut().zip(row.as_chunks::<4>().0) {
+                    *dst = px[3];
+                }
+            }
+            Some(a_dst)
+        } else {
+            None
+        };
+        convert_rgb_rows_into_yuv_band(
+            rgb_band,
+            w,
+            band_h,
+            y_off,
+            &mut y_bytes,
+            &mut u_bytes,
+            &mut v_bytes,
+            luma_width,
+            chroma_width,
+            prec,
+            alpha_band,
+        );
+        y_off += band_h;
+    }
+    pad_yuv_mb_edges(&mut y_bytes, &mut u_bytes, &mut v_bytes, w, h);
+    (y_bytes, u_bytes, v_bytes)
+}
+
+/// Exact 16-bit `VP8RGBToY` (`((16839*R + 33059*G + 6420*B + (16<<16) + 32768) >> 16)`)
+/// over `h` tight RGB24 rows (`w * 3` bytes/row) into strided Y (`luma_width` bytes/row).
+///
+/// Bit-identical across AVX2 (`v3`), NEON, WASM128, and scalar for all 16.7M RGB triplets.
+pub(crate) fn rgb_to_y_rows(rgb: &[u8], w: usize, h: usize, y_bytes: &mut [u8], luma_width: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    debug_assert!(rgb.len() >= h * w * 3);
+    debug_assert!(y_bytes.len() >= (h - 1) * luma_width + w);
+    attuned!(
+        rgb_to_y_rows_impl(rgb, w, h, y_bytes, luma_width),
+        [_v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[attune(_v3_t, import_intrinsics)]
+fn rgb_to_y_rows_impl(rgb: &[u8], w: usize, h: usize, y_bytes: &mut [u8], luma_width: usize) {
+    // 16839*R + 33059*G + 6420*B + (16<<16) + 32768, shifted right by 16.
+    // Split 33059 = 16529 + 16530 so every coefficient fits in signed i16 for
+    // exact vpmaddwd (`_mm256_madd_epi16`) without overflow.
+    const Y_BIAS: i32 = (16 << YUV_FIX) + YUV_HALF;
+    let coeff_rb = _mm256_set1_epi32((6420 << 16) | 16839);
+    let coeff_gg = _mm256_set1_epi32((16530 << 16) | 16529);
+    let bias = _mm256_set1_epi32(Y_BIAS);
+
+    // Each 128-bit lane loads 8 pixels via two overlapping 16-byte loads:
+    //   v_lo lane: bytes 0..16  (p0..p3 at 0..12)
+    //   v_hi lane: bytes 8..24  (p4..p7 at 4..16)
+    // vpshufb extracts zero-extended i16 pairs [r, b] and [g, g] directly.
+    let shuf_rb_lo = _mm256_setr_epi8(
+        0, -1, 2, -1, 3, -1, 5, -1, 6, -1, 8, -1, 9, -1, 11, -1, 0, -1, 2, -1, 3, -1, 5, -1, 6, -1,
+        8, -1, 9, -1, 11, -1,
+    );
+    let shuf_gg_lo = _mm256_setr_epi8(
+        1, -1, 1, -1, 4, -1, 4, -1, 7, -1, 7, -1, 10, -1, 10, -1, 1, -1, 1, -1, 4, -1, 4, -1, 7,
+        -1, 7, -1, 10, -1, 10, -1,
+    );
+    let shuf_rb_hi = _mm256_setr_epi8(
+        4, -1, 6, -1, 7, -1, 9, -1, 10, -1, 12, -1, 13, -1, 15, -1, 4, -1, 6, -1, 7, -1, 9, -1, 10,
+        -1, 12, -1, 13, -1, 15, -1,
+    );
+    let shuf_gg_hi = _mm256_setr_epi8(
+        5, -1, 5, -1, 8, -1, 8, -1, 11, -1, 11, -1, 14, -1, 14, -1, 5, -1, 5, -1, 8, -1, 8, -1, 11,
+        -1, 11, -1, 14, -1, 14, -1,
     );
 
-    // Sharp path: refine the gamma-corrected chroma via Newton-step iteration.
-    // The gamma chroma matches the decoder's model, so the iteration starts from
-    // a correct baseline and can only improve. The iteration minimizes
-    // ||RGB_original - RGB_reconstructed|| using the BT.601-Limited inverse matrix.
-    if let YuvEncodeMode::SharpWith(config) = mode {
-        if mb_aligned_width {
-            // Tight Y is the first w*h bytes of the mb-aligned buffer.
-            // Tight chroma is cw-strided, which equals chroma_width when aligned.
-            zenyuv::sharp::refine_chroma_420_u8(
-                rgb,
-                &y_bytes[..w * h],
-                &mut u_bytes[..cw * ch],
-                &mut v_bytes[..cw * ch],
-                w,
-                h,
-                Range::Limited,
-                Matrix::WebpEncoder,
-                &config,
+    for r in 0..h {
+        let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
+        let dst_row = &mut y_bytes[r * luma_width..][..w];
+        let (src_chunks, src_rem) = src_row.as_chunks::<48>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<16>();
+
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let lo0 = _mm_loadu_si128(<&[u8; 16]>::try_from(&sc[0..16]).unwrap());
+            let lo1 = _mm_loadu_si128(<&[u8; 16]>::try_from(&sc[8..24]).unwrap());
+            let hi0 = _mm_loadu_si128(<&[u8; 16]>::try_from(&sc[24..40]).unwrap());
+            let hi1 = _mm_loadu_si128(<&[u8; 16]>::try_from(&sc[32..48]).unwrap());
+
+            let v_lo = _mm256_set_m128i(hi0, lo0);
+            let v_hi = _mm256_set_m128i(hi1, lo1);
+
+            let rb_03 = _mm256_shuffle_epi8(v_lo, shuf_rb_lo);
+            let gg_03 = _mm256_shuffle_epi8(v_lo, shuf_gg_lo);
+            let y_03 = _mm256_srai_epi32::<16>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(rb_03, coeff_rb),
+                    _mm256_madd_epi16(gg_03, coeff_gg),
+                ),
+                bias,
+            ));
+
+            let rb_47 = _mm256_shuffle_epi8(v_hi, shuf_rb_hi);
+            let gg_47 = _mm256_shuffle_epi8(v_hi, shuf_gg_hi);
+            let y_47 = _mm256_srai_epi32::<16>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(rb_47, coeff_rb),
+                    _mm256_madd_epi16(gg_47, coeff_gg),
+                ),
+                bias,
+            ));
+
+            // Pack [Y0..3 | Y8..11] and [Y4..7 | Y12..15] -> [Y0..7 | Y8..15] (u16) -> [Y0..15] (u8).
+            let y16 = _mm256_packus_epi32(y_03, y_47);
+            let y8 = _mm_packus_epi16(
+                _mm256_castsi256_si128(y16),
+                _mm256_extracti128_si256::<1>(y16),
             );
-            // Step 4: Refine Y to compensate for chroma-induced luma error.
-            if config.refine_y {
-                zenyuv::sharp::refine_y_420_u8(
-                    rgb,
-                    &mut y_bytes[..w * h],
-                    &u_bytes[..cw * ch],
-                    &v_bytes[..cw * ch],
-                    w,
-                    h,
-                    Range::Limited,
-                    Matrix::WebpEncoder,
-                );
-            }
-            // Re-pad luma and chroma vertically after refinement.
-            pad_plane_vertical(&mut y_bytes, luma_width, h, luma_height);
-            pad_plane_vertical(&mut u_bytes, chroma_width, ch, chroma_height);
-            pad_plane_vertical(&mut v_bytes, chroma_width, ch, chroma_height);
-        } else {
-            // Need tight Y and tight chroma for the refine function.
-            // y_bytes is mb-aligned (luma_width stride), extract tight (w stride).
-            let mut y_tight = alloc::vec![0u8; w * h];
-            for row in 0..h {
-                y_tight[row * w..(row + 1) * w]
-                    .copy_from_slice(&y_bytes[row * luma_width..row * luma_width + w]);
-            }
-            let mut u_tight = alloc::vec![0u8; cw * ch];
-            let mut v_tight = alloc::vec![0u8; cw * ch];
-            for row in 0..ch {
-                u_tight[row * cw..(row + 1) * cw]
-                    .copy_from_slice(&u_bytes[row * chroma_width..row * chroma_width + cw]);
-                v_tight[row * cw..(row + 1) * cw]
-                    .copy_from_slice(&v_bytes[row * chroma_width..row * chroma_width + cw]);
-            }
-            zenyuv::sharp::refine_chroma_420_u8(
-                rgb,
-                &y_tight,
-                &mut u_tight,
-                &mut v_tight,
-                w,
-                h,
-                Range::Limited,
-                Matrix::WebpEncoder,
-                &config,
-            );
-            // Step 4: Refine Y to compensate for chroma-induced luma error.
-            if config.refine_y {
-                zenyuv::sharp::refine_y_420_u8(
-                    rgb,
-                    &mut y_tight,
-                    &u_tight,
-                    &v_tight,
-                    w,
-                    h,
-                    Range::Limited,
-                    Matrix::WebpEncoder,
-                );
-            }
-            // Copy refined Y back to mb-aligned buffer with padding.
-            for row in 0..h {
-                y_bytes[row * luma_width..row * luma_width + w]
-                    .copy_from_slice(&y_tight[row * w..(row + 1) * w]);
-            }
-            // Copy refined chroma back to mb-aligned buffers with padding.
-            for row in 0..ch {
-                u_bytes[row * chroma_width..row * chroma_width + cw]
-                    .copy_from_slice(&u_tight[row * cw..(row + 1) * cw]);
-                v_bytes[row * chroma_width..row * chroma_width + cw]
-                    .copy_from_slice(&v_tight[row * cw..(row + 1) * cw]);
-            }
-            // Horizontal + vertical padding for chroma.
-            for row in 0..ch {
-                let last_u = u_bytes[row * chroma_width + cw - 1];
-                let last_v = v_bytes[row * chroma_width + cw - 1];
-                for x in cw..chroma_width {
-                    u_bytes[row * chroma_width + x] = last_u;
-                    v_bytes[row * chroma_width + x] = last_v;
-                }
-            }
-            // Horizontal padding for luma.
-            for row in 0..h {
-                let last_y = y_bytes[row * luma_width + w - 1];
-                for x in w..luma_width {
-                    y_bytes[row * luma_width + x] = last_y;
-                }
-            }
-            pad_plane_vertical(&mut y_bytes, luma_width, h, luma_height);
-            pad_plane_vertical(&mut u_bytes, chroma_width, ch, chroma_height);
-            pad_plane_vertical(&mut v_bytes, chroma_width, ch, chroma_height);
+            _mm_storeu_si128(dc, y8);
+        }
+
+        for (dst, px) in dst_rem.iter_mut().zip(src_rem.as_chunks::<3>().0) {
+            *dst = rgb_to_y(px);
         }
     }
+}
 
-    (y_bytes, u_bytes, v_bytes)
+#[attune(_neon_t, import_intrinsics)]
+fn rgb_to_y_rows_impl(rgb: &[u8], w: usize, h: usize, y_bytes: &mut [u8], luma_width: usize) {
+    let kr = vdup_n_u16(16839);
+    let kg = vdup_n_u16(33059);
+    let kb = vdup_n_u16(6420);
+    let bias = vdupq_n_u32(((16 << YUV_FIX) + YUV_HALF) as u32);
+
+    for r in 0..h {
+        let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
+        let dst_row = &mut y_bytes[r * luma_width..][..w];
+        let (src_chunks, src_rem) = src_row.as_chunks::<48>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<16>();
+
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let rgb_v = vld3q_u8(sc);
+            let r_lo = vmovl_u8(vget_low_u8(rgb_v.0));
+            let g_lo = vmovl_u8(vget_low_u8(rgb_v.1));
+            let b_lo = vmovl_u8(vget_low_u8(rgb_v.2));
+
+            let q0 = vshrn_n_u32::<16>(vaddq_u32(
+                vmlal_u16(
+                    vmlal_u16(vmull_u16(vget_low_u16(r_lo), kr), vget_low_u16(g_lo), kg),
+                    vget_low_u16(b_lo),
+                    kb,
+                ),
+                bias,
+            ));
+            let q1 = vshrn_n_u32::<16>(vaddq_u32(
+                vmlal_u16(
+                    vmlal_u16(vmull_u16(vget_high_u16(r_lo), kr), vget_high_u16(g_lo), kg),
+                    vget_high_u16(b_lo),
+                    kb,
+                ),
+                bias,
+            ));
+            let y_lo = vmovn_u16(vcombine_u16(q0, q1));
+
+            let r_hi = vmovl_high_u8(rgb_v.0);
+            let g_hi = vmovl_high_u8(rgb_v.1);
+            let b_hi = vmovl_high_u8(rgb_v.2);
+
+            let q2 = vshrn_n_u32::<16>(vaddq_u32(
+                vmlal_u16(
+                    vmlal_u16(vmull_u16(vget_low_u16(r_hi), kr), vget_low_u16(g_hi), kg),
+                    vget_low_u16(b_hi),
+                    kb,
+                ),
+                bias,
+            ));
+            let q3 = vshrn_n_u32::<16>(vaddq_u32(
+                vmlal_u16(
+                    vmlal_u16(vmull_u16(vget_high_u16(r_hi), kr), vget_high_u16(g_hi), kg),
+                    vget_high_u16(b_hi),
+                    kb,
+                ),
+                bias,
+            ));
+            let y_hi = vmovn_u16(vcombine_u16(q2, q3));
+
+            vst1q_u8(dc, vcombine_u8(y_lo, y_hi));
+        }
+
+        for (dst, px) in dst_rem.iter_mut().zip(src_rem.as_chunks::<3>().0) {
+            *dst = rgb_to_y(px);
+        }
+    }
+}
+
+#[attune(_wasm128_t, define(i32x4))]
+fn rgb_to_y_rows_impl(
+    token: Token,
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    y_bytes: &mut [u8],
+    luma_width: usize,
+) {
+    let kr = i32x4::splat_t(token, 16839);
+    let kg = i32x4::splat_t(token, 33059);
+    let kb = i32x4::splat_t(token, 6420);
+    let bias = i32x4::splat_t(token, (16 << YUV_FIX) + YUV_HALF);
+
+    for r in 0..h {
+        let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
+        let dst_row = &mut y_bytes[r * luma_width..][..w];
+        let (src_chunks, src_rem) = src_row.as_chunks::<12>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<4>();
+
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let rv = i32x4::from_array_t(
+                token,
+                [sc[0] as i32, sc[3] as i32, sc[6] as i32, sc[9] as i32],
+            );
+            let gv = i32x4::from_array_t(
+                token,
+                [sc[1] as i32, sc[4] as i32, sc[7] as i32, sc[10] as i32],
+            );
+            let bv = i32x4::from_array_t(
+                token,
+                [sc[2] as i32, sc[5] as i32, sc[8] as i32, sc[11] as i32],
+            );
+            let yv = (rv * kr + gv * kg + bv * kb + bias).shr_arithmetic_const::<16>();
+            let mut out = [0i32; 4];
+            yv.store(&mut out);
+            dc[0] = out[0] as u8;
+            dc[1] = out[1] as u8;
+            dc[2] = out[2] as u8;
+            dc[3] = out[3] as u8;
+        }
+
+        for (dst, px) in dst_rem.iter_mut().zip(src_rem.as_chunks::<3>().0) {
+            *dst = rgb_to_y(px);
+        }
+    }
+}
+
+#[attune(_scalar_t)]
+fn rgb_to_y_rows_impl(rgb: &[u8], w: usize, h: usize, y_bytes: &mut [u8], luma_width: usize) {
+    for r in 0..h {
+        let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
+        let dst_row = &mut y_bytes[r * luma_width..][..w];
+        for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
+            *dst = rgb_to_y(px);
+        }
+    }
 }
 
 /// Build the dense 16384-entry LUT mapping a 4-pixel gamma-linear SUM (0..16380,
@@ -1201,17 +1121,10 @@ fn chroma_channel_lut(prec: ChromaPrec) -> &'static [i16; 16384] {
     })
 }
 
-/// SIMD kernel generic over archmage Token: process all full row-pairs and
-/// bulk col-pairs for gamma-corrected U/V chroma downsampling. Uses the
-/// scalar-LUT-bookend pattern.
-///
-/// Tried fusing Y computation into this kernel — the i32x8 Y matrix was ~27%
-/// slower than zenyuv's maddubs-based Y kernel, so we keep them split.
-/// `#[magetypes]` generates `_v3`/`_neon`/`_wasm128`/`_scalar` variants;
-/// `incant!` at the call site dispatches to the best available.
+/// Portable SIMD kernel for gamma-corrected U/V chroma downsampling using
+/// `#[attune(_*_t, define(u16x8, i32x8))]` and the scalar-LUT-bookend pattern.
 #[cfg(feature = "std")]
-#[magetypes(v3, neon, wasm128, scalar)]
-#[inline(always)]
+#[attune(_*_t, define(u16x8, i32x8))]
 fn gamma_chroma_rows_generic(
     token: Token,
     rgb: &[u8],
@@ -1224,11 +1137,6 @@ fn gamma_chroma_rows_generic(
     gamma_lut: &[u16; 256],
     inv_gamma_fx_dense: &[i16; 16384],
 ) {
-    #[allow(non_camel_case_types)]
-    type u16x8 = magetypes::simd::generic::u16x8<Token>;
-    #[allow(non_camel_case_types)]
-    type i32x8 = magetypes::simd::generic::i32x8<Token>;
-
     // libwebp keeps the gamma-averaged R/G/B at YUV_FIX+2 (×4) precision through
     // the U/V matrix, then VP8ClipUV descales by 18 and adds the 128 bias:
     //   uv = (-9719·R -19081·G +28800·B + (1<<17) + (128<<18)) >> 18, clamped.
@@ -1367,10 +1275,9 @@ pub(crate) fn gamma_chroma_band(
 
     #[cfg(feature = "std")]
     let simd_col_pairs = {
-        use archmage::incant;
         let bulk_col_pairs = col_pairs & !7;
         if bulk_col_pairs > 0 {
-            incant!(
+            attuned!(
                 gamma_chroma_rows_generic(
                     rgb,
                     w,
@@ -1382,7 +1289,7 @@ pub(crate) fn gamma_chroma_band(
                     &GAMMA_TO_LINEAR_TAB,
                     chroma_channel_lut(prec),
                 ),
-                [v3, neon, wasm128, scalar]
+                [_v3, _neon, _wasm128, _scalar]
             );
         }
         bulk_col_pairs
@@ -1500,12 +1407,11 @@ pub(crate) fn gamma_chroma_band(
 /// Convert a horizontal band of tight RGB rows (`w * band_h * 3` bytes) directly
 /// into MB-aligned `(y_bytes, u_bytes, v_bytes)` starting at even `y_row_offset`.
 ///
-/// Produces bit-identical Y/U/V samples to [`zenyuv_encode_planes`] for every
-/// `ChromaPrec`. Caller must call [`pad_yuv_mb_edges`] once all rows are written.
+/// Uses exact 16-bit `#[attune]` SIMD `VP8RGBToY` for luma across all tiers
+/// and precision modes, and gamma-corrected chroma downsampling for U/V.
+/// Caller must call [`pad_yuv_mb_edges`] once all rows are written.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_rgb_rows_into_yuv_band(
-    ctx: &mut zenyuv::YuvContext,
-    y_scratch: &mut Vec<u8>,
     rgb: &[u8],
     w: usize,
     band_h: usize,
@@ -1522,30 +1428,8 @@ pub(crate) fn convert_rgb_rows_into_yuv_band(
     if band_h == 0 || w == 0 {
         return;
     }
-    match prec {
-        ChromaPrec::TunedByteRound => {
-            if w == luma_width {
-                let y_off = y_row_offset * luma_width;
-                ctx.encode_420_y_only_u8(rgb, &mut y_bytes[y_off..y_off + w * band_h], w, band_h);
-            } else {
-                y_scratch.resize(w * band_h, 0);
-                ctx.encode_420_y_only_u8(rgb, y_scratch, w, band_h);
-                for r in 0..band_h {
-                    let dst = (y_row_offset + r) * luma_width;
-                    y_bytes[dst..dst + w].copy_from_slice(&y_scratch[r * w..(r + 1) * w]);
-                }
-            }
-        }
-        ChromaPrec::LibwebpExact => {
-            for r in 0..band_h {
-                let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
-                let dst_row = &mut y_bytes[(y_row_offset + r) * luma_width..][..w];
-                for (dst, px) in dst_row.iter_mut().zip(src_row.as_chunks::<3>().0) {
-                    *dst = rgb_to_y(px);
-                }
-            }
-        }
-    }
+    let y_off = y_row_offset * luma_width;
+    rgb_to_y_rows(rgb, w, band_h, &mut y_bytes[y_off..], luma_width);
     let uv_off = (y_row_offset / 2) * chroma_width;
     gamma_chroma_band(
         rgb,
@@ -1597,40 +1481,6 @@ pub(crate) fn pad_yuv_mb_edges(
     }
     pad_plane_vertical(u_bytes, chroma_w, ch, chroma_h);
     pad_plane_vertical(v_bytes, chroma_w, ch, chroma_h);
-}
-
-/// Overwrite the U/V chroma planes with gamma-corrected values. Leaves Y
-/// untouched. Called after zenyuv has populated all three planes — we just
-/// replace the linear-averaged chroma with the gamma-corrected equivalent.
-fn gamma_chroma_overwrite(
-    rgb: &[u8],
-    w: usize,
-    h: usize,
-    u_bytes: &mut [u8],
-    v_bytes: &mut [u8],
-    chroma_width: usize,
-    chroma_height_mb: usize,
-    prec: ChromaPrec,
-    // Tight w×h alpha plane. When present (LibwebpExact + alpha input),
-    // 2×2 blocks with mixed alpha are re-derived alpha-weighted after the
-    // bulk pass (libwebp `WebPAccumulateRGBA`). None = opaque semantics.
-    alpha: Option<&[u8]>,
-) {
-    let src_chroma_width = w.div_ceil(2);
-    let src_chroma_height = h.div_ceil(2);
-    gamma_chroma_band(rgb, w, h, u_bytes, v_bytes, chroma_width, prec, alpha);
-
-    // Edge replication for UV (Y's edges are already handled by caller).
-    for y in 0..src_chroma_height {
-        let last_u = u_bytes[y * chroma_width + src_chroma_width - 1];
-        let last_v = v_bytes[y * chroma_width + src_chroma_width - 1];
-        for x in src_chroma_width..chroma_width {
-            u_bytes[y * chroma_width + x] = last_u;
-            v_bytes[y * chroma_width + x] = last_v;
-        }
-    }
-    pad_plane_vertical(u_bytes, chroma_width, src_chroma_height, chroma_height_mb);
-    pad_plane_vertical(v_bytes, chroma_width, src_chroma_height, chroma_height_mb);
 }
 
 /// Import raw YUV 4:2:0 planes into macroblock-aligned buffers.
@@ -1887,5 +1737,24 @@ mod tests {
         assert_eq!(yuv_to_r(y, v), 80);
         assert_eq!(yuv_to_g(y, u, v), 255);
         assert_eq!(yuv_to_b(y, u), 40);
+    }
+
+    #[test]
+    fn rgb_to_y_rows_matches_scalar_all_widths() {
+        let mut seed = 0x9E37_79B9u32;
+        for w in 0usize..=67 {
+            let h = 3usize;
+            let stride = w.div_ceil(16).max(1) * 16;
+            let mut rgb = vec![0u8; w * h * 3];
+            for b in &mut rgb {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (seed >> 24) as u8;
+            }
+            let mut actual = vec![0xAAu8; stride * h];
+            let mut expected = vec![0xAAu8; stride * h];
+            rgb_to_y_rows(&rgb, w, h, &mut actual, stride);
+            rgb_to_y_rows_impl_scalar_t(ScalarToken, &rgb, w, h, &mut expected, stride);
+            assert_eq!(actual, expected, "mismatch at width={w} stride={stride}");
+        }
     }
 }

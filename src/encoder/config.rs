@@ -39,19 +39,46 @@
 use crate::{Limits, Preset};
 use whereat::At;
 
+/// Configuration for Sharp YUV chroma subsampling (lossy VP8).
+///
+/// Owned by `zenwebp` and marked `#[non_exhaustive]` for future algorithms.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SharpYuvConfig {
+    /// Standard libwebp SharpYUV algorithm (iterative linear-light luma/chroma
+    /// optimization against the VP8 fancy-upsampling filter).
+    #[default]
+    Libwebp,
+}
+
+impl SharpYuvConfig {
+    /// Default Sharp YUV configuration ([`Self::Libwebp`]).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::Libwebp
+    }
+
+    /// Standard libwebp SharpYUV algorithm.
+    #[inline]
+    #[must_use]
+    pub const fn libwebp() -> Self {
+        Self::Libwebp
+    }
+}
+
 /// How `InternalParams::sharp_yuv` should be applied. Expert-only.
 ///
-/// `Off` / `On` mirror the boolean form; `Custom(_)` lets the caller
-/// pass a tuned `zenyuv::SharpYuvConfig` (e.g., a non-default chroma
-/// downsample matrix). `None` on `InternalParams::sharp_yuv` means the
+/// `Off` / `On` mirror the boolean form; `Custom(_)` accepts an explicit
+/// [`SharpYuvConfig`]. `None` on `InternalParams::sharp_yuv` means the
 /// default `LossyConfig::sharp_yuv` is unchanged.
 #[cfg(feature = "__expert")]
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SharpYuvSetting {
     Off,
     On,
-    Custom(zenyuv::SharpYuvConfig),
+    Custom(SharpYuvConfig),
 }
 
 /// Bundle of advanced encoder tuning knobs. Expert-only.
@@ -277,8 +304,8 @@ pub struct LossyConfig {
     /// Content-aware preset (affects SNS, filter, sharpness). Default: None.
     pub preset: Option<Preset>,
     /// Sharp YUV configuration. `None` = disabled (standard chroma downsampling).
-    /// `Some(config)` = iterative chroma refinement with given parameters.
-    pub sharp_yuv: Option<zenyuv::SharpYuvConfig>,
+    /// `Some(config)` = iterative linear-light chroma refinement.
+    pub sharp_yuv: Option<SharpYuvConfig>,
     /// Spatial noise shaping strength (0-100). None = use preset default.
     pub sns_strength: Option<u8>,
     /// Loop filter strength (0-100). None = use preset default.
@@ -452,30 +479,28 @@ impl LossyConfig {
     }
 
     /// Enable or disable sharp YUV conversion. Expert-only.
-    /// `true` enables with default config, `false` disables.
+    /// `true` enables [`SharpYuvConfig::Libwebp`], `false` disables.
     ///
     /// **Gated behind the `expert` cargo feature** — this setter is for
     /// codec calibration sweeps + the picker training pipeline (no preset
-    /// enables sharp YUV; it is always an explicit opt-in). The default
-    /// config runs the libwebp SharpYUV port; a custom
-    /// [`Self::with_sharp_yuv_config`] selects zenyuv's converter. See
+    /// enables sharp YUV; it is always an explicit opt-in). See
     /// [`LossyConfig::with_internal_params`].
     #[cfg(feature = "__expert")]
     #[must_use]
     pub fn with_sharp_yuv(mut self, enable: bool) -> Self {
         self.sharp_yuv = if enable {
-            Some(zenyuv::SharpYuvConfig::default())
+            Some(SharpYuvConfig::Libwebp)
         } else {
             None
         };
         self
     }
 
-    /// Enable sharp YUV with a custom configuration. Expert-only —
+    /// Enable sharp YUV with an explicit configuration. Expert-only —
     /// see [`LossyConfig::with_internal_params`].
     #[cfg(feature = "__expert")]
     #[must_use]
-    pub fn with_sharp_yuv_config(mut self, config: zenyuv::SharpYuvConfig) -> Self {
+    pub fn with_sharp_yuv_config(mut self, config: SharpYuvConfig) -> Self {
         self.sharp_yuv = Some(config);
         self
     }
@@ -1035,7 +1060,7 @@ impl EncoderConfig {
     pub fn with_sharp_yuv(mut self, enable: bool) -> Self {
         if let Self::Lossy(cfg) = &mut self {
             cfg.sharp_yuv = if enable {
-                Some(zenyuv::SharpYuvConfig::default())
+                Some(SharpYuvConfig::Libwebp)
             } else {
                 None
             };
@@ -1521,14 +1546,6 @@ impl LossyConfig {
             }
         }
 
-        if let Some(cfg) = self.sharp_yuv
-            && (!cfg.convergence_threshold.is_finite() || cfg.convergence_threshold < 0.0)
-        {
-            return Err(ValidationError::SharpYuvConvergenceThresholdInvalid {
-                value: cfg.convergence_threshold,
-            });
-        }
-
         // Cross-param: at most one target mode active. `target_size==0`
         // and `target_psnr==0.0` mean "disabled". When the
         // `target-zensim` cargo feature is enabled, `target_zensim`
@@ -1617,13 +1634,8 @@ impl InternalParams {
                 valid: PARTITION_LIMIT_RANGE,
             });
         }
-        if let Some(SharpYuvSetting::Custom(cfg)) = &self.sharp_yuv
-            && (!cfg.convergence_threshold.is_finite() || cfg.convergence_threshold < 0.0)
-        {
-            return Err(ValidationError::SharpYuvConvergenceThresholdInvalid {
-                value: cfg.convergence_threshold,
-            });
-        }
+        // The `cost_model` and `sharp_yuv` enum variants are well-formed by
+        // construction (Rust's type system guarantees it).
         Ok(())
     }
 }

@@ -7,6 +7,23 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 
 ## [Unreleased]
 
+### Breaking (queued for `0.6.0`)
+
+- **Dropped `zenyuv` dependency in favor of built-in `#[attune]` SIMD `VP8RGBToY`:**
+  - Eliminates `zenyuv` (and duplicate `linear-srgb 0.6.x`) from `zenwebp`'s
+    dependency tree while keeping `imgref` optional.
+  - Adds exact 16-bit `VP8RGBToY` SIMD kernels via `#[attune]` / `attuned!`
+    across x86_64 AVX2 (`v3` `vpmaddwd`, 16 px/iter), aarch64 NEON (`vld3q_u8`
+    + `vmlal_u16`, 16 px/iter), WASM SIMD128 (`i32x4`), and scalar — bringing
+    bit-exact SIMD luma conversion to all methods `m0`–`m6` (previously `m1`–`m6`
+    used a scalar `rgb_to_y` loop) and working in `no_std`.
+  - Upgraded `gamma_chroma` SIMD downsampling from `#[magetypes]` / `incant!`
+    to `#[attune]` / `attuned!`.
+- **Owned `zenwebp::SharpYuvConfig` enum:** Replaced `pub use zenyuv::SharpYuvConfig`
+  with `zenwebp`'s own `#[non_exhaustive]` `SharpYuvConfig` enum (`Libwebp`
+  default) backed by the exact libwebp SharpYUV port, and removed the unused
+  `ValidationError::SharpYuvConvergenceThresholdInvalid` variant.
+
 ### QUEUED BREAKING CHANGES
 
 <!-- Not yet landed. Batch into a future 0.x minor once approved. -->

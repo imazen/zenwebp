@@ -211,8 +211,8 @@ pub use encoder::{InternalParams, SharpYuvSetting};
 #[cfg(feature = "ablation")]
 pub use encoder::{AblationToggles, set_ablation_toggles};
 
-/// Re-export sharp YUV configuration from zenyuv.
-pub use zenyuv::SharpYuvConfig;
+/// Sharp YUV chroma subsampling configuration (lossy VP8).
+pub use encoder::SharpYuvConfig;
 
 /// Cooperative-cancellation types from the [`enough`] crate, re-exported so
 /// callers can reach them as `zenwebp::Stop` / `zenwebp::StopReason` /
