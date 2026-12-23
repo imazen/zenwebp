@@ -153,7 +153,7 @@ whereat::define_at_crate_info!();
 extern crate test;
 
 // Core modules (internal — public API is re-exported at crate root)
-/// Public under `_dev` so `benches/kernel_tiers.rs` can measure the transform
+/// Public under `__dev` so `benches/kernel_tiers.rs` can measure the transform
 /// kernels per-tier. Not public API, not semver-covered.
 #[cfg(feature = "__dev")]
 pub mod common;
@@ -311,7 +311,7 @@ pub mod __expert {
 /// Not part of the public API; do not use in production code.
 #[doc(hidden)]
 pub mod __test_helpers {
-    /// `mode_debug` diagnostic for #71 — see [`crate::decoder::vp8l_transform_dump`].
+    /// `__mode_debug` diagnostic for #71 — see [`crate::decoder::vp8l_transform_dump`].
     #[cfg(feature = "__mode_debug")]
     pub use crate::decoder::vp8l_transform_dump;
 

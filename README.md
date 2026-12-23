@@ -30,7 +30,7 @@ and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
 
 ```toml
 [dependencies]
-zenwebp = "0.5.2"
+zenwebp = "0.6.0"
 ```
 
 ```rust
@@ -543,7 +543,7 @@ All 300 outputs (75 images × 4 presets) verified 100% pixel-exact through
 
 ## Status
 
-**Preview** (`0.5.x`): production-tested for lossy, lossless, alpha, animation,
+**Preview** (`0.6.x`): production-tested for lossy, lossless, alpha, animation,
 and metadata; API is stabilizing toward `1.0` (`cargo semver-checks` gated on
 releases).
 
@@ -559,7 +559,7 @@ releases).
 
 ```toml
 [dependencies]
-zenwebp = { version = "0.5.2", default-features = false }
+zenwebp = { version = "0.6.0", default-features = false }
 ```
 
 Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the

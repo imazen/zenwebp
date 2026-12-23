@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1157 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 943 lines (1191 hidden + 286 excluded-feature)
+# files: zenwebp.txt 1157 lines (supported surface) | zenwebp.features.txt 45 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,pixel-types,std) | zenwebp.internal.txt 955 lines (1191 hidden + 310 excluded-feature)
 
 ## summary
 #

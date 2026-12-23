@@ -7,9 +7,22 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 
 ## [Unreleased]
 
-### Breaking (queued for `0.6.0`)
+### QUEUED BREAKING CHANGES
 
-- **Dropped `zenyuv` dependency in favor of built-in `#[attune]` SIMD `VP8RGBToY`:**
+<!-- Not yet landed. Batch into a future 0.x minor once approved. -->
+- Decide default and semantics for `LossyConfig::exact` (lossy transparent-area cleanup opt-out, #78-A).
+
+## [0.6.0] - 2026-12-23
+
+`zenpixels`-native core API release: drops `zenyuv` in favor of built-in `#[attune]` SIMD
+`VP8RGBToY` and owned `SharpYuvConfig`, moves `zenwebp` core decode/encode APIs onto
+`zenpixels::PixelBuf` / `PixelView` / `PixelViewMut` (with `zenwebp::oneshot` adapting flat
+raw buffers), closes animation/resource-limit honesty gaps (#172), tightens legacy test
+contracts, and streamlines internal features and CI test binaries.
+
+### Breaking Changes & Migration
+
+- **Dropped `zenyuv` dependency in favor of built-in `#[attune]` SIMD `VP8RGBToY` (#170):**
   - Eliminates `zenyuv` (and duplicate `linear-srgb 0.6.x`) from `zenwebp`'s
     dependency tree while keeping `imgref` optional.
   - Adds exact 16-bit `VP8RGBToY` SIMD kernels via `#[attune]` / `attuned!`
@@ -19,11 +32,11 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
     used a scalar `rgb_to_y` loop) and working in `no_std`.
   - Upgraded `gamma_chroma` SIMD downsampling from `#[magetypes]` / `incant!`
     to `#[attune]` / `attuned!`.
-- **Owned `zenwebp::SharpYuvConfig` enum:** Replaced `pub use zenyuv::SharpYuvConfig`
+- **Owned `zenwebp::SharpYuvConfig` enum (#170):** Replaced `pub use zenyuv::SharpYuvConfig`
   with `zenwebp`'s own `#[non_exhaustive]` `SharpYuvConfig` enum (`Libwebp`
   default) backed by the exact libwebp SharpYUV port, and removed the unused
   `ValidationError::SharpYuvConvergenceThresholdInvalid` variant.
-- **`zenpixels`-native core decode & encode API (`oneshot` adapts to raw flat buffers):**
+- **`zenpixels`-native core decode & encode API (`oneshot` adapts to raw flat buffers) (#171):**
   - `DecodeRequest::{decode, decode_rgba, decode_rgb, decode_bgra, decode_bgr, decode_rgba_premultiplied, decode_bgra_premultiplied}`
     and matching `decoder::*` free functions now return `DecodeResult<zenpixels::PixelBuf>`
     tagged with the embedded `ICCP` color space (or `sRGB`), `ColorOrigin`, and
@@ -49,6 +62,41 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
     reconciliation, linear F32 quantized to sRGB8, and automatic ICC
     forwarding/synthesis from `PixelFormat`; explicit `.with_icc_profile(...)`
     overrides verbatim without validation or conversion).
+  - Migration note: tuple callers should switch to `zenwebp::oneshot::decode_rgba`;
+    `finish_rgba_into` is replaced by `finish_into(&mut PixelViewMut<'_>)`
+    (byte-strided `PixelViewMut`, vs pixel-strided `oneshot::decode_*_into`).
+- **Internal feature flags renamed & condensed (`8 → 6`, all `__`-prefixed) (#174):**
+  `_dev` + `_profiling` + `_wasm_profiling` → `__dev = ["std"]`;
+  `mode_debug` → `__mode_debug = ["std"]`;
+  `testable_dispatch` → `__testable_dispatch = []`;
+  `_benchmarks` → `__benchmarks = []`;
+  `_corpus_tests` → `__corpus_tests = []`;
+  `__expert` unchanged. Public features are unaffected (`fast-yuv` remains a
+  deprecated no-op for compatibility).
+
+### Fixed
+
+- **`zencodec` animation cumulative limits, typed `LimitExceeded`, and probe controls (#172, #175):**
+  - Un-gated `categorized_error` in `src/codec/mod.rs` and added shared
+    `wrap_limit_error` / `check_input_size_limit` helpers so all `zencodec` limit
+    refusals preserve typed `LimitExceeded` causes across still, push, pull, and
+    animation paths (no `InvalidParameter` downgrades).
+  - Tracked cumulative pixels and enforced `max_total_pixels` and
+    `max_animation_ms` on both `NativeAnimationFrameDecoder` and
+    `WebpAnimationFrameEncoder`; preserved typed `LimitExceeded::Frames` from
+    `AnimationDecoder::new_with_config`.
+  - Stored `ResourceLimits` on `WebpDecoderConfig::with_limits` and merged with
+    inner `DecodeConfig::limits` via `effective_limits()` so `config.with_limits()`
+    propagates into `decode()` and `probe_header()`.
+  - Enforced pre-cancellation and `max_input_bytes` on `probe()` / `probe_header()`,
+    while allowing header inspection over dimension, pixel, frame, and pixel-buffer
+    memory caps for inspect-then-decide callers (matching `zencodec::ResourceLimits`).
+  - Guarded `do_decode()` with typed `check_memory(min_out)` so lossy fast-path
+    decode cannot bypass `max_memory`.
+- **Encode resource estimate working-set margin (#168):** Added a 2 MiB streaming
+  working-set margin to `peak_memory_bytes_max` in `WebpEncoderConfig::estimate_resources`
+  to cover allocator and cold-run overhead beyond the live-allocation heuristic.
+- **Tighter memory limits, alpha inspection, and single-walk metadata parsing (#171):**
   - Tightened memory-limit checks across `decode()`, `finish()`,
     `decode_yuv420()`, `AnimationDecoder`, and `EncodeRequest`, including
     in-place `RGBA -> RGB` compaction for opaque VP8L, live-output + ICC
@@ -63,14 +111,21 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
   - Fixed single-walk ICC/EXIF parsing on decode (no second demuxer; ICC bytes
     budgeted and validated before mutating caller output buffers; SHORT + LONG
     EXIF orientation reader parity with `zencodec`).
-  - Migration note: tuple callers should switch to `zenwebp::oneshot::decode_rgba`;
-    `finish_rgba_into` is replaced by `finish_into(&mut PixelViewMut<'_>)`
-    (byte-strided `PixelViewMut`, vs pixel-strided `oneshot::decode_*_into`).
 
-### QUEUED BREAKING CHANGES
+### Changed
 
-<!-- Not yet landed. Batch into a future 0.x minor once approved. -->
-- Decide default and semantics for `LossyConfig::exact` (lossy transparent-area cleanup opt-out, #78-A).
+- **Greenfield test contracts & consolidated test binaries (#173, #174):**
+  - Tightened legacy test assertions across 8 test files (exact 0-diff parity vs
+    `libwebp` across all 16 `dither` tests; unconditional veto steps 2–4 in
+    `targeting_and_psy`; typed errors; source frame-0 oracle; explicit layout
+    match; exact Display P3 ICC byte equality).
+  - Consolidated 76 standalone `tests/*.rs` files into 5 multi-module binaries
+    (`tests/{decode,encode,lossless,animation,contracts}/main.rs`), reducing
+    top-level integration test binaries from 90 to 18 (−80%) and deduplicating
+    `tests/support/ssim2.rs` into `tests/encode/main.rs`.
+  - Set `[profile.dev]` and `[profile.test]` to `opt-level = 3` with
+    `debug-assertions = true` (was `opt-level = 2`), cutting `Test (macOS arm64)`
+    CI time from 23m3s to 10m39s (−54%).
 
 ## [0.5.2] - 2026-12-20
 
