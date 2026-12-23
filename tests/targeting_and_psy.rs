@@ -1547,25 +1547,23 @@ fn psy_veto_deferred_laziness_rejection_damped_retry_and_errors() {
         }
     }
 
+    let base_cfg = LossyConfig::new().with_method(5).with_quality(90.0);
+    let base_target = PsyTarget::new(20.0).with_max_passes(1);
+    let rdo_target = base_target.clone().with_spatial_rdo(true);
+
     // 1. Strict laziness: when spatial_rdo is false, veto metric is NEVER warmed or evaluated.
     let m_prim = MapPsnrMetric {
         map_requests: AtomicUsize::new(0),
     };
     let veto_psnr = PsnrMetric::new();
-    let res_off = EncodeRequest::lossy(
-        &LossyConfig::new().with_method(5),
-        &rgb,
-        PixelLayout::Rgb8,
-        w,
-        h,
-    )
-    .encode_to_preparable_metric_with_veto(
-        &m_prim,
-        &PsyTarget::new(34.0).with_tolerance(0.5),
-        &veto_psnr,
-        &PsyVeto::new(0.1),
-    )
-    .unwrap();
+    let res_off = EncodeRequest::lossy(&base_cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .encode_to_preparable_metric_with_veto(
+            &m_prim,
+            &base_target,
+            &veto_psnr,
+            &PsyVeto::new(0.1),
+        )
+        .unwrap();
     assert!(!res_off.spatial_rdo_applied());
     assert!(!res_off.spatial_rdo_vetoed());
     assert_eq!(veto_psnr.warm_calls.load(Ordering::Relaxed), 0);
@@ -1573,27 +1571,18 @@ fn psy_veto_deferred_laziness_rejection_damped_retry_and_errors() {
 
     // 2. Permissive veto accepts spatial RDO (exercises preparable + Direction::Lower score_key).
     let veto_psnr2 = PsnrMetric::new();
-    let res_ok = EncodeRequest::lossy(
-        &LossyConfig::new().with_method(5),
-        &rgb,
-        PixelLayout::Rgb8,
-        w,
-        h,
-    )
-    .encode_to_preparable_metric_with_veto(
-        &m_prim,
-        &PsyTarget::new(34.0)
-            .with_tolerance(0.5)
-            .with_spatial_rdo(true),
-        &veto_psnr2,
-        &PsyVeto::new(5.0).with_score_key("mae"),
-    )
-    .unwrap();
+    let res_ok = EncodeRequest::lossy(&base_cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .encode_to_preparable_metric_with_veto(
+            &m_prim,
+            &rdo_target,
+            &veto_psnr2,
+            &PsyVeto::new(5.0).with_score_key("mae"),
+        )
+        .unwrap();
     assert!(res_ok.target_met());
+    assert!(res_ok.spatial_rdo_applied());
     assert!(!res_ok.spatial_rdo_vetoed());
-    if res_ok.spatial_rdo_applied() {
-        assert_eq!(veto_psnr2.warm_calls.load(Ordering::Relaxed), 1);
-    }
+    assert_eq!(veto_psnr2.warm_calls.load(Ordering::Relaxed), 1);
 
     // 3. Rejecting veto blocks spatial RDO, sets spatial_rdo_vetoed() == true,
     //    and preserves exact baseline bytes (both with and without damped_retry).
@@ -1606,27 +1595,18 @@ fn psy_veto_deferred_laziness_rejection_damped_retry_and_errors() {
         force_regress: true,
         cancel_on_eval: false,
     };
-    let res_vetoed = EncodeRequest::lossy(
-        &LossyConfig::new().with_method(5),
-        &rgb,
-        PixelLayout::Rgb8,
-        w,
-        h,
-    )
-    .encode_to_metric_with_veto(
-        &mut m_prim2,
-        &PsyTarget::new(34.0)
-            .with_tolerance(0.5)
-            .with_spatial_rdo(true),
-        &mut veto_reject,
-        &PsyVeto::new(0.5).with_damped_retry(true),
-    )
-    .unwrap();
-    if veto_reject.eval_calls.load(Ordering::Relaxed) > 0 {
-        assert!(!res_vetoed.spatial_rdo_applied());
-        assert!(res_vetoed.spatial_rdo_vetoed());
-        assert_eq!(res_vetoed.bytes(), res_off.bytes());
-    }
+    let res_vetoed = EncodeRequest::lossy(&base_cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .encode_to_metric_with_veto(
+            &mut m_prim2,
+            &rdo_target,
+            &mut veto_reject,
+            &PsyVeto::new(0.5).with_damped_retry(true),
+        )
+        .unwrap();
+    assert!(veto_reject.eval_calls.load(Ordering::Relaxed) > 0);
+    assert!(!res_vetoed.spatial_rdo_applied());
+    assert!(res_vetoed.spatial_rdo_vetoed());
+    assert_eq!(res_vetoed.bytes(), res_off.bytes());
 
     // 4. Prepared-reference veto entry point + cancellation propagation from veto metric.
     let mut m_prim3 = MapPsnrMetric {
@@ -1638,60 +1618,42 @@ fn psy_veto_deferred_laziness_rejection_damped_retry_and_errors() {
         force_regress: false,
         cancel_on_eval: true,
     };
-    if res_ok.spatial_rdo_applied() {
-        let err = EncodeRequest::lossy(
-            &LossyConfig::new().with_method(5),
-            &rgb,
-            PixelLayout::Rgb8,
-            w,
-            h,
-        )
+    let err = EncodeRequest::lossy(&base_cfg, &rgb, PixelLayout::Rgb8, w, h)
         .encode_to_metric_with_veto(
             &mut m_prim3,
-            &PsyTarget::new(34.0)
-                .with_tolerance(0.5)
-                .with_spatial_rdo(true),
+            &rdo_target,
             &mut veto_cancel,
             &PsyVeto::new(0.5),
         )
         .unwrap_err();
-        assert!(matches!(
-            err.error(),
-            EncodeError::Cancelled(StopReason::Cancelled)
-        ));
+    assert!(matches!(
+        err.error(),
+        EncodeError::Cancelled(StopReason::Cancelled)
+    ));
 
-        // Prepared reference veto entry point works cleanly.
-        let rv = FrameView::from(
-            zenpsy_api::zenpixels::PixelView::from_bytes(
-                &rgb,
-                w,
-                h,
-                &zenpsy_api::zenpixels::formats::RGB8_SRGB,
-            )
-            .unwrap(),
-        );
-        let mut prep_prim = prepare_reference(&m_prim, &rv, EvalOpts::new()).unwrap();
-        let mut prep_veto = prepare_reference(&veto_psnr2, &rv, EvalOpts::new()).unwrap();
-        let res_prep = EncodeRequest::lossy(
-            &LossyConfig::new().with_method(5),
+    // Prepared reference veto entry point works cleanly.
+    let rv = FrameView::from(
+        zenpsy_api::zenpixels::PixelView::from_bytes(
             &rgb,
-            PixelLayout::Rgb8,
             w,
             h,
+            &zenpsy_api::zenpixels::formats::RGB8_SRGB,
         )
+        .unwrap(),
+    );
+    let mut prep_prim = prepare_reference(&m_prim, &rv, EvalOpts::new()).unwrap();
+    let mut prep_veto = prepare_reference(&veto_psnr2, &rv, EvalOpts::new()).unwrap();
+    let res_prep = EncodeRequest::lossy(&base_cfg, &rgb, PixelLayout::Rgb8, w, h)
         .encode_to_prepared_metric_with_veto(
             &mut prep_prim,
-            &PsyTarget::new(34.0)
-                .with_tolerance(0.5)
-                .with_spatial_rdo(true),
+            &rdo_target,
             &mut prep_veto,
             &PsyVeto::new(5.0),
         )
         .unwrap();
-        assert!(res_prep.target_met());
-        assert!(res_prep.spatial_rdo_applied());
-        assert!(!res_prep.spatial_rdo_vetoed());
-    }
+    assert!(res_prep.target_met());
+    assert!(res_prep.spatial_rdo_applied());
+    assert!(!res_prep.spatial_rdo_vetoed());
 }
 
 #[test]

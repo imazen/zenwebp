@@ -52,24 +52,18 @@ fn yuv_decode_refuses_animated_files_like_libwebp() {
 #[test]
 fn pixel_decodes_of_animated_files_return_the_first_frame() {
     let data = animation();
-    let first = AnimationDecoder::new(&data)
-        .unwrap()
-        .next_frame()
-        .unwrap()
-        .unwrap()
-        .data;
-    let rgb: Vec<u8> = first
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|p| [p[0], p[1], p[2]])
+    let first: Vec<u8> = (0..W * H)
+        .flat_map(|p| [(p * 9) as u8, 0, 77, 255])
         .collect();
+    let rgb: Vec<u8> = (0..W * H).flat_map(|p| [(p * 9) as u8, 0, 77]).collect();
 
     let dec_rgba = decoder::decode_rgba(&data).unwrap();
     assert_eq!((dec_rgba.width(), dec_rgba.height()), (W, H));
+    assert_eq!(dec_rgba.format().layout(), zenpixels::SampleLayout::RGBA8);
     assert_eq!(dec_rgba.into_vec::<u8>().unwrap(), first);
     let dec_rgb = decoder::decode_rgb(&data).unwrap();
     assert_eq!((dec_rgb.width(), dec_rgb.height()), (W, H));
+    assert_eq!(dec_rgb.format().layout(), zenpixels::SampleLayout::RGB8);
     assert_eq!(dec_rgb.into_vec::<u8>().unwrap(), rgb);
     let config = DecodeConfig::default();
     let decoded = DecodeRequest::new(&config, &data).decode().unwrap();

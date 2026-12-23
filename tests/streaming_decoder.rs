@@ -108,13 +108,19 @@ fn finish_rgba_into_matches() {
 fn bad_signatures_error() {
     let mut dec = StreamingDecoder::new();
     let err = dec.append(b"XIFF\x00\x00\x00\x00WEBPVP8 ").unwrap_err();
-    let msg = format!("{err:?}");
-    assert!(msg.contains("Riff"), "expected RIFF signature error: {msg}");
+    assert!(
+        matches!(err.error(), zenwebp::DecodeError::RiffSignatureInvalid(_)),
+        "expected RiffSignatureInvalid, got: {:?}",
+        err.error()
+    );
 
     let mut dec = StreamingDecoder::new();
     let err = dec.append(b"RIFF\x00\x00\x00\x00XEBPVP8 ").unwrap_err();
-    let msg = format!("{err:?}");
-    assert!(msg.contains("Webp"), "expected WEBP signature error: {msg}");
+    assert!(
+        matches!(err.error(), zenwebp::DecodeError::WebpSignatureInvalid(_)),
+        "expected WebpSignatureInvalid, got: {:?}",
+        err.error()
+    );
 }
 
 #[test]
@@ -134,11 +140,9 @@ fn premature_finish_errors() {
     assert!(dec.info().is_err());
 }
 
-/// 32-bit wrap gate: a file declaring a near-u32::MAX RIFF size must NOT
-/// report Complete after a handful of bytes. Before the fix,
-/// `riff_size as usize + 8` wrapped to 4 on a 32-bit target, so
-/// `buf.len() >= total` was true immediately. Trivially passes on 64-bit;
-/// gates for real on the i686 and wasm32 CI targets.
+/// Large declared RIFF size (`0xFFFF_FFF4 + 8 = 0xFFFF_FFFC`, still
+/// representable in `u32`) must not report Complete after 112 bytes.
+/// See `riff_payload_plus_header_exceeds_u32` for the `u32`-overflow case.
 #[test]
 fn huge_declared_riff_size_does_not_complete_early() {
     let mut header = Vec::new();

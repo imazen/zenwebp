@@ -45,9 +45,10 @@ fn roundtrip_max_dim(w: u32, h: u32) {
         .iter()
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
-    match pixels.len() {
-        n if n == (w * h * 4) as usize => assert_eq!(pixels, rgba.as_slice()),
-        _ => assert_eq!(pixels, rgb.as_slice()),
+    match buf.format().layout() {
+        zenpixels::SampleLayout::RGBA8 => assert_eq!(pixels, rgba.as_slice()),
+        zenpixels::SampleLayout::RGB8 => assert_eq!(pixels, rgb.as_slice()),
+        other => panic!("unexpected layout {other:?}"),
     }
 
     // Demuxer path: canvas dimensions must report 16384, not 0.

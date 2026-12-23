@@ -185,10 +185,6 @@ fn unsupported_sample_layout_rejected_without_silent_narrowing() {
     let bytes16 = vec![0u8; (w * h * 6) as usize];
     let buf16 = PixelBuf::from_bytes(bytes16, w, h, PixelFormat::RGB16_SRGB).unwrap();
     let res = EncodeRequest::lossy_view(&LossyConfig::new(), buf16.as_view()).encode();
-    assert!(
-        res.is_err(),
-        "RGB16 must be rejected with a typed error, never silently narrowed"
-    );
     assert!(matches!(
         res.unwrap_err().error(),
         zenwebp::EncodeError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
@@ -554,13 +550,10 @@ fn pending_orientation_roundtrips_and_conflicts_fail() {
         .unwrap();
     let err = EncodeRequest::lossless_view(&LosslessConfig::new(), view)
         .with_exif(&exif_180)
-        .encode();
-    assert!(
-        err.is_err(),
-        "conflicting EXIF orientation must be rejected"
-    );
+        .encode()
+        .unwrap_err();
     assert!(matches!(
-        err.unwrap_err().error().category(),
+        err.error().category(),
         ErrorCategory::Request(RequestError::Invalid(_))
     ));
 }
@@ -582,11 +575,19 @@ fn target_zensim_fallback_preserves_display_p3_icc() {
     .unwrap();
     let view = PixelView::from_bytes(&rgb, w, h, &p3_format).unwrap();
     let cfg = LossyConfig::new().with_target_zensim(zenwebp::ZensimTarget::new(80.0));
-    let webp = EncodeRequest::lossy_view(&cfg, view).encode().unwrap();
-    assert!(
-        zenwebp::metadata::icc_profile(&webp).unwrap().is_some(),
-        "Display P3 view must retain synthesized ICC on target_zensim path"
-    );
+    let webp = EncodeRequest::lossy_view(&cfg, view.clone())
+        .encode()
+        .unwrap();
+    let ordinary = EncodeRequest::lossy_view(&LossyConfig::new(), view)
+        .encode()
+        .unwrap();
+    let expected_icc = zenwebp::metadata::icc_profile(&ordinary)
+        .unwrap()
+        .expect("ordinary Display P3 encode must synthesize ICC");
+    let got_icc = zenwebp::metadata::icc_profile(&webp)
+        .unwrap()
+        .expect("Display P3 view must retain synthesized ICC on target_zensim path");
+    assert_eq!(got_icc, expected_icc);
 }
 
 #[test]
