@@ -19,10 +19,10 @@ pub(crate) mod lossless;
 /// them would imply a stability they do not have. `private_interfaces` for the
 /// same reason: the kernels return the crate-private `InternalDecodeError`,
 /// which the bench only `unwrap`s.
-#[cfg(feature = "_dev")]
+#[cfg(feature = "__dev")]
 #[allow(missing_docs, private_interfaces)]
 pub mod lossless_transform;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(feature = "__dev"))]
 mod lossless_transform;
 #[cfg(all(
     target_endian = "little",
@@ -38,9 +38,9 @@ pub(crate) mod yuv;
 mod yuv_fused;
 
 // VP8 lossy decoder (streaming cache→RGB architecture)
-#[cfg(feature = "_dev")]
+#[cfg(feature = "__dev")]
 pub mod vp8v2;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(feature = "__dev"))]
 pub(crate) mod vp8v2;
 
 // Re-export public API
@@ -59,7 +59,7 @@ pub use streaming::{StreamStatus, StreamingDecoder};
 pub use crate::common::types::{ChromaMode, IntraMode, LumaMode};
 
 /// Level-0 (main) image coding parameters of a VP8L stream (#71 diagnostic).
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 #[derive(Debug, Clone, Default)]
 pub struct Vp8lMainImageInfo {
     /// Color cache bits (`None` = no cache).
@@ -85,7 +85,7 @@ pub struct Vp8lMainImageInfo {
 /// image's coding parameters. `kind`: 0 predictor, 1 color, 2
 /// subtract-green, 3 color-indexing; predictor modes are the green byte of
 /// each 4-byte tile entry.
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 #[allow(clippy::type_complexity)]
 pub fn vp8l_transform_dump(
     webp: &[u8],

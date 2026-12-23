@@ -557,10 +557,10 @@ impl<'a> super::Vp8Encoder<'a> {
 
         // UVQDBG: state dump for the first corrected MB, format-comparable to
         // the instrumented libwebp's UVQDBG in ReconstructUV. (#38)
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         let uvqdbg = std::env::var("UVQDBG").is_ok()
             && std::env::var("TARGX").is_ok_and(|v| v == mbx.to_string());
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if uvqdbg {
             eprintln!(
                 "ZUVQ pre DC: {} {} {} {} | {} {} {} {} top_derr={:?} left_derr={:?} q0={} iq0={} bias0={}",
@@ -589,7 +589,7 @@ impl<'a> super::Vp8Encoder<'a> {
             &self.left_derr,
             uv_matrix,
         );
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if uvqdbg {
             eprintln!(
                 "ZUVQ post1 DC: {} {} {} {} | {} {} {} {} u_errs={u_errs:?} v_errs={v_errs:?}",
@@ -656,7 +656,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 &self.left_derr,
                 uv_matrix,
             );
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if uvqdbg {
                 eprintln!(
                     "ZUVQ post2 DC: {} {} {} {} | {} {} {} {} (self top_derr={:?} left_derr={:?})",

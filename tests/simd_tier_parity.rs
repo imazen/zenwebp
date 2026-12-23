@@ -51,7 +51,7 @@ use zenwebp::{
 /// runner ships a newer rustc default that bakes in features we expect to
 /// be runtime-dispatched. That's exactly the regression we want to catch.
 fn policy() -> CompileTimePolicy {
-    if cfg!(feature = "testable_dispatch") {
+    if cfg!(feature = "__testable_dispatch") {
         CompileTimePolicy::Fail
     } else {
         CompileTimePolicy::WarnStderr

@@ -198,3 +198,23 @@ reftest!(
     lossless_indexed_2bit_palette,
     lossless_indexed_4bit_palette
 );
+
+mod anmf_alph_dims_mismatch;
+mod color_profiles;
+mod decode_limits_enforced;
+mod decode_params;
+mod decode_truncation_series;
+mod decoder_vs_libwebp;
+mod dither;
+mod float_input_descriptors;
+mod gray8_input;
+mod libwebp_decode_parity;
+mod orientation;
+mod probe_parity;
+mod rgbx_bgrx_descriptor;
+mod streaming_decoder;
+mod v2_decoder;
+mod vp8l_deep_tree_decode;
+mod vp8l_max_dimensions;
+mod webp_conformance;
+mod zenpixels_packed_api;

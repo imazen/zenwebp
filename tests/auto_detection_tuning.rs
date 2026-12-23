@@ -2,7 +2,7 @@
 //! Auto-detection tuning tests for CID22 and screenshot corpora.
 //! Run with: cargo test --release --features _corpus_tests --test auto_detection_tuning -- --nocapture
 
-#![cfg(feature = "_corpus_tests")]
+#![cfg(feature = "__corpus_tests")]
 
 #[path = "support/ssim2.rs"]
 mod ssim2_metric;

@@ -15,12 +15,12 @@
 //! Used for the 2026-05-30 ARM (aarch64) hot-path profile in
 //! benchmarks/zenwebp_arm_profile_2026-05-30.tsv.
 
-#[cfg(feature = "_profiling")]
+#[cfg(feature = "__dev")]
 use std::hint::black_box;
-#[cfg(feature = "_profiling")]
+#[cfg(feature = "__dev")]
 use zenwebp::{DecodeConfig, DecodeRequest, EncodeRequest, EncoderConfig, PixelLayout};
 
-#[cfg(feature = "_profiling")]
+#[cfg(feature = "__dev")]
 fn load_png(path: &str) -> (Vec<u8>, u32, u32) {
     let file = std::fs::File::open(path).unwrap();
     let decoder = png::Decoder::new(std::io::BufReader::new(file));
@@ -43,7 +43,7 @@ fn load_png(path: &str) -> (Vec<u8>, u32, u32) {
     (rgb, info.width, info.height)
 }
 
-#[cfg(feature = "_profiling")]
+#[cfg(feature = "__dev")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = args
@@ -86,7 +86,7 @@ fn main() {
     }
 }
 
-#[cfg(not(feature = "_profiling"))]
+#[cfg(not(feature = "__dev"))]
 fn main() {
     eprintln!("build with --features _profiling");
 }

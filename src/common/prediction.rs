@@ -1376,7 +1376,7 @@ fn add_residue_and_clear_scalar_inner(
     }
 }
 
-#[cfg(all(test, feature = "_benchmarks"))]
+#[cfg(all(test, feature = "__benchmarks"))]
 mod benches {
     use super::*;
     use test::{Bencher, black_box};
@@ -2077,7 +2077,7 @@ mod tests {
 }
 
 /// Dev-only per-kernel access for `benches/kernel_tiers.rs`. NOT public API.
-#[cfg(feature = "_dev")]
+#[cfg(feature = "__dev")]
 #[doc(hidden)]
 pub mod __bench_kernels {
     /// Add an i16 residue block into a prediction block, dispatched.

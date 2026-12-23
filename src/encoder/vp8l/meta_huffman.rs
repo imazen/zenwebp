@@ -199,7 +199,7 @@ pub fn print_clustering_stats() {
 /// (`dev/libwebp-histo-trace/`). No-op without `mode_debug`.
 #[inline]
 fn zhist_phase(_phase: &str, _size: usize, _extra: core::fmt::Arguments<'_>) {
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     if std::env::var("HISTDBG").is_ok() {
         std::eprintln!("ZHIST phase={_phase} size={_size} {_extra}");
     }
@@ -374,7 +374,7 @@ impl HistoQueue {
             parity,
         ) {
             let cost_diff = cost_combo as i64 - sum_cost;
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if std::env::var("HISTDBG").is_ok() {
                 std::eprintln!(
                     "ZHIST pair idx({idx1},{idx2}) cost1={} cost2={} combo={cost_combo} diff={cost_diff} thresh={cost_threshold}",
@@ -773,7 +773,7 @@ fn entropy_bin_combine_phase(
             cost_thresh_val,
             parity,
         );
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if std::env::var("HISTDBG").is_ok() {
             std::eprintln!(
                 "ZHIST bin idx={i} first={first} bin={bin_id} cost={bit_cost_incoming} thresh={} eval={}",
@@ -797,7 +797,7 @@ fn entropy_bin_combine_phase(
                 };
                 try_combine = non_trivial(ci) && non_trivial(cf);
             }
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if std::env::var("HISTDBG").is_ok() {
                 std::eprintln!(
                     "ZHIST bin-merge idx={i} first={first} try_combine={} failures={}",

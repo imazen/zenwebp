@@ -396,11 +396,11 @@ impl<'a> super::Vp8Encoder<'a> {
                     let zigzag_slot = &mut y1_zigzag[i];
                     // Per-block trellis dump, format-matched to TRELDBG in the
                     // instrumented libwebp's ReconstructIntra16. (#38)
-                    #[cfg(feature = "mode_debug")]
+                    #[cfg(feature = "__mode_debug")]
                     let treldbg = std::env::var("TRELDBG").is_ok()
                         && std::env::var("TARGX").is_ok_and(|v| v == mbx.to_string())
                         && std::env::var("TARGY").is_ok_and(|v| v == mby.to_string());
-                    #[cfg(feature = "mode_debug")]
+                    #[cfg(feature = "__mode_debug")]
                     if treldbg {
                         let dbg_in: &[i16] = &work;
                         eprintln!("TRELI16 n={i} ctx={ctx0} lam={lambda} in={dbg_in:?}");
@@ -416,7 +416,7 @@ impl<'a> super::Vp8Encoder<'a> {
                         ctx0,
                         &segment.psy_config,
                     );
-                    #[cfg(feature = "mode_debug")]
+                    #[cfg(feature = "__mode_debug")]
                     if treldbg {
                         let dbg_out: &[i16] = &zigzag_slot[..];
                         eprintln!("TRELI16 n={i} out={dbg_out:?} nz={}", u8::from(has_nz));

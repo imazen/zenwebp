@@ -11,8 +11,7 @@
 //!
 //! Run with: cargo test --release --test edge_tile_ssim2_comparison -- --nocapture --ignored
 
-#[path = "support/ssim2.rs"]
-mod ssim2_metric;
+use crate::ssim2_metric;
 use std::path::{Path, PathBuf};
 use zenwebp::{EncodeRequest, EncoderConfig, PixelLayout};
 

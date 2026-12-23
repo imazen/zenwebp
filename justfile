@@ -15,7 +15,7 @@ animation-contract-check:
 animation-contract-lint:
     cargo clippy --locked --lib --tests -- -D warnings
 
-# Run clippy with every stable feature (`_benchmarks` needs nightly's
+# Run clippy with every stable feature (`__benchmarks` needs nightly's
 # `feature(test)`, so `--all-features` cannot build on stable).
 clippy:
     #!/usr/bin/env bash
@@ -27,7 +27,7 @@ clippy:
 
 # Cargo supplies the manifest schema, including on Python versions before 3.11.
 stable-features:
-    @cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; f=next(p["features"] for p in json.load(sys.stdin)["packages"] if p["name"]=="zenwebp"); keys=[k for k in f if k not in ("default","_benchmarks")]; assert keys and "analyzer" in keys; print(",".join(keys))'
+    @cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; f=next(p["features"] for p in json.load(sys.stdin)["packages"] if p["name"]=="zenwebp"); keys=[k for k in f if k not in ("default","__benchmarks")]; assert keys and "analyzer" in keys; print(",".join(keys))'
 
 # Format code + regenerate the public-API surface snapshots (docs/public-api/).
 # The snapshot runner lives in the self-contained apidoc/ package, so it is
@@ -38,7 +38,7 @@ fmt:
 
 # Build for WASM target with SIMD128
 wasm-build:
-    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features _wasm_profiling --example profile_wasm
+    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features __dev --example profile_wasm
 
 # Run WASM benchmark with wasmtime (requires wasmtime installed)
 # Usage: just wasm-bench path/to/image.webp [iterations]
@@ -48,24 +48,24 @@ wasm-bench webp_path iterations="100":
 # Run native benchmark for comparison
 # Usage: just native-bench path/to/image.webp [iterations]
 native-bench webp_path iterations="100":
-    cargo run --release --example profile_wasm --features _wasm_profiling -- {{webp_path}} {{iterations}}
+    cargo run --release --example profile_wasm --features __dev -- {{webp_path}} {{iterations}}
 
 # Compare WASM vs native performance
 # Usage: just bench-compare path/to/image.webp [iterations]
 bench-compare webp_path iterations="100":
     @echo "=== Native Performance ==="
-    cargo run --release --example profile_wasm --features _wasm_profiling -- {{webp_path}} {{iterations}}
+    cargo run --release --example profile_wasm --features __dev -- {{webp_path}} {{iterations}}
     @echo ""
     @echo "=== WASM Performance ==="
-    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features _wasm_profiling --example profile_wasm
+    RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 --features __dev --example profile_wasm
     wasmtime run --dir=. --dir=/home --dir=/tmp target/wasm32-wasip1/release/examples/profile_wasm.wasm {{webp_path}} {{iterations}}
 
 # Run profiling benchmarks
 profile-decode webp_path="" iterations="100":
-    cargo run --release --example profile_decode --features _profiling -- {{webp_path}} {{iterations}}
+    cargo run --release --example profile_decode --features __dev -- {{webp_path}} {{iterations}}
 
 profile-encode png_path="" iterations="10":
-    cargo run --release --example profile_encode --features _profiling -- {{png_path}} {{iterations}}
+    cargo run --release --example profile_encode --features __dev -- {{png_path}} {{iterations}}
 
 # Run WASM lib tests via wasmtime, simd128 and scalar (as CI does)
 wasm-test:
@@ -109,7 +109,7 @@ feature-check:
     cargo test --no-default-features
     cargo test --features "std,pixel-types"
     cargo test --features imgref
-    cargo test --features mode_debug
+    cargo test --features __mode_debug
     cargo check --features avx512
 
 # Run all quality checks
@@ -146,7 +146,7 @@ arm-kernel-audit-macos group="":
     group_args=()
     if [[ -n '{{group}}' ]]; then group_args+=("--group={{group}}"); fi
     TMPDIR="$HOME/tmp" CARGO_BUILD_JOBS=4 RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 \
-      nice -n 19 /usr/bin/time -l cargo bench --features _dev --bench kernel_tiers -- "${group_args[@]}" --cpu-policy=unrestricted --format=llm \
+      nice -n 19 /usr/bin/time -l cargo bench --features __dev --bench kernel_tiers -- "${group_args[@]}" --cpu-policy=unrestricted --format=llm \
       2>&1 | tee "$audit_log"
 
 # Wide-corpus decoder parity vs libwebp (benchmarks/decode_parity_*.md).

@@ -210,7 +210,7 @@ fn unknown_length_input_requests_stay_bounded() {
 
 #[test]
 fn header_limits_fail_before_the_body_is_requested() {
-    let data = include_bytes!("images/gallery1/1.webp");
+    let data = include_bytes!("../images/gallery1/1.webp");
     let header = (0..=data.len())
         .find(|&n| D::new().job().probe(&data[..n]).is_ok())
         .unwrap();
@@ -229,7 +229,7 @@ fn header_limits_fail_before_the_body_is_requested() {
 
 #[test]
 fn exact_input_cap_allows_eof_without_early_rows() {
-    let data = include_bytes!("images/regression/tiny.webp");
+    let data = include_bytes!("../images/regression/tiny.webp");
     let mut inc = D::new()
         .job()
         .with_limits(ResourceLimits::none().with_max_input_bytes(data.len() as u64))
@@ -345,7 +345,7 @@ fn assert_other_decode_paths(data: &[u8]) {
 
 #[test]
 fn complete_animation_limits_are_checked_after_early_header() {
-    let data = include_bytes!("images/animated/random_lossless.webp");
+    let data = include_bytes!("../images/animated/random_lossless.webp");
     let count = D::new().job().probe(data).unwrap().frame_count().unwrap();
     assert!(count > 1);
     let mut inc = D::new()

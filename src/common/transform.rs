@@ -2407,7 +2407,7 @@ mod tests_simd {
     }
 }
 
-#[cfg(all(test, feature = "_benchmarks"))]
+#[cfg(all(test, feature = "__benchmarks"))]
 mod benchmarks {
     use super::*;
     use test::Bencher;
@@ -3811,7 +3811,7 @@ mod tests {
 /// single kernel running slower than its own scalar fallback — the failure mode
 /// that turned out to be real in zenquant, zenresize, linear-srgb and iwssim
 /// during the 2026-07 aarch64 sweep.
-#[cfg(feature = "_dev")]
+#[cfg(feature = "__dev")]
 #[doc(hidden)]
 pub mod __bench_kernels {
     /// Inverse DCT, dispatched.

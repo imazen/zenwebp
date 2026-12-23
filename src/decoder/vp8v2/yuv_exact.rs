@@ -88,7 +88,7 @@ fn swizzle_row_inplace(row: &mut [u8], format: OutputFormat) {
 /// - `ubuf`/`vbuf` have `uv_stride * (mbheight * 8 + 1)` bytes
 ///
 /// `output` is resized to `width * height * bpp`.
-#[cfg_attr(not(any(test, feature = "_dev")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "__dev")), allow(dead_code))]
 pub(crate) fn yuv420_to_rgb_exact(
     ybuf: &[u8],
     ubuf: &[u8],
@@ -2657,7 +2657,7 @@ mod tests {
 }
 
 /// Dev-only per-kernel access for `benches/kernel_tiers.rs`. NOT public API.
-#[cfg(feature = "_dev")]
+#[cfg(feature = "__dev")]
 #[doc(hidden)]
 pub mod __bench_kernels {
     /// Exact YUV 4:2:0 -> RGB conversion, dispatched.

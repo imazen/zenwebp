@@ -5,8 +5,7 @@
 //! Measures quality at equal bits-per-pixel for apples-to-apples comparison.
 //! Uses SSIMULACRA2 for perceptual quality measurement (higher = better).
 
-#[path = "support/ssim2.rs"]
-mod ssim2_metric;
+use crate::ssim2_metric;
 use std::path::Path;
 use zenwebp::{EncodeRequest, EncoderConfig, PixelLayout};
 

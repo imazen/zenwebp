@@ -783,7 +783,7 @@ impl<'a> super::Vp8Encoder<'a> {
         Option<alloc::boxed::Box<I16WinnerCarry>>,
     ) {
         // Check for debug mode
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         let debug_i16 = std::env::var("MB_DEBUG")
             .ok()
             .and_then(|s| {
@@ -798,7 +798,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 }
             })
             .is_some_and(|(dx, dy)| dx == mbx && dy == mby);
-        #[cfg(not(feature = "mode_debug"))]
+        #[cfg(not(feature = "__mode_debug"))]
         let _debug_i16 = false;
         let mbw = usize::from(self.macroblock_width);
         let src_width = mbw * 16;
@@ -1085,7 +1085,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 * (i64::from(d_final) + i64::from(sd_final) + i64::from(psy_cost));
             let rd_score = rate + distortion;
 
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if debug_i16 {
                 eprintln!(
                     "  I16 {:?}: H={}, R={}, D={}, SD={}, rate={}, disto={}, score={}",
@@ -1154,7 +1154,7 @@ impl<'a> super::Vp8Encoder<'a> {
             * (i64::from(best_sse) + i64::from(best_spectral_disto) + i64::from(best_psy_cost));
         let final_score = final_rate + final_distortion;
 
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if debug_i16 {
             eprintln!(
                 "  I16 FINAL: mode={:?}, H={}, R={}, D={}, SD={}, lambda_mode={}, tlambda={}, rate={}, disto={}, score={}",
@@ -1457,7 +1457,7 @@ impl<'a> super::Vp8Encoder<'a> {
         Option<alloc::boxed::Box<I4WinnerCarry>>,
     )> {
         // Check for debug mode
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         let debug_i4 = std::env::var("MB_DEBUG")
             .ok()
             .and_then(|s| {
@@ -1472,7 +1472,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 }
             })
             .is_some_and(|(dx, dy)| dx == mbx && dy == mby);
-        #[cfg(not(feature = "mode_debug"))]
+        #[cfg(not(feature = "__mode_debug"))]
         let _debug_i4 = false;
 
         let mbw = usize::from(self.macroblock_width);
@@ -1557,7 +1557,7 @@ impl<'a> super::Vp8Encoder<'a> {
         };
         let mut running_score = i4_penalty;
 
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if debug_i4 {
             eprintln!(
                 "  I4 i4_penalty={}, running_score={}",
@@ -1937,7 +1937,7 @@ impl<'a> super::Vp8Encoder<'a> {
                     lambda_mode,
                 ) as u64;
 
-                #[cfg(feature = "mode_debug")]
+                #[cfg(feature = "__mode_debug")]
                 if debug_i4 {
                     eprintln!(
                         "  I4 blk[{:2}]: ctx={}(t{}+l{}) nz={} mode={:?}, H={}, R={}, D={}, SD={}, block_score={}, running={}",
@@ -1990,7 +1990,7 @@ impl<'a> super::Vp8Encoder<'a> {
         }
 
         // I4 wins! Return the modes and final score
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if debug_i4 {
             eprintln!(
                 "  I4 FINAL: score={}, i16_score={}, margin={}",
@@ -2127,7 +2127,7 @@ impl<'a> super::Vp8Encoder<'a> {
             self.cost_model == crate::encoder::api::CostModel::StrictLibwebpParity;
         let mut best_lib_rank = u8::MAX;
 
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         let debug_uv = std::env::var("MB_DEBUG")
             .ok()
             .and_then(|s| {
@@ -2430,7 +2430,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 i64::from(RD_DISTO_MULT) * (i64::from(sse) + i64::from(uv_spectral_disto));
             let rd_score = rate + distortion;
 
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if debug_uv {
                 eprintln!(
                     "  ZENUV mb({mbx},{mby}) mode_idx={mode_idx} H={} R={} penalty={} sse={} SD={} lambda_uv={} score={rd_score}",
@@ -2473,7 +2473,7 @@ impl<'a> super::Vp8Encoder<'a> {
             }
         }
 
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if debug_uv {
             eprintln!("  ZENUV mb({mbx},{mby}) WIN mode={best_mode:?} score={best_rd_score}");
         }
@@ -2724,7 +2724,7 @@ impl<'a> super::Vp8Encoder<'a> {
 
         // Debug output for specific macroblock (check MB_DEBUG env var)
         // Set MB_DEBUG=x,y to debug mode selection for that macroblock
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         let debug_mb = std::env::var("MB_DEBUG")
             .ok()
             .and_then(|s| {
@@ -2739,12 +2739,12 @@ impl<'a> super::Vp8Encoder<'a> {
                 }
             })
             .is_some_and(|(dx, dy)| dx == mbx && dy == mby);
-        #[cfg(not(feature = "mode_debug"))]
+        #[cfg(not(feature = "__mode_debug"))]
         let debug_mb = false;
 
         #[allow(unused_variables, clippy::needless_bool)]
         let debug_i16_details = if debug_mb {
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             {
                 let segment = self.get_segment_for_mb(mbx, mby);
                 eprintln!("=== MB({},{}) Mode Selection Debug ===", mbx, mby);
@@ -2799,7 +2799,7 @@ impl<'a> super::Vp8Encoder<'a> {
                     #[allow(unused_variables)]
                     Some((modes, i4_score, carry)) => {
                         i4_carry = carry;
-                        #[cfg(feature = "mode_debug")]
+                        #[cfg(feature = "__mode_debug")]
                         if debug_mb {
                             eprintln!("I4: score={} (beats I16)", i4_score);
                             eprintln!("  modes={:?}", modes);
@@ -2811,7 +2811,7 @@ impl<'a> super::Vp8Encoder<'a> {
                         (LumaMode::B, Some(modes))
                     }
                     None => {
-                        #[cfg(feature = "mode_debug")]
+                        #[cfg(feature = "__mode_debug")]
                         if debug_mb {
                             eprintln!("I4: score >= {} (I16 wins)", i16_score);
                             eprintln!("  RESULT: I16 wins");
@@ -2820,7 +2820,7 @@ impl<'a> super::Vp8Encoder<'a> {
                     }
                 }
             } else {
-                #[cfg(feature = "mode_debug")]
+                #[cfg(feature = "__mode_debug")]
                 if debug_mb {
                     eprintln!("I4: skipped (flat DC block)");
                     eprintln!("  RESULT: I16 wins (I4 not tried)");
