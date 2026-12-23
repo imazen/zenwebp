@@ -160,7 +160,7 @@ where
 
 /// Decode WebP data into a pre-allocated pixel buffer.
 ///
-/// The buffer must be at least `width * height` pixels. Returns `(width, height)`.
+/// The buffer must be at least `stride_pixels * height` pixels. Returns `(width, height)`.
 pub fn decode_into<P: DecodePixel>(
     data: &[u8],
     output: &mut [P],

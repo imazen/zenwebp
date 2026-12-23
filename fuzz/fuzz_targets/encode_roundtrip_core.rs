@@ -259,11 +259,11 @@ pub fn run_encode_lossless_roundtrip(input: &[u8]) {
         .as_contiguous_bytes()
         .expect("decoded PixelBuf must be contiguous");
     assert_eq!((ow as usize, oh as usize), (w, h), "dimension mismatch");
-    match decoded.format().bytes_per_pixel() {
-        4 => {
+    match decoded.format().layout() {
+        zenpixels::SampleLayout::RGBA8 => {
             assert_eq!(pixels, rgba.as_slice(), "lossless roundtrip corrupted pixels");
         }
-        3 => {
+        zenpixels::SampleLayout::RGB8 => {
             // Encoder may drop an all-opaque alpha channel; the oracle is
             // then RGB equality + the source really being opaque.
             assert!(
@@ -282,7 +282,7 @@ pub fn run_encode_lossless_roundtrip(input: &[u8]) {
                 "lossless roundtrip corrupted pixels (rgb)"
             );
         }
-        other => panic!("unexpected decode bytes_per_pixel {other}"),
+        other => panic!("unexpected decode layout {other:?}"),
     }
 }
 
@@ -331,8 +331,8 @@ pub fn run_encode_lossy_roundtrip(input: &[u8]) {
         .as_contiguous_bytes()
         .expect("decoded PixelBuf must be contiguous");
     assert_eq!((ow as usize, oh as usize), (w, h), "dimension mismatch");
-    match decoded.format().bytes_per_pixel() {
-        4 => {
+    match decoded.format().layout() {
+        zenpixels::SampleLayout::RGBA8 => {
             // alpha_quality defaults to 100 (lossless alpha): decoded alpha
             // must be bit-exact.
             for (i, (px, src)) in pixels
@@ -348,12 +348,12 @@ pub fn run_encode_lossy_roundtrip(input: &[u8]) {
                 );
             }
         }
-        3 => {
+        zenpixels::SampleLayout::RGB8 => {
             assert!(
                 rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
                 "alpha dropped from a non-opaque image"
             );
         }
-        other => panic!("unexpected decode bytes_per_pixel {other}"),
+        other => panic!("unexpected decode layout {other:?}"),
     }
 }

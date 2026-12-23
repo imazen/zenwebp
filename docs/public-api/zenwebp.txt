@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1158 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 943 lines (1191 hidden + 286 excluded-feature)
+# files: zenwebp.txt 1157 lines (supported surface) | zenwebp.features.txt 55 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,mode_debug,pixel-types,std,testable_dispatch) | zenwebp.internal.txt 943 lines (1191 hidden + 286 excluded-feature)
 
 ## summary
 #
@@ -14,27 +14,27 @@
 #   pub types (struct/enum/trait/alias)        92
 #   pub consts/statics                         86
 #   free functions                             72
-#   inherent methods                          373
-#   struct fields                             277
-#   enum variants                             196
+#   inherent methods                          375
+#   struct fields                             275
+#   enum variants                             195
 #   re-exports                                 20
 #   trait roster entries (type × trait)       319
 #   auto-trait-complete types                  46
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          464
+#   (root)                          466
 #   decoder                          90
 #   detect                           25
 #   encoder                         291
 #   heuristics                       14
 #   metadata                         10
-#   mux                             154
+#   mux                             151
 #   oneshot                          17
 #   pixel                            11
 #   zencodec                         57
 
-## items (1070 lines)
+## items (1069 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -172,6 +172,7 @@ pub fn WebPDecoder<'a>::is_lossy(&self) -> bool
 pub fn WebPDecoder<'a>::loop_count(&self) -> decoder::LoopCount
 pub fn WebPDecoder<'a>::loop_duration(&self) -> u64
 pub fn WebPDecoder<'a>::new(&'a [u8]) -> DecodeResult<Self>
+pub fn WebPDecoder<'a>::new_with_config(&'a [u8], &DecodeConfig) -> DecodeResult<Self>
 pub fn WebPDecoder<'a>::num_frames(&self) -> u32
 pub fn WebPDecoder<'a>::output_buffer_size(&self) -> core::option::Option<usize>
 pub fn WebPDecoder<'a>::read_frame(&mut self, &mut [u8]) -> DecodeResult<u32>
@@ -608,9 +609,6 @@ pub mux::MuxError::DecodeError(DecodeError)
 pub mux::MuxError::EncodeError(EncodeError)
 pub mux::MuxError::FrameDurationTooLarge
 pub mux::MuxError::FrameDurationTooLarge::duration_ms: u32
-pub mux::MuxError::FrameOutOfBounds
-pub mux::MuxError::FrameOutOfBounds::index: u32
-pub mux::MuxError::FrameOutOfBounds::total: u32
 pub mux::MuxError::FrameOutsideCanvas
 pub mux::MuxError::FrameOutsideCanvas::canvas_height: u32
 pub mux::MuxError::FrameOutsideCanvas::canvas_width: u32
@@ -1091,6 +1089,7 @@ pub fn WebPDecoder<'a>::is_lossy(&self) -> bool
 pub fn WebPDecoder<'a>::loop_count(&self) -> decoder::LoopCount
 pub fn WebPDecoder<'a>::loop_duration(&self) -> u64
 pub fn WebPDecoder<'a>::new(&'a [u8]) -> DecodeResult<Self>
+pub fn WebPDecoder<'a>::new_with_config(&'a [u8], &DecodeConfig) -> DecodeResult<Self>
 pub fn WebPDecoder<'a>::num_frames(&self) -> u32
 pub fn WebPDecoder<'a>::output_buffer_size(&self) -> core::option::Option<usize>
 pub fn WebPDecoder<'a>::read_frame(&mut self, &mut [u8]) -> DecodeResult<u32>

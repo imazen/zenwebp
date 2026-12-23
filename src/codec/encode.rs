@@ -14,7 +14,7 @@ use zencodec::{ImageFormat, Metadata, Orientation, ResourceLimits, UnsupportedOp
 use zenpixels::{AlphaMode, PixelFormat, PixelView, SampleLayout, SampleType, SignalRange};
 
 use super::animation_encode::WebpAnimationFrameEncoder;
-use super::color::{encode_buffer_error, resolve_webp_icc};
+use super::color::resolve_webp_icc;
 use super::row_encode::{LossyYuvWriter, WebpRowEncoder};
 use super::{alloc_pref_from_zencodec, native_controls, operating_point};
 use crate::encoder::config::EncoderConfig;
@@ -936,15 +936,21 @@ pub(super) fn can_stream_lossy(inner: &EncoderConfig) -> bool {
 }
 
 /// Map a supported U8 [`PixelFormat`] to `(PixelLayout, force_opaque)`.
+///
+/// Honors [`AlphaMode::Opaque`] on `RGBA8`, `BGRA8`, and `GRAYA8` so borrowed
+/// storage with arbitrary values in the alpha lane encodes as fully opaque
+/// (`A = 255`) rather than leaking stale transparency.
 pub(crate) fn u8_layout_info(desc: &PixelFormat) -> Option<(PixelLayout, bool)> {
+    let alpha_opaque = desc.color().alpha() == AlphaMode::Opaque;
     match desc.layout() {
         SampleLayout::RGB8 => Some((PixelLayout::Rgb8, false)),
-        SampleLayout::RGBA8 => Some((PixelLayout::Rgba8, false)),
-        SampleLayout::BGRA8 => Some((PixelLayout::Bgra8, false)),
+        SampleLayout::BGR8 => Some((PixelLayout::Bgr8, false)),
+        SampleLayout::RGBA8 => Some((PixelLayout::Rgba8, alpha_opaque)),
+        SampleLayout::BGRA8 => Some((PixelLayout::Bgra8, alpha_opaque)),
         SampleLayout::RGBX8 => Some((PixelLayout::Rgba8, true)),
         SampleLayout::BGRX8 => Some((PixelLayout::Bgra8, true)),
         SampleLayout::GRAY8 => Some((PixelLayout::L8, false)),
-        SampleLayout::GRAYA8 => Some((PixelLayout::La8, false)),
+        SampleLayout::GRAYA8 => Some((PixelLayout::La8, alpha_opaque)),
         _ => None,
     }
 }
@@ -1315,6 +1321,7 @@ pub(super) fn supports_still_input(spec: &PixelFormat) -> bool {
             spec.range().unwrap_or(SignalRange::Full) == SignalRange::Full
                 && spec.color().alpha() != AlphaMode::Premultiplied
                 && (spec.layout() == SampleLayout::GRAYA8
+                    || spec.layout() == SampleLayout::BGR8
                     || ENCODE_DESCRIPTORS
                         .iter()
                         .any(|supported| supported.layout() == spec.layout()))
@@ -1350,13 +1357,36 @@ pub(crate) struct EncodedPixels<'a> {
 
 /// Convert a type-erased [`PixelView`] into native WebP encoder input with
 /// arbitrary byte-stride zero-copy for all supported U8 layouts (`RGB8`,
-/// `RGBA8`, `BGRA8`, `RGBX8`, `BGRX8`, `GRAY8`, `GRAYA8`).
+/// `BGR8`, `RGBA8`, `BGRA8`, `RGBX8`, `BGRX8`, `GRAY8`, `GRAYA8`).
 pub(crate) fn pixels_to_webp_input<'a>(
     pixels: &PixelView<'a>,
+) -> Result<EncodedPixels<'a>, At<EncodeError>> {
+    pixels_to_webp_input_with_controls(
+        pixels,
+        crate::decoder::alloc_util::AllocPreference::CodecDefault,
+        None,
+        None,
+    )
+}
+
+/// Like [`pixels_to_webp_input`], but uses fallible allocation under `alloc_pref`
+/// and polls `stop` / `pulse` per row during F32→sRGB8 conversion.
+pub(crate) fn pixels_to_webp_input_with_controls<'a>(
+    pixels: &PixelView<'a>,
+    alloc_pref: crate::decoder::alloc_util::AllocPreference,
+    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> Result<EncodedPixels<'a>, At<EncodeError>> {
     let desc = pixels.format();
     let w = pixels.width();
     let h = pixels.height();
+
+    if let Some(stop) = stop {
+        stop.check().map_err(|r| at!(EncodeError::from(r)))?;
+    }
+    if let Some(pulse) = pulse {
+        pulse.check().map_err(|r| at!(EncodeError::from(r)))?;
+    }
 
     if !supports_still_input(desc) {
         return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
@@ -1372,79 +1402,93 @@ pub(crate) fn pixels_to_webp_input<'a>(
                 force_opaque,
             });
         }
-        let bytes = pixels
-            .to_contiguous_bytes()
-            .map_err(encode_buffer_error)
-            .at()?;
+        let bpp = layout.bytes_per_pixel();
+        let row_bytes = (w as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| at!(EncodeError::InvalidBufferSize("row stride overflow".into())))?;
+        let total = row_bytes.checked_mul(h as usize).ok_or_else(|| {
+            at!(EncodeError::InvalidBufferSize(
+                "pixel buffer size overflow".into()
+            ))
+        })?;
+        let mut flat =
+            crate::decoder::alloc_util::alloc_zeroed(alloc_pref, true, total).map_err(|_| {
+                at!(EncodeError::LimitExceeded(
+                    zencodec::errors::LimitKind::Memory,
+                    alloc::format!("cannot allocate {total} bytes for banded view"),
+                ))
+            })?;
+        for (y, src_row) in pixels.rows().enumerate() {
+            if let Some(stop) = stop {
+                stop.check().map_err(|r| at!(EncodeError::from(r)))?;
+            }
+            if let Some(pulse) = pulse {
+                pulse.check().map_err(|r| at!(EncodeError::from(r)))?;
+            }
+            flat[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+        }
         return Ok(EncodedPixels {
-            bytes,
+            bytes: Cow::Owned(flat),
             layout,
             width: w,
             height: h,
-            stride_bytes: w as usize * layout.bytes_per_pixel(),
+            stride_bytes: row_bytes,
             force_opaque,
         });
     }
 
     let ww = w as usize;
     let hh = h as usize;
-    if *desc == PixelFormat::RGBF32_LINEAR {
-        let mut rgb = alloc::vec![0u8; ww * hh * 3];
-        for y in 0..hh {
-            let floats = as_f32_slice(pixels.row(y as u32));
-            linear_srgb::default::linear_to_srgb_u8_slice(
-                &floats,
-                &mut rgb[y * ww * 3..(y + 1) * ww * 3],
-            );
-        }
-        Ok(EncodedPixels {
-            bytes: Cow::Owned(rgb),
-            layout: PixelLayout::Rgb8,
-            width: w,
-            height: h,
-            stride_bytes: ww * 3,
-            force_opaque: false,
-        })
+    let (layout, channels, is_rgba) = if *desc == PixelFormat::RGBF32_LINEAR {
+        (PixelLayout::Rgb8, 3usize, false)
     } else if *desc == PixelFormat::RGBAF32_LINEAR {
-        let mut rgba = alloc::vec![0u8; ww * hh * 4];
-        for y in 0..hh {
-            let floats = as_f32_slice(pixels.row(y as u32));
-            linear_srgb::default::linear_to_srgb_u8_rgba_slice(
-                &floats,
-                &mut rgba[y * ww * 4..(y + 1) * ww * 4],
-            );
-        }
-        Ok(EncodedPixels {
-            bytes: Cow::Owned(rgba),
-            layout: PixelLayout::Rgba8,
-            width: w,
-            height: h,
-            stride_bytes: ww * 4,
-            force_opaque: false,
-        })
+        (PixelLayout::Rgba8, 4usize, true)
     } else if *desc == PixelFormat::GRAYF32_LINEAR {
-        let mut gray_u8 = alloc::vec![0u8; ww * hh];
-        for y in 0..hh {
-            let floats = as_f32_slice(pixels.row(y as u32));
-            linear_srgb::default::linear_to_srgb_u8_slice(
-                &floats,
-                &mut gray_u8[y * ww..(y + 1) * ww],
-            );
-        }
-        Ok(EncodedPixels {
-            bytes: Cow::Owned(gray_u8),
-            layout: PixelLayout::L8,
-            width: w,
-            height: h,
-            stride_bytes: ww,
-            force_opaque: false,
-        })
+        (PixelLayout::L8, 1usize, false)
     } else {
-        Err(at!(EncodeError::InvalidBufferSize(alloc::format!(
+        return Err(at!(EncodeError::InvalidBufferSize(alloc::format!(
             "unsupported pixel format for WebP encode: {:?}",
             desc
-        ))))
+        ))));
+    };
+    let row_bytes = ww
+        .checked_mul(channels)
+        .ok_or_else(|| at!(EncodeError::InvalidBufferSize("row stride overflow".into())))?;
+    let total = row_bytes.checked_mul(hh).ok_or_else(|| {
+        at!(EncodeError::InvalidBufferSize(
+            "pixel buffer size overflow".into()
+        ))
+    })?;
+    let mut out =
+        crate::decoder::alloc_util::alloc_zeroed(alloc_pref, true, total).map_err(|_| {
+            at!(EncodeError::LimitExceeded(
+                zencodec::errors::LimitKind::Memory,
+                alloc::format!("cannot allocate {total} bytes for F32->sRGB8 conversion"),
+            ))
+        })?;
+    for y in 0..hh {
+        if let Some(stop) = stop {
+            stop.check().map_err(|r| at!(EncodeError::from(r)))?;
+        }
+        if let Some(pulse) = pulse {
+            pulse.check().map_err(|r| at!(EncodeError::from(r)))?;
+        }
+        let floats = as_f32_slice(pixels.row(y as u32));
+        let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+        if is_rgba {
+            linear_srgb::default::linear_to_srgb_u8_rgba_slice(&floats, dst_row);
+        } else {
+            linear_srgb::default::linear_to_srgb_u8_slice(&floats, dst_row);
+        }
     }
+    Ok(EncodedPixels {
+        bytes: Cow::Owned(out),
+        layout,
+        width: w,
+        height: h,
+        stride_bytes: row_bytes,
+        force_opaque: false,
+    })
 }
 
 impl zencodec::encode::Encoder for WebpEncoder {

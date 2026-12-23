@@ -214,7 +214,7 @@ impl WebpCustomParams {
         }
     }
 
-    /// Set an explicit [`SharpYuvSetting`] (including custom `zenyuv::SharpYuvConfig`).
+    /// Set an explicit [`SharpYuvSetting`] (including [`SharpYuvConfig`](crate::SharpYuvConfig)).
     #[cfg(feature = "__expert")]
     #[must_use]
     pub fn with_sharp_yuv_setting(mut self, setting: SharpYuvSetting) -> Self {

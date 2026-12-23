@@ -526,19 +526,87 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// For flat raw byte tuples `(Vec<u8>, u32, u32)`, use [`crate::oneshot`].
     pub fn decode(self) -> DecodeResult<zenpixels::PixelBuf> {
-        let (pixels, w, h, has_alpha) = decode_native_internal(
+        let options = self.config.to_options();
+        let limits = &self.config.limits;
+        let mut decoder = WebPDecoder::new_with_options_and_limits(
             self.data,
-            &self.config.to_options(),
-            &self.config.limits,
+            options,
+            limits.clone(),
             self.stop,
             self.pulse,
         )?;
+        let (w, h) = decoder.dimensions();
+        let mut has_alpha = decoder.has_alpha();
+        let output_size = decoder
+            .output_buffer_size()
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
         let layout = if has_alpha {
             zenpixels::SampleLayout::RGBA8
         } else {
             zenpixels::SampleLayout::RGB8
         };
-        wrap_decoded_pixel_buf(self.data, pixels, w, h, layout, false)
+        // Validate memory budget and ICC color profile *before* allocating or
+        // decoding pixels — single container walk, no second demuxer.
+        limits.check_memory(output_size)?;
+        let (mut spec, origin, orientation) =
+            decoder.decoded_color_and_orientation(layout, false, output_size)?;
+
+        // On static VP8L streams whose header clears `alpha_is_used`, check the
+        // decoded alpha bytes before returning RGB8 so real transparency is not
+        // silently stripped when the hint lies.
+        let mut pixels = if decoder.is_static_lossless() && !has_alpha {
+            let rgba_size = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4));
+            if let Some(rgba_bytes) = rgba_size
+                && limits.check_memory(rgba_bytes).is_ok()
+            {
+                let mut rgba = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, rgba_bytes)
+                    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                decoder
+                    .read_lossless_into(&mut rgba, (w as usize) * 4, emit_rgba_rows)
+                    .at()?;
+                if rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
+                    has_alpha = true;
+                    spec = decoder
+                        .decoded_color_and_orientation(
+                            zenpixels::SampleLayout::RGBA8,
+                            false,
+                            rgba_bytes,
+                        )?
+                        .0;
+                    rgba
+                } else {
+                    let mut rgb =
+                        super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+                            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                    crate::packed_pixels::rgba_to_rgb(&rgba, &mut rgb)
+                        .map_err(|e| at!(garb_err(e)))?;
+                    rgb
+                }
+            } else {
+                let mut rgb = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+                    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                decoder.read_image(&mut rgb).at()?;
+                rgb
+            }
+        } else {
+            let mut out = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            decoder.read_image(&mut out).at()?;
+            out
+        };
+        let _ = &mut pixels;
+        let _ = has_alpha;
+        let buf = zenpixels::PixelBuf::from_bytes(pixels, w, h, spec)
+            .map_err(|e| {
+                e.at()
+                    .at_crate(crate::at_crate_info())
+                    .map_error(|_| DecodeError::InvalidParameter("pixel count mismatch".into()))
+            })?
+            .with_origin(origin)
+            .with_orientation(orientation);
+        Ok(buf)
     }
 
     /// Decode to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8).
@@ -613,10 +681,17 @@ impl<'a> DecodeRequest<'a> {
     /// Supports `RGB8`, `RGBA8`, `BGR8`, and `BGRA8` (including
     /// [`AlphaMode::Premultiplied`](zenpixels::AlphaMode::Premultiplied) for
     /// alpha layouts), both single-slab strided and banded views. Validates
-    /// dimensions against the WebP header before writing any bytes.
+    /// dimensions, alpha-mode compatibility, memory budget, and embedded ICC
+    /// profile **before** writing any bytes to `output`.
+    ///
+    /// Note: if decoding fails later inside the bitstream or due to mid-stream
+    /// cancellation (for example, VP8 decoded before an invalid `ALPH` chunk),
+    /// `output` may contain partial decoded rows.
     ///
     /// Returns the decoded image's authoritative [`zenpixels::PixelFormat`]
     /// (with the embedded `ICCP` profile when present, or sRGB otherwise).
+    /// Note that `output` and its owning buffer retain their prior format/origin
+    /// metadata unless the caller updates them with the returned format.
     pub fn decode_into(
         self,
         output: &mut zenpixels::PixelViewMut<'_>,
@@ -635,44 +710,78 @@ impl<'a> DecodeRequest<'a> {
                 "unsupported output PixelViewMut layout: {layout:?}"
             ))));
         };
-        let premultiplied = matches!(
-            output.format().color().alpha(),
-            zenpixels::AlphaMode::Premultiplied
-        );
-        if premultiplied && !matches!(format, OutputFormat::Rgba | OutputFormat::Bgra) {
-            return Err(at!(DecodeError::InvalidParameter(String::from(
-                "premultiplied alpha requires an alpha output layout (RGBA8 or BGRA8)"
-            ))));
-        }
+        let alpha_mode = output.format().color().alpha();
+        let premultiplied = match alpha_mode {
+            zenpixels::AlphaMode::Premultiplied => {
+                if !matches!(format, OutputFormat::Rgba | OutputFormat::Bgra) {
+                    return Err(at!(DecodeError::InvalidParameter(String::from(
+                        "premultiplied alpha requires an alpha output layout (RGBA8 or BGRA8)"
+                    ))));
+                }
+                true
+            }
+            zenpixels::AlphaMode::Straight | zenpixels::AlphaMode::None => false,
+            zenpixels::AlphaMode::Opaque => false,
+            other => {
+                return Err(at!(DecodeError::InvalidParameter(format!(
+                    "unsupported output alpha mode: {other:?}"
+                ))));
+            }
+        };
         let (dst_w, dst_h) = (output.width(), output.height());
-        let data = self.data;
         let options = self.config.to_options();
         let limits = self.config.limits.clone();
 
+        // Single checked container walk: validate dimensions, alpha-mode
+        // compatibility, memory budget, and ICCP *before* mutating `output`.
+        let mut decoder = WebPDecoder::new_with_options_and_limits(
+            self.data,
+            options,
+            limits.clone(),
+            self.stop,
+            self.pulse,
+        )?;
+        let (w, h) = decoder.dimensions();
+        if (w, h) != (dst_w, dst_h) {
+            return Err(at!(DecodeError::InvalidParameter(format!(
+                "output view dimensions {dst_w}x{dst_h} do not match image dimensions {w}x{h}"
+            ))));
+        }
+        if alpha_mode == zenpixels::AlphaMode::Opaque && decoder.has_alpha() {
+            return Err(at!(DecodeError::InvalidParameter(String::from(
+                "cannot decode alpha image into AlphaMode::Opaque destination"
+            ))));
+        }
+        let bpp = format.bpp();
+        let row_bytes = (w as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        let output_bytes = row_bytes
+            .checked_mul(h as usize)
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        let (spec, _origin, _orientation) =
+            decoder.decoded_color_and_orientation(layout, premultiplied, output_bytes)?;
+
         if let Some((dst, dst_stride)) = output.as_strided_mut() {
-            let (res, w, h) = decode_static_into_or_native(
-                data,
-                &options,
-                &limits,
-                self.stop,
-                self.pulse,
-                dst,
-                StrideSpec::Bytes(dst_stride),
-                Some((dst_w, dst_h)),
-                format,
-                emit_rows_for_format(format),
-            )?;
-            if let StaticDecodeInto::Native {
-                pixels,
-                has_alpha,
-                dst_stride,
-            } = res
-            {
+            let dst_stride = validate_output_byte_stride(dst.len(), w, h, bpp, dst_stride)?;
+            if decoder.is_static_lossless() {
+                decoder.read_lossless_into(dst, dst_stride, emit_rows_for_format(format))?;
+            } else if decoder.is_static_lossy() {
+                decoder.read_lossy_into(dst, dst_stride, format)?;
+            } else {
+                let native_size = decoder
+                    .output_buffer_size()
+                    .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+                limits.check_memory(native_size)?;
+                let mut pixels =
+                    super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
+                        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                decoder.read_image(&mut pixels).at()?;
                 copy_native_to_output(
                     pixels,
                     w,
                     h,
-                    has_alpha,
+                    decoder.has_alpha(),
                     format,
                     limits.alloc_pref,
                     dst,
@@ -680,25 +789,60 @@ impl<'a> DecodeRequest<'a> {
                 )?;
             }
             if premultiplied {
-                premultiply_libwebp_strided(dst, w as usize, h as usize, dst_stride, 3);
+                premultiply_libwebp_strided(
+                    dst, w as usize, h as usize, dst_stride, 3, self.stop, self.pulse,
+                )?;
             }
         } else {
-            let (mut pixels, w, h) = self.decode_format(format)?;
-            if (w, h) != (dst_w, dst_h) {
-                return Err(at!(DecodeError::InvalidParameter(format!(
-                    "output view dimensions {dst_w}x{dst_h} do not match image dimensions {w}x{h}"
-                ))));
+            limits.check_memory(output_bytes)?;
+            let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_bytes)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            if decoder.is_static_lossless() {
+                decoder.read_lossless_into(&mut pixels, row_bytes, emit_rows_for_format(format))?;
+            } else if decoder.is_static_lossy() {
+                decoder.read_lossy_into(&mut pixels, row_bytes, format)?;
+            } else {
+                let native_size = decoder
+                    .output_buffer_size()
+                    .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+                limits.check_memory(native_size)?;
+                let mut native =
+                    super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
+                        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                decoder.read_image(&mut native).at()?;
+                copy_native_to_output(
+                    native,
+                    w,
+                    h,
+                    decoder.has_alpha(),
+                    format,
+                    limits.alloc_pref,
+                    &mut pixels,
+                    row_bytes,
+                )?;
             }
             if premultiplied {
-                premultiply_libwebp(&mut pixels, 3);
+                premultiply_libwebp_strided(
+                    &mut pixels,
+                    w as usize,
+                    h as usize,
+                    row_bytes,
+                    3,
+                    self.stop,
+                    self.pulse,
+                )?;
             }
-            let row_bytes = (w as usize) * format.bpp();
             for (y, dst_row) in output.rows_mut().enumerate() {
+                if let Some(stop) = self.stop {
+                    stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+                }
+                if let Some(pulse) = self.pulse {
+                    pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+                }
                 dst_row.copy_from_slice(&pixels[y * row_bytes..][..row_bytes]);
             }
         }
 
-        let (spec, _origin) = decoded_pixel_format(data, layout, premultiplied)?;
         Ok(spec)
     }
 
@@ -707,7 +851,6 @@ impl<'a> DecodeRequest<'a> {
         format: OutputFormat,
         premultiplied: bool,
     ) -> DecodeResult<zenpixels::PixelBuf> {
-        let data = self.data;
         let layout = match format {
             OutputFormat::Rgb => zenpixels::SampleLayout::RGB8,
             OutputFormat::Rgba => zenpixels::SampleLayout::RGBA8,
@@ -719,17 +862,87 @@ impl<'a> DecodeRequest<'a> {
                 ))));
             }
         };
-        let (mut pixels, w, h) = self.decode_format(format)?;
+        let options = self.config.to_options();
+        let limits = &self.config.limits;
+        let mut decoder = WebPDecoder::new_with_options_and_limits(
+            self.data,
+            options,
+            limits.clone(),
+            self.stop,
+            self.pulse,
+        )?;
+        let (w, h) = decoder.dimensions();
+        let bpp = format.bpp();
+        let output_size = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(bpp))
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        limits.check_memory(output_size)?;
+        let (spec, origin, orientation) =
+            decoder.decoded_color_and_orientation(layout, premultiplied, output_size)?;
+
+        let mut pixels = if decoder.is_static_lossless() || decoder.is_static_lossy() {
+            let mut out = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            let stride = (w as usize) * bpp;
+            if decoder.is_static_lossless() {
+                decoder
+                    .read_lossless_into(&mut out, stride, emit_rows_for_format(format))
+                    .at()?;
+            } else {
+                decoder.read_lossy_into(&mut out, stride, format).at()?;
+            }
+            out
+        } else {
+            let native_size = decoder
+                .output_buffer_size()
+                .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+            limits.check_memory(native_size)?;
+            let mut native = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            decoder.read_image(&mut native).at()?;
+            let mut out = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+            copy_native_to_output(
+                native,
+                w,
+                h,
+                decoder.has_alpha(),
+                format,
+                limits.alloc_pref,
+                &mut out,
+                (w as usize) * bpp,
+            )?;
+            out
+        };
         if premultiplied {
-            premultiply_libwebp(&mut pixels, 3);
+            premultiply_libwebp_strided(
+                &mut pixels,
+                w as usize,
+                h as usize,
+                (w as usize) * bpp,
+                3,
+                self.stop,
+                self.pulse,
+            )?;
         }
-        wrap_decoded_pixel_buf(data, pixels, w, h, layout, premultiplied)
+        let buf = zenpixels::PixelBuf::from_bytes(pixels, w, h, spec)
+            .map_err(|e| {
+                e.at()
+                    .at_crate(crate::at_crate_info())
+                    .map_error(|_| DecodeError::InvalidParameter("pixel count mismatch".into()))
+            })?
+            .with_origin(origin)
+            .with_orientation(orientation);
+        Ok(buf)
     }
 
     /// Decode directly into a caller-supplied raw slice with pixel stride.
     ///
     /// Used by `crate::oneshot::decode_*_into` so raw-buffer adaptation lives
     /// only in the `oneshot` layer with zero double-parse or extra allocation.
+    /// Validates embedded ICC profile compatibility *before* writing any bytes
+    /// (matching the core `decoder::*` / `oneshot::decode_*` policy).
     pub(crate) fn decode_into_raw_pixels(
         self,
         output: &mut [u8],
@@ -737,35 +950,55 @@ impl<'a> DecodeRequest<'a> {
         format: OutputFormat,
     ) -> DecodeResult<(u32, u32)> {
         let options = self.config.to_options();
-        let (res, w, h) = decode_static_into_or_native(
+        let limits = &self.config.limits;
+        let mut decoder = WebPDecoder::new_with_options_and_limits(
             self.data,
-            &options,
-            &self.config.limits,
+            options,
+            limits.clone(),
             self.stop,
             self.pulse,
-            output,
-            StrideSpec::Pixels(Some(stride_pixels)),
-            None,
-            format,
-            emit_rows_for_format(format),
         )?;
-        if let StaticDecodeInto::Native {
-            pixels,
-            has_alpha,
-            dst_stride,
-        } = res
-        {
-            copy_native_to_output(
-                pixels,
-                w,
-                h,
-                has_alpha,
-                format,
-                self.config.limits.alloc_pref,
-                output,
-                dst_stride,
-            )?;
+        let (w, h) = decoder.dimensions();
+        let bpp = format.bpp();
+        let dst_stride = validate_output_stride(output.len(), w, h, bpp, Some(stride_pixels))?;
+        let layout = match format {
+            OutputFormat::Rgb => zenpixels::SampleLayout::RGB8,
+            OutputFormat::Rgba | OutputFormat::Argb => zenpixels::SampleLayout::RGBA8,
+            OutputFormat::Bgr => zenpixels::SampleLayout::BGR8,
+            OutputFormat::Bgra => zenpixels::SampleLayout::BGRA8,
+        };
+        let output_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(bpp))
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        let _ = decoder.decoded_color_and_orientation(layout, false, output_bytes)?;
+
+        if decoder.is_static_lossless() || decoder.is_static_lossy() {
+            if decoder.is_static_lossless() {
+                decoder.read_lossless_into(output, dst_stride, emit_rows_for_format(format))?;
+            } else {
+                decoder.read_lossy_into(output, dst_stride, format)?;
+            }
+            return Ok((w, h));
         }
+
+        let native_size = decoder
+            .output_buffer_size()
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        limits.check_memory(native_size)?;
+        let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        decoder.read_image(&mut pixels).at()?;
+        copy_native_to_output(
+            pixels,
+            w,
+            h,
+            decoder.has_alpha(),
+            format,
+            limits.alloc_pref,
+            output,
+            dst_stride,
+        )?;
         Ok((w, h))
     }
 
@@ -838,10 +1071,10 @@ impl<'a> DecodeRequest<'a> {
 
     /// Decode directly into a caller buffer with an arbitrary byte row stride.
     ///
-    /// Unlike [`stride`](Self::stride) (which counts whole pixels), `dst_stride_bytes`
-    /// may be any byte stride `>= width * format.bpp()`, including non-pixel-aligned
-    /// SIMD strides used by `zenpixels::PixelSliceMut`. Only the visible bytes of each
-    /// row (`row * dst_stride_bytes..row * dst_stride_bytes + width * bpp`) are written;
+    /// `dst_stride_bytes` may be any byte stride `>= width * format.bpp()`,
+    /// including non-pixel-aligned SIMD strides used by `zenpixels::PixelViewMut`.
+    /// Only the visible bytes of each row
+    /// (`row * dst_stride_bytes..row * dst_stride_bytes + width * bpp`) are written;
     /// trailing padding after the last row is not required.
     #[allow(dead_code)]
     pub(crate) fn decode_into_bytes(
@@ -888,13 +1121,16 @@ impl<'a> DecodeRequest<'a> {
         ImageInfo::from_webp(self.data)
     }
 
-    /// Decode to YUV 4:2:0 planes (lossy only).
+    /// Decode to YUV 4:2:0 planes.
     ///
-    /// Honors the request's [`Limits`](super::limits::Limits) (dimension /
-    /// pixel / memory caps and the allocation policy); this used to discard
-    /// the request config entirely (#78-B).
+    /// For lossy VP8 images, returns native YUV planes without upsampling. For
+    /// lossless VP8L images, decodes to RGB and converts with libwebp's exact
+    /// RGB→YUV import. Animated files are refused.
+    ///
+    /// Honors the request's [`Limits`](super::limits::Limits), `stop`, and
+    /// `pulse` controls (#78-B).
     pub fn decode_yuv420(self) -> DecodeResult<YuvPlanes> {
-        decode_yuv420_with_config(self.data, self.config, self.stop)
+        decode_yuv420_with_config(self.data, self.config, self.stop, self.pulse)
     }
 
     /// Decode lossy VP8 to RGB.
@@ -1132,10 +1368,83 @@ impl<'a> WebPDecoder<'a> {
         Self::new_with_options(data, WebPDecodeOptions::default())
     }
 
+    /// Create a new `WebPDecoder` with caller-supplied [`DecodeConfig`] so
+    /// [`Limits`](super::limits::Limits) (dimensions, pixels, frames, file size,
+    /// memory) are enforced **during** header parsing rather than only after
+    /// admission.
+    pub fn new_with_config(data: &'a [u8], config: &DecodeConfig) -> DecodeResult<Self> {
+        Self::new_with_options_and_limits(
+            data,
+            config.to_options(),
+            config.limits.clone(),
+            None,
+            None,
+        )
+    }
+
+    /// Resolve the authoritative [`zenpixels::PixelFormat`], [`zenpixels::ColorOrigin`],
+    /// and pending EXIF [`zenpixels::Orientation`] directly from this decoder's
+    /// already-walked chunk table (no second demuxer, zero extra `Vec` copies).
+    ///
+    /// Budgets `output_bytes + icc.len()` against `self.limits` before copying
+    /// the ICC profile into an `Arc<[u8]>`, and polls `stop`/`pulse`.
+    fn decoded_color_and_orientation(
+        &self,
+        layout: zenpixels::SampleLayout,
+        premultiplied: bool,
+        output_bytes: usize,
+    ) -> DecodeResult<(
+        zenpixels::PixelFormat,
+        zenpixels::ColorOrigin,
+        zenpixels::Orientation,
+    )> {
+        if let Some(stop) = self.stop {
+            stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+        }
+        if let Some(pulse) = self.pulse {
+            pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+        }
+        let mut source_color = zencodec::SourceColor::default().with_channel_count(3);
+        if let Some(range) = self.chunks.get(&WebPRiffChunk::ICCP) {
+            let icc_slice = self.chunk_slice(range)?;
+            let total = output_bytes.saturating_add(icc_slice.len());
+            self.limits.check_memory(total)?;
+            let icc_arc: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(icc_slice);
+            source_color = source_color
+                .with_icc_profile(icc_arc)
+                .with_color_authority(zencodec::color::ColorAuthority::Icc);
+        }
+        let mut spec =
+            zencodec::helpers::pixel_format_for_decoded_pixels(layout, &source_color, None)
+                .map_err(|e| {
+                    e.at()
+                        .at_crate(crate::at_crate_info())
+                        .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
+                })?;
+        if premultiplied {
+            spec = spec
+                .with_alpha(zenpixels::AlphaMode::Premultiplied)
+                .map_err(|e| {
+                    e.at()
+                        .at_crate(crate::at_crate_info())
+                        .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
+                })?;
+        }
+        let orientation = self
+            .chunks
+            .get(&WebPRiffChunk::EXIF)
+            .and_then(|r| self.chunk_slice(r).ok())
+            .and_then(crate::exif_orientation::parse_orientation)
+            .and_then(zenpixels::Orientation::from_exif)
+            .unwrap_or(zenpixels::Orientation::Identity);
+        Ok((spec, source_color.color_origin(), orientation))
+    }
+
     /// Get image information without decoding the full image.
     ///
-    /// Returns metadata that was parsed during construction. This is a zero-cost
-    /// operation that doesn't re-parse or decode any data.
+    /// Copies any embedded ICCP, EXIF, and XMP chunks out of the container
+    /// (bounded by [`set_memory_limit`](Self::set_memory_limit)) without
+    /// re-walking the chunk list or decoding pixels.
     ///
     /// # Example
     ///
@@ -2287,6 +2596,7 @@ pub(crate) fn read_chunk_header(
 
 /// Decode WebP data to its native pixel format (RGB or RGBA).
 /// Returns (pixels, width, height, has_alpha).
+#[allow(dead_code)]
 fn decode_native_internal(
     data: &[u8],
     options: &WebPDecodeOptions,
@@ -2308,6 +2618,7 @@ fn decode_native_internal(
     let output_size = decoder
         .output_buffer_size()
         .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+    limits.check_memory(output_size)?;
     // Final decoded output buffer sized from the decoded header dimensions →
     // fallible by default (graceful OOM on a malicious header).
     let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
@@ -2328,6 +2639,7 @@ fn refuse_animation(decoder: &WebPDecoder<'_>) -> DecodeResult<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 enum StrideSpec {
     /// Whole-pixel stride (`None` = packed `width`); requires `stride * h` bytes.
     Pixels(Option<u32>),
@@ -2663,56 +2975,12 @@ fn copy_native_to_output(
 }
 
 /// Resolve the authoritative [`zenpixels::PixelFormat`] and [`zenpixels::ColorOrigin`]
-/// for a decoded WebP image.
-fn decoded_pixel_format(
-    data: &[u8],
-    layout: zenpixels::SampleLayout,
-    premultiplied: bool,
-) -> DecodeResult<(zenpixels::PixelFormat, zenpixels::ColorOrigin)> {
-    let mut source_color = zencodec::SourceColor::default().with_channel_count(3);
-    if let Ok(Some(icc)) = crate::metadata::icc_profile(data) {
-        source_color = source_color
-            .with_icc_profile(icc)
-            .with_color_authority(zencodec::color::ColorAuthority::Icc);
-    }
-    let mut spec = zencodec::helpers::pixel_format_for_decoded_pixels(layout, &source_color, None)
-        .map_err(|e| {
-            e.at()
-                .at_crate(crate::at_crate_info())
-                .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
-        })?;
-    if premultiplied {
-        spec = spec
-            .with_alpha(zenpixels::AlphaMode::Premultiplied)
-            .map_err(|e| {
-                e.at()
-                    .at_crate(crate::at_crate_info())
-                    .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
-            })?;
-    }
-    Ok((spec, source_color.color_origin()))
-}
-
-/// Wrap tightly packed decoded bytes into a [`zenpixels::PixelBuf`] tagged with
-/// the image's authoritative color space and origin (zero-copy for `U8`).
-fn wrap_decoded_pixel_buf(
-    data: &[u8],
-    pixels: Vec<u8>,
-    w: u32,
-    h: u32,
-    layout: zenpixels::SampleLayout,
-    premultiplied: bool,
-) -> DecodeResult<zenpixels::PixelBuf> {
-    let (spec, origin) = decoded_pixel_format(data, layout, premultiplied)?;
-    let buf = zenpixels::PixelBuf::from_bytes(pixels, w, h, spec)
-        .map_err(|e| {
-            e.at()
-                .at_crate(crate::at_crate_info())
-                .map_error(|_| DecodeError::InvalidParameter("pixel count mismatch".into()))
-        })?
-        .with_origin(origin);
-    Ok(buf)
-}
+/// for a decoded WebP image (delegating to [`WebPDecoder::decoded_color_and_orientation`]).
+///
+/// Unused helper kept only if internal tests need it; prefer
+/// [`WebPDecoder::decoded_color_and_orientation`] on an already-constructed decoder.
+#[allow(dead_code)]
+fn _unused_color_marker() {}
 
 // ============================================================================
 // Core zenpixels-native free decode functions
@@ -3014,7 +3282,7 @@ pub fn decode_bgr(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
 /// [`YuvPlanes`] containing separate Y, U, and V buffers.
 #[track_caller]
 pub fn decode_yuv420(data: &[u8]) -> DecodeResult<YuvPlanes> {
-    decode_yuv420_with_config(data, &DecodeConfig::default(), None)
+    decode_yuv420_with_config(data, &DecodeConfig::default(), None, None)
 }
 
 /// [`decode_yuv420`] under a caller-supplied [`DecodeConfig`]: the config's
@@ -3025,26 +3293,47 @@ fn decode_yuv420_with_config(
     data: &[u8],
     config: &DecodeConfig,
     stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
 ) -> DecodeResult<YuvPlanes> {
     let decoder = WebPDecoder::new_with_options_and_limits(
         data,
         config.to_options(),
         config.limits.clone(),
         stop,
-        None,
+        pulse,
     )?;
     let alloc_pref = config.limits.alloc_pref;
     refuse_animation(&decoder)?;
+    let (expected_w, expected_h) = decoder.dimensions();
 
     if decoder.is_lossy() {
         // For lossy images, extract the native YUV planes from the VP8 frame
         if let Some(range) = decoder.chunks.get(&WebPRiffChunk::VP8) {
+            let mb_w = (expected_w as usize).div_ceil(16);
+            let mb_h = (expected_h as usize).div_ceil(16);
+            let padded_luma = (mb_w * 16).saturating_mul(mb_h * 16);
+            let padded_chroma = (mb_w * 8).saturating_mul(mb_h * 8);
+            let padded_total = padded_luma.saturating_add(padded_chroma.saturating_mul(2));
+            config.limits.check_memory(padded_total)?;
+            if let Some(stop) = stop {
+                stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+            }
+            if let Some(pulse) = pulse {
+                pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+            }
             let data_slice = decoder.chunk_slice(range)?;
             let mut ctx = super::vp8v2::DecoderContext::new();
             let mut frame = ctx.decode_to_frame_with_stop(data_slice, stop)?;
-
             let w = u32::from(frame.width);
             let h = u32::from(frame.height);
+            if (w, h) != (expected_w, expected_h) {
+                return Err(at!(DecodeError::InvalidParameter(format!(
+                    "VP8 frame dimensions {w}x{h} do not match container dimensions {expected_w}x{expected_h}"
+                ))));
+            }
+            if let Some(pulse) = pulse {
+                pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+            }
             let uv_w = w.div_ceil(2);
             let uv_h = h.div_ceil(2);
 
@@ -3116,7 +3405,14 @@ fn decode_yuv420_with_config(
     // after 1.6.0): exact Y, YUV_FIX+2 gamma chroma, alpha ignored (no
     // alpha-weighted chroma). Byte-exact with libwebp main on 897 lossless
     // files, alpha included; 1.6.0 used an older conversion.
-    let (rgb, w, h) = DecodeRequest::new(config, data).decode_format(OutputFormat::Rgb)?;
+    let mut req = DecodeRequest::new(config, data);
+    if let Some(s) = stop {
+        req = req.stop(s);
+    }
+    if let Some(p) = pulse {
+        req = req.pulse(p);
+    }
+    let (rgb, w, h) = req.decode_format(OutputFormat::Rgb)?;
     let (mut y_bytes, mut u_bytes, mut v_bytes) = super::yuv::convert_image_yuv_fast(
         &rgb,
         crate::encoder::PixelLayout::Rgb8,
@@ -3196,18 +3492,27 @@ pub(crate) fn premultiply_libwebp(pixels: &mut [u8], alpha: usize) {
 }
 
 /// Premultiply active `width` 4-byte pixels per row in a strided buffer without
-/// touching padding bytes.
+/// touching padding bytes, polling cancellation tokens per row.
 fn premultiply_libwebp_strided(
     pixels: &mut [u8],
     width: usize,
     height: usize,
     stride_bytes: usize,
     alpha: usize,
-) {
+    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> DecodeResult<()> {
     let row_bytes = width * 4;
     for y in 0..height {
+        if let Some(stop) = stop {
+            stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+        }
+        if let Some(pulse) = pulse {
+            pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+        }
         premultiply_libwebp(&mut pixels[y * stride_bytes..][..row_bytes], alpha);
     }
+    Ok(())
 }
 
 /// Decode WebP data to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8)

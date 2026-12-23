@@ -16,7 +16,7 @@
 //!
 //! # Features
 //!
-//! - `std` (default): Enables `encode_to_writer()`. Everything else works without it.
+//! - `std` (default): Enables [`EncodeRequest::encode_to`]. Everything else works without it.
 //! - `pixel-types`: Type-safe pixel formats via the `rgb` crate.
 //!
 //! # no_std Support
@@ -45,13 +45,19 @@
 //!
 //! # Decoding
 //!
-//! Use the [`oneshot`] convenience functions:
+//! Use [`decoder::decode`] for color-managed decoding into a [`zenpixels::PixelBuf`]
+//! (preserving native `RGB8`/`RGBA8`, embedded `ICCP` profiles, `ColorOrigin`,
+//! and pending EXIF orientation):
 //!
 //! ```rust,no_run
 //! let webp_data: &[u8] = &[]; // your WebP data
-//! let (pixels, width, height) = zenwebp::oneshot::decode_rgba(webp_data)?;
+//! let pixels = zenwebp::decoder::decode(webp_data)?;
+//! println!("{}x{} ({:?})", pixels.width(), pixels.height(), pixels.format());
 //! # Ok::<(), whereat::At<zenwebp::DecodeError>>(())
 //! ```
+//!
+//! For flat raw byte tuples `(Vec<u8>, width, height)` (without color-space
+//! metadata), use the [`oneshot`] adapter module (`oneshot::decode_rgba`, etc.).
 //!
 //! Or [`WebPDecoder`] for two-phase decoding (inspect headers before allocating):
 //!
@@ -199,10 +205,10 @@ pub use encoder::{
 
 /// Advanced encoder tuning knobs surface (`partition_limit`,
 /// `multi_pass_stats`, `smooth_segment_map`, `sharp_yuv`,
-/// `cost_model`). Gated behind the `expert` cargo feature; default
+/// `cost_model`). Gated behind the `__expert` cargo feature; default
 /// codec consumers don't see these. Used by the picker training
 /// pipeline + codec calibration sweeps. Build with
-/// `--features expert` to opt in.
+/// `--features __expert` to opt in.
 #[cfg(feature = "__expert")]
 pub use encoder::{InternalParams, SharpYuvSetting};
 
@@ -324,7 +330,7 @@ pub mod __test_helpers {
         crate::decoder::yuv::convert_image_yuv::<3>(image_data, width, height, stride)
     }
 
-    /// Fast RGB->YUV420 conversion (zenyuv SIMD Y + gamma-corrected scalar chroma).
+    /// Fast RGB->YUV420 conversion (built-in `#[attune]` SIMD Y + gamma-corrected chroma).
     ///
     /// `libwebp_exact` selects the chroma precision: `false` is zenwebp's tuned
     /// byte-rounded default; `true` is libwebp's YUV_FIX+2 precision (byte-exact

@@ -18,7 +18,7 @@ pub(super) fn decode_color_error(error: At<zenpixels::ColorError>) -> At<DecodeE
 }
 
 #[track_caller]
-pub(super) fn decode_buffer_error(error: At<zenpixels::BufferError>) -> At<DecodeError> {
+pub(crate) fn decode_buffer_error(error: At<zenpixels::BufferError>) -> At<DecodeError> {
     error
         .at()
         .at_crate(crate::at_crate_info())
@@ -35,6 +35,7 @@ pub(super) fn active_icc(color: &ColorSpace) -> Option<&Arc<[u8]>> {
     }
 }
 
+#[allow(dead_code)]
 #[track_caller]
 pub(super) fn encode_buffer_error(error: At<zenpixels::BufferError>) -> At<EncodeError> {
     error

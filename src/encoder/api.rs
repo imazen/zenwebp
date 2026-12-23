@@ -985,6 +985,65 @@ impl<'a> ConfigKind<'a> {
             Self::Enum(cfg) => cfg.get_limits(),
         }
     }
+
+    /// Materialize an [`config::EncoderConfig`] for heuristic peak-memory estimation.
+    fn to_encoder_config(&self) -> config::EncoderConfig {
+        match self {
+            Self::Lossy(cfg) => config::EncoderConfig::Lossy((*cfg).clone()),
+            Self::Lossless(cfg) => config::EncoderConfig::Lossless((*cfg).clone()),
+            Self::Enum(cfg) => (*cfg).clone(),
+        }
+    }
+
+    /// Check estimated peak working set + input bytes against `Limits::max_memory`
+    /// without truncating on 32-bit targets.
+    fn check_memory_budget(&self, width: u32, height: u32, bpp: u8) -> EncodeResult<()> {
+        let input_bytes = u64::from(width) * u64::from(height) * u64::from(bpp);
+        let est = crate::heuristics::estimate_encode(width, height, bpp, &self.to_encoder_config());
+        let total = est.peak_memory_bytes.saturating_add(input_bytes);
+        if let Some(max) = self.get_limits().max_memory
+            && total > max
+        {
+            return Err(at!(EncodeError::InvalidBufferSize(format!(
+                "estimated memory {total} bytes exceeds limit {max} bytes"
+            ))));
+        }
+        Ok(())
+    }
+}
+
+/// Reconcile a [`zenpixels::PixelView`]'s pending orientation against optional
+/// caller-supplied EXIF bytes.
+///
+/// - `Identity`: keep `explicit_exif` verbatim.
+/// - Non-`Identity` with no EXIF orientation tag: serialize it via
+///   `zenmeta::exif::upsert_orientation` (same path as `zencodec`).
+/// - Non-`Identity` matching EXIF orientation tag: keep `explicit_exif` verbatim.
+/// - Non-`Identity` conflicting with an explicit EXIF orientation tag: return a
+///   typed error rather than silently rotating or clobbering user metadata.
+fn reconcile_view_exif<'a>(
+    explicit_exif: Option<&'a [u8]>,
+    orientation: zenpixels::Orientation,
+) -> EncodeResult<Option<alloc::borrow::Cow<'a, [u8]>>> {
+    if orientation == zenpixels::Orientation::Identity {
+        return Ok(explicit_exif.map(alloc::borrow::Cow::Borrowed));
+    }
+    let tagged = explicit_exif.and_then(zencodec::helpers::parse_exif_orientation);
+    if let Some(existing) = tagged {
+        if existing == orientation {
+            return Ok(explicit_exif.map(alloc::borrow::Cow::Borrowed));
+        }
+        return Err(at!(EncodeError::InvalidBufferSize(format!(
+            "PixelView orientation {orientation:?} conflicts with explicit EXIF orientation {existing:?}"
+        ))));
+    }
+    match zenmeta::exif::upsert_orientation(explicit_exif, orientation) {
+        Ok(Some(cow)) => Ok(Some(cow)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(at!(EncodeError::InvalidBufferSize(format!(
+            "cannot serialize EXIF orientation {orientation:?}: {e}"
+        )))),
+    }
 }
 
 /// Stride specification for packed pixel buffers.
@@ -1183,7 +1242,11 @@ impl<'a> EncodeRequest<'a> {
     /// Create a lossless encoding request from a [`zenpixels::PixelView`].
     ///
     /// Accepts the same formats and applies the same automatic color-space ICC
-    /// forwarding as [`Self::lossy_view`].
+    /// forwarding and pending-orientation handling as [`Self::lossy_view`].
+    ///
+    /// Note: linear `F32` views (`RGBF32_LINEAR`, `RGBAF32_LINEAR`,
+    /// `GRAYF32_LINEAR`) are converted to quantized 8-bit sRGB before VP8L
+    /// encoding because WebP stores 8-bit integer samples.
     #[must_use]
     pub fn lossless_view(
         config: &'a config::LosslessConfig,
@@ -1330,7 +1393,12 @@ impl<'a> EncodeRequest<'a> {
         self
     }
 
-    /// Set row stride in pixels. Must be >= `width`.
+    /// Set row stride in pixels for packed slice inputs (`lossy`, `lossless`,
+    /// `new`). Must be >= `width`.
+    ///
+    /// Ignored for [`PixelView`](zenpixels::PixelView) and
+    /// [`PlanarView`](zenpixels::PlanarView) requests, which carry their own
+    /// row strides.
     #[must_use]
     pub fn with_stride(mut self, stride_pixels: usize) -> Self {
         if let PixelSource::Packed { stride, .. } = &mut self.source {
@@ -1339,10 +1407,14 @@ impl<'a> EncodeRequest<'a> {
         self
     }
 
-    /// Set row stride in bytes. Must be >= `width * bytes_per_pixel`.
+    /// Set row stride in bytes for packed slice inputs (`lossy`, `lossless`,
+    /// `new`). Must be >= `width * bytes_per_pixel`.
     ///
     /// Unlike [`with_stride`](Self::with_stride), accepts strides that are not a
     /// whole multiple of bytes-per-pixel (for example, 64-byte aligned `Rgb8` rows).
+    /// Ignored for [`PixelView`](zenpixels::PixelView) and
+    /// [`PlanarView`](zenpixels::PlanarView) requests, which carry their own
+    /// row strides.
     #[must_use]
     pub fn with_byte_stride(mut self, stride_bytes: usize) -> Self {
         if let PixelSource::Packed { stride, .. } = &mut self.source {
@@ -1561,29 +1633,58 @@ impl<'a> EncodeRequest<'a> {
         if lossy.target_zensim.is_none() {
             return Ok(None);
         }
-        let (pixels_slice, color_type, stride_opt, force_opaque) = match &self.source {
+        let params = self.config.to_params();
+        let alloc_pref = params.alloc_pref;
+        let (pixels_owned, color_type, stride_opt, force_opaque, view_icc, view_exif) = match &self
+            .source
+        {
             PixelSource::Packed {
                 pixels,
                 color_type,
                 stride,
                 force_opaque,
-            } => (*pixels, *color_type, *stride, *force_opaque),
+            } => (
+                alloc::borrow::Cow::Borrowed(*pixels),
+                *color_type,
+                *stride,
+                *force_opaque,
+                self.icc_profile.map(alloc::borrow::Cow::Borrowed),
+                self.exif_metadata.map(alloc::borrow::Cow::Borrowed),
+            ),
             PixelSource::View(view) => {
-                if let Some((layout, force_opaque)) =
-                    crate::codec::encode::u8_layout_info(view.format())
-                    && let Some((bytes, stride_bytes)) = view.as_strided()
-                {
-                    (
-                        bytes,
-                        layout,
-                        Some(EncodeStride::Bytes(stride_bytes)),
-                        force_opaque,
+                validate_frame_dimensions(self.width, self.height, true).at()?;
+                self.config
+                    .get_limits()
+                    .check_dimensions(self.width, self.height)
+                    .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+                let input = crate::codec::encode::pixels_to_webp_input_with_controls(
+                    view,
+                    alloc_pref,
+                    Some(self.stop),
+                    self.pulse,
+                )
+                .at()?;
+                let effective_alpha = input.layout.has_alpha() && !input.force_opaque;
+                let resolved_icc = match self.icc_profile {
+                    Some(explicit) => Some(alloc::borrow::Cow::Borrowed(explicit)),
+                    None => crate::codec::color::resolve_webp_icc(
+                        view.format(),
+                        None,
+                        None,
+                        zencodec::ColorEmitPolicy::default(),
+                        effective_alpha,
                     )
-                } else {
-                    return Err(at!(EncodeError::UnsupportedOperation(
-                        zencodec::UnsupportedOperation::PixelFormat,
-                    )));
-                }
+                    .at()?,
+                };
+                let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
+                (
+                    input.bytes,
+                    input.layout,
+                    Some(EncodeStride::Bytes(input.stride_bytes)),
+                    input.force_opaque,
+                    resolved_icc,
+                    resolved_exif,
+                )
             }
             PixelSource::Planar(_) => {
                 return Err(at!(EncodeError::TargetZensimUnsupportedLayout(
@@ -1591,6 +1692,7 @@ impl<'a> EncodeRequest<'a> {
                 )));
             }
         };
+        let pixels_slice = pixels_owned.as_ref();
         validate_frame_dimensions(self.width, self.height, true).at()?;
         match color_type {
             PixelLayout::Rgb8 | PixelLayout::Rgba8 if !force_opaque => {}
@@ -1603,6 +1705,8 @@ impl<'a> EncodeRequest<'a> {
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
         let bpp = color_type.bytes_per_pixel();
+        self.config
+            .check_memory_budget(self.width, self.height, bpp as u8)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(
             pixels_slice.len(),
@@ -1622,7 +1726,7 @@ impl<'a> EncodeRequest<'a> {
                 self.height,
                 stride_bytes,
                 bpp,
-                self.config.to_params().alloc_pref,
+                alloc_pref,
             )?;
             &packed
         };
@@ -1630,14 +1734,14 @@ impl<'a> EncodeRequest<'a> {
         // request rather than score an unknown color space as sRGB or silently
         // disable its target. EXIF and XMP do not change the sample color space.
         #[cfg(feature = "target-zensim")]
-        if self.icc_profile.is_some() {
+        if view_icc.is_some() {
             return Err(at!(EncodeError::UnsupportedOperation(
                 zencodec::UnsupportedOperation::PixelFormat,
             )));
         }
         let metadata = ImageMetadata {
-            icc_profile: self.icc_profile,
-            exif: self.exif_metadata,
+            icc_profile: view_icc.as_deref(),
+            exif: view_exif.as_deref(),
             xmp: self.xmp_metadata,
         };
         let triple = crate::pulse::encode_with_pulse(
@@ -1828,29 +1932,52 @@ impl<'a> EncodeRequest<'a> {
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
 
-        let (pixels, color, stride_opt, force_opaque) = match self.source {
+        let (pixels, color, stride_opt, force_opaque, view_has_icc) = match self.source {
             PixelSource::Packed {
                 pixels,
                 color_type,
                 stride,
                 force_opaque,
-            } => (pixels, color_type, stride, force_opaque),
+            } => (pixels, color_type, stride, force_opaque, false),
             PixelSource::View(view) => {
-                if let Some((layout, force_opaque)) =
-                    crate::codec::encode::u8_layout_info(view.format())
-                    && let Some((bytes, stride_bytes)) = view.as_strided()
-                {
-                    (
-                        bytes,
-                        layout,
-                        Some(EncodeStride::Bytes(stride_bytes)),
-                        force_opaque,
-                    )
-                } else {
+                // Reject non-sRGB / ICC / narrow-range / premultiplied / opaque-alpha-override
+                // views before scoring because `psy_target` scores `&formats::RGB8_SRGB` /
+                // `&formats::RGBA8_SRGB`.
+                let input = crate::codec::encode::pixels_to_webp_input_with_controls(
+                    &view,
+                    params.alloc_pref,
+                    Some(self.stop),
+                    self.pulse,
+                )
+                .at()?;
+                let effective_alpha = input.layout.has_alpha() && !input.force_opaque;
+                let has_icc = crate::codec::color::resolve_webp_icc(
+                    view.format(),
+                    None,
+                    None,
+                    zencodec::ColorEmitPolicy::default(),
+                    effective_alpha,
+                )
+                .at()?
+                .is_some();
+                if has_icc || view.orientation() != zenpixels::Orientation::Identity {
                     return Err(at!(EncodeError::UnsupportedOperation(
                         zencodec::UnsupportedOperation::PixelFormat,
                     )));
                 }
+                let alloc::borrow::Cow::Borrowed(bytes) = input.bytes else {
+                    // Owned buffers come from banded/F32 views which PsyEncodeInput cannot borrow.
+                    return Err(at!(EncodeError::UnsupportedOperation(
+                        zencodec::UnsupportedOperation::PixelFormat,
+                    )));
+                };
+                (
+                    bytes,
+                    input.layout,
+                    Some(EncodeStride::Bytes(input.stride_bytes)),
+                    input.force_opaque,
+                    has_icc,
+                )
             }
             PixelSource::Planar(_) => {
                 return Err(at!(EncodeError::UnsupportedOperation(
@@ -1858,13 +1985,19 @@ impl<'a> EncodeRequest<'a> {
                 )));
             }
         };
-        if color == PixelLayout::Yuv420 {
+        if color == PixelLayout::Yuv420
+            || self.icc_profile.is_some()
+            || view_has_icc
+            || force_opaque
+        {
             return Err(at!(EncodeError::UnsupportedOperation(
                 zencodec::UnsupportedOperation::PixelFormat,
             )));
         }
 
         let bpp = color.bytes_per_pixel();
+        self.config
+            .check_memory_budget(self.width, self.height, bpp as u8)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(pixels.len(), self.width, self.height, stride_bytes, bpp)?;
 
@@ -2005,6 +2138,8 @@ impl<'a> EncodeRequest<'a> {
                 force_opaque,
             } => {
                 let bpp = color_type.bytes_per_pixel();
+                self.config
+                    .check_memory_budget(self.width, self.height, bpp as u8)?;
                 let stride_bytes = resolve_stride_bytes(self.width, bpp, stride)?;
                 if color_type != PixelLayout::Yuv420 {
                     validate_buffer_size_bytes(
@@ -2045,7 +2180,16 @@ impl<'a> EncodeRequest<'a> {
                 )
             }
             PixelSource::View(view) => {
-                let input = crate::codec::encode::pixels_to_webp_input(&view).at()?;
+                let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
+                self.config
+                    .check_memory_budget(self.width, self.height, est_bpp)?;
+                let input = crate::codec::encode::pixels_to_webp_input_with_controls(
+                    &view,
+                    params.alloc_pref,
+                    Some(self.stop),
+                    self.pulse,
+                )
+                .at()?;
                 let effective_alpha = input.layout.has_alpha() && !input.force_opaque;
                 let resolved_icc: Option<alloc::borrow::Cow<'_, [u8]>> = match self.icc_profile {
                     Some(explicit) => Some(alloc::borrow::Cow::Borrowed(explicit)),
@@ -2058,6 +2202,7 @@ impl<'a> EncodeRequest<'a> {
                     )
                     .at()?,
                 };
+                let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
                 crate::pulse::encode_with_pulse(
                     self.pulse,
                     self.stop,
@@ -2070,7 +2215,7 @@ impl<'a> EncodeRequest<'a> {
                         if let Some(icc) = resolved_icc.as_deref() {
                             encoder.set_icc_profile(icc.to_vec());
                         }
-                        if let Some(exif) = self.exif_metadata {
+                        if let Some(exif) = resolved_exif.as_deref() {
                             encoder.set_exif_metadata(exif.to_vec());
                         }
                         if let Some(xmp) = self.xmp_metadata {
@@ -2093,6 +2238,8 @@ impl<'a> EncodeRequest<'a> {
                         "YUV 4:2:0 planar input only supports lossy encoding".into(),
                     )));
                 }
+                self.config
+                    .check_memory_budget(self.width, self.height, 3)?;
                 let (y_bytes, u_bytes, v_bytes, alpha_plane) =
                     crate::decoder::yuv::import_yuv420_planar_view(&planes, params.alloc_pref)
                         .at()?;

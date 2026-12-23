@@ -1,5 +1,8 @@
 # Metadata integration
 
+> **Historical note:** Captures PR #106 validation baseline (`cd09b5bd`). Current
+> metadata/inventory status is tracked in `CHANGELOG.md` and `docs/public-api/`.
+
 Structural inventory reuses [PR106](https://github.com/imazen/zenwebp/pull/106)
 at `cd09b5bd`. Enable `inventory` explicitly; normal metadata transport and color
 handling remain available without it. Without the feature, DecodeJob::inventory

@@ -126,14 +126,21 @@ re-encode). Animation is built with `mux::AnimationEncoder`.
 ## Transcode (decode → re-encode)
 
 ```rust
-use zenwebp::{LossyConfig, EncodeRequest, PixelLayout};
+use zenwebp::{LossyConfig, EncodeRequest};
 
-let (rgba, w, h) = zenwebp::oneshot::decode_rgba(input_webp)?;
+// Preserves native RGB8/RGBA8, embedded ICC profile, ColorOrigin, and pending orientation.
+let pixels = zenwebp::decoder::decode(input_webp)?;
 let cfg = LossyConfig::new().with_quality(75.0);
-// Arg order: lossy(config, pixels, LAYOUT, width, height) — the pixel layout
-// comes BEFORE the dimensions. `decode_rgba` always yields `PixelLayout::Rgba8`.
-let out = EncodeRequest::lossy(&cfg, &rgba, PixelLayout::Rgba8, w, h).encode()?;
+let out = EncodeRequest::lossy_view(&cfg, pixels.as_view()).encode()?;
 ```
+
+For raw flat byte tuples `(Vec<u8>, width, height)` (drops color metadata), use
+`zenwebp::oneshot::decode_rgba(input_webp)?` with
+`EncodeRequest::lossy(&cfg, &rgba, PixelLayout::Rgba8, w, h)`. Note that
+`zenwebp::oneshot::decode` returns the native `zenpixels::PixelBuf`.
+
+Explicit `.with_icc_profile(bytes)` overrides the view's `ColorSpace` verbatim
+without validation or conversion.
 
 ## Untrusted input: error handling & limits
 
@@ -145,8 +152,12 @@ your logs; get the underlying error with `err.error()` (borrow) or
 ```rust
 use zenwebp::DecodeError;
 
-match zenwebp::oneshot::decode_rgba(webp_bytes) {
-    Ok((pixels, w, h)) => { /* `pixels` is packed RGBA8: w*h*4 bytes, R,G,B,A */ }
+match zenwebp::decoder::decode(webp_bytes) {
+    Ok(pixels) => {
+        // `pixels` is a zenpixels::PixelBuf (RGB8 or RGBA8 + embedded ICC/orientation)
+        let (w, h) = (pixels.width(), pixels.height());
+        let _bytes = pixels.as_contiguous_bytes();
+    }
     Err(e) => {
         // `e.location()` is the whereat capture site (file:line) — log it for triage:
         if let Some(loc) = e.location() {
@@ -165,47 +176,43 @@ match zenwebp::oneshot::decode_rgba(webp_bytes) {
 
 The one-shot helpers decode with `DecodeConfig::default()`, which already
 enforces a server-safe `Limits` (≤120 MP, 16384×16384, 1 GB memory). To tighten
-or relax the caps, build a `DecodeConfig` with your own `Limits` and drive the
+or relax the caps, build a `DecodeConfig` with `Limits` builders and drive the
 decode explicitly with `DecodeRequest`:
 
 ```rust
 use zenwebp::{DecodeConfig, DecodeRequest, Limits};
 
-// `Limits` is `#[non_exhaustive]`; spread `..Limits::default()` to keep the other
-// server-safe caps, then override the fields you care about. Fields are
-// `Option<…>`; `None` means "no cap on this dimension".
-let config = DecodeConfig::default().limits(Limits {
-    max_total_pixels: Some(40_000_000),       // 40 MP hard cap
-    max_memory: Some(256 * 1024 * 1024),      // 256 MB during decode
-    max_width: Some(8192),
-    max_height: Some(8192),
-    ..Limits::default()
-});
+// `Limits` is `#[non_exhaustive]` with private fields — chain builder methods
+// starting from `Limits::default()` to keep the other server-safe caps.
+let limits = Limits::default()
+    .max_total_pixels(40_000_000)       // 40 MP hard cap
+    .max_memory(256 * 1024 * 1024)      // 256 MB during decode
+    .max_dimensions(8192, 8192);
+let config = DecodeConfig::default().limits(limits);
 
-let (rgba, w, h) = DecodeRequest::new(&config, webp_bytes).decode_rgba()?;
+let pixels = DecodeRequest::new(&config, webp_bytes).decode_rgba()?;
+let (w, h) = (pixels.width(), pixels.height());
 ```
 
 `DecodeConfig` also has builder shortcuts for the common caps —
 `DecodeConfig::default().max_dimensions(8192, 8192).max_memory(256 << 20)` — and
 `Limits::none()` removes every cap (only for fully trusted input).
 
-The two-phase `WebPDecoder` carries the same knobs — set them before `read_image`:
+The two-phase `WebPDecoder` accepts the same `DecodeConfig` via
+`WebPDecoder::new_with_config`, enforcing limits **during** header parsing
+before any allocation:
 
 ```rust
-use zenwebp::{WebPDecoder, Limits};
+use zenwebp::{DecodeConfig, WebPDecoder};
 
 let webp_bytes: &[u8] = /* untrusted WebP data */;
-let mut decoder = WebPDecoder::build(webp_bytes)?;
-
-// Reject anything bigger than your budget *before* allocating the output buffer.
-decoder.set_limits(Limits {
-    max_total_pixels: Some(40_000_000),       // 40 MP
-    max_memory: Some(256 * 1024 * 1024),      // 256 MB
-    ..Limits::default()                        // keeps the other server-safe caps
-});
+let config = DecodeConfig::default()
+    .max_dimensions(8192, 8192)
+    .max_memory(256 * 1024 * 1024);
+let mut decoder = WebPDecoder::new_with_config(webp_bytes, &config)?;
 
 let mut output = vec![0u8; decoder.output_buffer_size().unwrap()];
-decoder.read_image(&mut output)?; // errs if a limit is exceeded
+decoder.read_image(&mut output)?;
 ```
 
 ## Untrusted input: cancellation (no thread killing)

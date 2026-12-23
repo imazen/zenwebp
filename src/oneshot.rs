@@ -39,11 +39,12 @@ pub use crate::decoder::{decode, decode_yuv420};
 
 /// Unwrap a tightly packed `U8` [`zenpixels::PixelBuf`] into `(Vec<u8>, width, height)`
 /// zero-copy, discarding color-space metadata at the `oneshot` boundary.
+#[track_caller]
 fn pixel_buf_to_flat(buf: zenpixels::PixelBuf) -> DecodeResult<(Vec<u8>, u32, u32)> {
     let (w, h) = (buf.width(), buf.height());
     let pixels = buf
         .into_vec::<u8>()
-        .map_err(|e| at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))?;
+        .map_err(crate::codec::color::decode_buffer_error)?;
     Ok((pixels, w, h))
 }
 
@@ -177,7 +178,8 @@ pub fn decode_rgba4444(data: &[u8]) -> DecodeResult<(Vec<u8>, u32, u32)> {
 
 /// Decode WebP data directly into a pre-allocated RGBA buffer.
 ///
-/// For color-managed decoding into a `zenpixels` view, use
+/// Validates embedded ICC profile compatibility before writing (matching
+/// [`decode_rgba`]). For color-managed decoding into a `zenpixels` view, use
 /// [`crate::decoder::decode_into`].
 #[track_caller]
 pub fn decode_rgba_into(
@@ -194,7 +196,8 @@ pub fn decode_rgba_into(
 
 /// Decode WebP data directly into a pre-allocated RGB buffer.
 ///
-/// For color-managed decoding into a `zenpixels` view, use
+/// Validates embedded ICC profile compatibility before writing (matching
+/// [`decode_rgb`]). For color-managed decoding into a `zenpixels` view, use
 /// [`crate::decoder::decode_into`].
 #[track_caller]
 pub fn decode_rgb_into(

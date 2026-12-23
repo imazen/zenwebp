@@ -65,20 +65,12 @@ fn pixel_decodes_of_animated_files_return_the_first_frame() {
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
 
-    assert_eq!(
-        decoder::decode_rgba(&data)
-            .unwrap()
-            .into_vec::<u8>()
-            .unwrap(),
-        first
-    );
-    assert_eq!(
-        decoder::decode_rgb(&data)
-            .unwrap()
-            .into_vec::<u8>()
-            .unwrap(),
-        rgb
-    );
+    let dec_rgba = decoder::decode_rgba(&data).unwrap();
+    assert_eq!((dec_rgba.width(), dec_rgba.height()), (W, H));
+    assert_eq!(dec_rgba.into_vec::<u8>().unwrap(), first);
+    let dec_rgb = decoder::decode_rgb(&data).unwrap();
+    assert_eq!((dec_rgb.width(), dec_rgb.height()), (W, H));
+    assert_eq!(dec_rgb.into_vec::<u8>().unwrap(), rgb);
     let config = DecodeConfig::default();
     let decoded = DecodeRequest::new(&config, &data).decode().unwrap();
     assert_eq!((decoded.width(), decoded.height()), (W, H));

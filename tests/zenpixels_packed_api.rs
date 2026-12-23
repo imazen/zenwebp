@@ -311,7 +311,7 @@ fn decode_into_pixel_view_mut_strided_premul_and_validation() {
         .with_alpha(AlphaMode::Premultiplied)
         .unwrap();
     let mut dst_view =
-        zenpixels::PixelViewMut::new(&mut dst_buf, w, h, stride, premul_fmt).unwrap();
+        zenpixels::PixelViewMut::new(&mut dst_buf, w, h, stride, &premul_fmt).unwrap();
     let got_fmt = zenwebp::decoder::decode_into(&webp, &mut dst_view).unwrap();
     assert_eq!(got_fmt.color().alpha(), AlphaMode::Premultiplied);
     match got_fmt.color() {
@@ -355,5 +355,210 @@ fn decode_into_pixel_view_mut_strided_premul_and_validation() {
     assert!(
         zenwebp::decoder::decode_into(&webp, &mut view16).is_err(),
         "RGB16 output view must be rejected"
+    );
+
+    // AlphaMode::Opaque destination rejected when image has alpha (buffer untouched)
+    let mut opaque_buf = vec![0x55u8; (w * h * 4) as usize];
+    let opaque_fmt = PixelFormat::RGBA8_SRGB
+        .with_alpha(AlphaMode::Opaque)
+        .unwrap();
+    let mut opaque_view =
+        zenpixels::PixelViewMut::from_bytes(&mut opaque_buf, w, h, &opaque_fmt).unwrap();
+    assert!(
+        zenwebp::decoder::decode_into(&webp, &mut opaque_view).is_err(),
+        "Opaque destination must reject live alpha image before writing"
+    );
+    assert!(opaque_buf.iter().all(|&b| b == 0x55));
+
+    // Exact unpadded last-row slice: (h - 1) * stride + row_bytes (no trailing padding on last row)
+    let tight_len = (h as usize - 1) * stride + row_bytes;
+    let mut tight_buf = vec![0xCCu8; tight_len];
+    let mut tight_view =
+        zenpixels::PixelViewMut::new(&mut tight_buf, w, h, stride, premul_fmt).unwrap();
+    let tight_fmt = zenwebp::decoder::decode_into(&webp, &mut tight_view).unwrap();
+    assert_eq!(tight_fmt.color().alpha(), AlphaMode::Premultiplied);
+    for y in 0..h as usize {
+        assert_eq!(
+            &tight_buf[y * stride..y * stride + row_bytes],
+            &exp_bytes[y * row_bytes..(y + 1) * row_bytes],
+        );
+    }
+}
+
+#[test]
+fn opaque_alpha_mode_forces_255_on_rgba_bgra_and_graya() {
+    let (w, h) = (16, 12);
+    // Deliberately put arbitrary A=17 into borrowed AlphaMode::Opaque storage.
+    let mut rgba = pattern_rgba(w, h);
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 17;
+    }
+    let opaque_rgba_fmt = PixelFormat::RGBA8_SRGB
+        .with_alpha(AlphaMode::Opaque)
+        .unwrap();
+    let view = PixelView::from_bytes(&rgba, w, h, &opaque_rgba_fmt).unwrap();
+
+    for webp in [
+        EncodeRequest::lossless_view(&LosslessConfig::new(), view.clone())
+            .encode()
+            .unwrap(),
+        EncodeRequest::lossy_view(&LossyConfig::new().with_quality(80.0), view)
+            .encode()
+            .unwrap(),
+    ] {
+        let (lib_rgba, lw, lh) = webpx::decode_rgba(&webp).unwrap();
+        assert_eq!((lw, lh), (w, h));
+        assert!(
+            lib_rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
+            "AlphaMode::Opaque RGBA8 must encode A=255 everywhere"
+        );
+    }
+
+    // BGRA8 with AlphaMode::Opaque
+    let opaque_bgra_fmt = PixelFormat::BGRA8_SRGB
+        .with_alpha(AlphaMode::Opaque)
+        .unwrap();
+    let bgra_view = PixelView::from_bytes(&rgba, w, h, &opaque_bgra_fmt).unwrap();
+    let webp_bgra = EncodeRequest::lossless_view(&LosslessConfig::new(), bgra_view)
+        .encode()
+        .unwrap();
+    let (lib_bgra, ..) = webpx::decode_rgba(&webp_bgra).unwrap();
+    assert!(lib_bgra.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+
+    // GRAYA8 with AlphaMode::Opaque
+    let ga: Vec<u8> = (0..(w * h)).flat_map(|i| [(i & 0xFF) as u8, 17]).collect();
+    let opaque_ga_fmt = PixelFormat::new(
+        SampleLayout::GRAYA8,
+        ColorSpace::gray(
+            Transfer::Srgb,
+            zenpixels::SignalRange::Full,
+            AlphaMode::Opaque,
+            None,
+        ),
+    )
+    .unwrap();
+    let ga_view = PixelView::from_bytes(&ga, w, h, &opaque_ga_fmt).unwrap();
+    let webp_ga = EncodeRequest::lossless_view(&LosslessConfig::new(), ga_view)
+        .encode()
+        .unwrap();
+    let (lib_ga, ..) = webpx::decode_rgba(&webp_ga).unwrap();
+    assert!(lib_ga.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+}
+
+#[test]
+fn bgr8_view_encode_roundtrips_and_f32_quantizes_linear_half_to_srgb() {
+    let (w, h) = (16, 12);
+    let rgb = pattern_rgb(w, h);
+    let bgr: Vec<u8> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|p| [p[2], p[1], p[0]])
+        .collect();
+    let fmt_bgr = PixelFormat::BGR8_SRGB;
+    let bgr_view = PixelView::from_bytes(&bgr, w, h, &fmt_bgr).unwrap();
+    let webp = EncodeRequest::lossless_view(&LosslessConfig::new(), bgr_view)
+        .encode()
+        .unwrap();
+    let decoded = zenwebp::decoder::decode_rgb(&webp).unwrap();
+    assert_eq!(decoded.as_contiguous_bytes().unwrap(), rgb.as_slice());
+
+    // Linear 0.5 -> sRGB8 ~188
+    let f32_px: Vec<u8> = [0.5f32, 0.5, 0.5]
+        .iter()
+        .flat_map(|v| v.to_ne_bytes())
+        .cycle()
+        .take(4 * 4 * 12)
+        .collect();
+    let fmt_f32 = PixelFormat::RGBF32_LINEAR;
+    let f32_view = PixelView::from_bytes(&f32_px, 4, 4, &fmt_f32).unwrap();
+    let webp_f32 = EncodeRequest::lossless_view(&LosslessConfig::new(), f32_view)
+        .encode()
+        .unwrap();
+    let dec_f32 = zenwebp::decoder::decode_rgb(&webp_f32).unwrap();
+    let first = &dec_f32.as_contiguous_bytes().unwrap()[..3];
+    assert!(
+        first.iter().all(|&c| (186..=190).contains(&c)),
+        "expected linear 0.5 -> sRGB8 near 188, got {first:?}"
+    );
+}
+
+#[test]
+fn pending_orientation_roundtrips_and_conflicts_fail() {
+    let (w, h) = (16, 12);
+    let rgb = pattern_rgb(w, h);
+    let fmt = PixelFormat::RGB8_SRGB;
+    let view = PixelView::from_bytes(&rgb, w, h, &fmt)
+        .unwrap()
+        .with_orientation(zenpixels::Orientation::Rotate90);
+    let webp = EncodeRequest::lossless_view(&LosslessConfig::new(), view.clone())
+        .encode()
+        .unwrap();
+    let decoded = zenwebp::decoder::decode(&webp).unwrap();
+    assert_eq!(decoded.orientation(), zenpixels::Orientation::Rotate90);
+    assert_eq!((decoded.width(), decoded.height()), (w, h));
+    assert_eq!(decoded.as_contiguous_bytes().unwrap(), rgb.as_slice());
+
+    // Conflicting explicit EXIF orientation must fail rather than silently clobber.
+    let exif_180 = zenmeta::exif::upsert_orientation(None, zenpixels::Orientation::Rotate180)
+        .unwrap()
+        .unwrap();
+    let err = EncodeRequest::lossless_view(&LosslessConfig::new(), view)
+        .with_exif(&exif_180)
+        .encode();
+    assert!(
+        err.is_err(),
+        "conflicting EXIF orientation must be rejected"
+    );
+}
+
+#[test]
+fn target_zensim_fallback_preserves_display_p3_icc() {
+    let (w, h) = (24, 24);
+    let rgb = pattern_rgb(w, h);
+    let p3_format = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
+    let view = PixelView::from_bytes(&rgb, w, h, &p3_format).unwrap();
+    let cfg = LossyConfig::new().with_target_zensim(zenwebp::ZensimTarget::new(80.0));
+    let webp = EncodeRequest::lossy_view(&cfg, view).encode().unwrap();
+    assert!(
+        zenwebp::metadata::icc_profile(&webp).unwrap().is_some(),
+        "Display P3 view must retain synthesized ICC on target_zensim path"
+    );
+}
+
+#[test]
+fn memory_limits_enforced_on_decode_finish_yuv_and_encode() {
+    let (w, h) = (200u32, 200u32);
+    let rgb = pattern_rgb(w, h);
+    let webp = EncodeRequest::lossless(&LosslessConfig::new(), &rgb, PixelLayout::Rgb8, w, h)
+        .encode()
+        .unwrap();
+
+    // 200x200 RGB8 = 120,000 bytes > 100,000 byte cap
+    let tight = DecodeConfig::default().max_memory(100_000);
+    assert!(DecodeRequest::new(&tight, &webp).decode().is_err());
+    assert!(DecodeRequest::new(&tight, &webp).decode_yuv420().is_err());
+    assert!(zenwebp::WebPDecoder::new_with_config(&webp, &tight).is_ok());
+
+    let mut s = zenwebp::decoder::StreamingDecoder::with_config(tight);
+    s.append(&webp).unwrap();
+    assert!(s.finish().is_err());
+
+    // Encoder memory cap must reject before allocating working set
+    let enc_tight = LossyConfig::new().with_max_memory(1024);
+    assert!(
+        EncodeRequest::lossy(&enc_tight, &rgb, PixelLayout::Rgb8, w, h)
+            .encode()
+            .is_err()
     );
 }

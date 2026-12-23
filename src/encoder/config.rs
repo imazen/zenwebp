@@ -206,18 +206,13 @@ pub struct InternalParams {
     ///
     /// **Mechanism:** sharp-YUV iteratively refines the downsampled
     /// chroma planes by minimizing the error between the upsampled
-    /// reconstruction and the source's true chroma. `Off` uses the
-    /// LossyConfig default (no sharp-yuv). `On` enables iterative
-    /// refinement with `zenyuv::SharpYuvConfig::default()` (BT.709
-    /// matrix, default iteration count). `Custom(cfg)` substitutes a
-    /// caller-supplied config — for example, a non-default
-    /// chroma-downsample kernel or different colorimetry.
+    /// reconstruction and the source's true chroma. `Off` disables sharp YUV.
+    /// `On` and `Custom(cfg)` configure [`SharpYuvConfig`] (currently
+    /// [`SharpYuvConfig::Libwebp`], matching libwebp's BT.601 SharpYUV port).
     ///
     /// **Default-derivation:** `None` on `InternalParams::sharp_yuv`
-    /// leaves `LossyConfig::sharp_yuv` unchanged. The
-    /// `LossyConfig::new()` default is `None` (standard chroma
-    /// downsampling). `Preset::Photo` does **not** auto-enable sharp
-    /// YUV in `LossyConfig::to_params` — it must be set explicitly.
+    /// leaves `LossyConfig::sharp_yuv` unchanged. `LossyConfig::new()` enables
+    /// sharp YUV by default (`Some(SharpYuvConfig::Libwebp)`).
     pub sharp_yuv: Option<SharpYuvSetting>,
     /// **Pipeline stage:** mode selection rate-distortion costs and
     /// (at m5+) trellis quantization (`encoder/psy.rs:152–206`,
@@ -481,9 +476,8 @@ impl LossyConfig {
     /// Enable or disable sharp YUV conversion. Expert-only.
     /// `true` enables [`SharpYuvConfig::Libwebp`], `false` disables.
     ///
-    /// **Gated behind the `expert` cargo feature** — this setter is for
-    /// codec calibration sweeps + the picker training pipeline (no preset
-    /// enables sharp YUV; it is always an explicit opt-in). See
+    /// **Gated behind the `__expert` cargo feature** — this setter is for
+    /// codec calibration sweeps + the picker training pipeline. See
     /// [`LossyConfig::with_internal_params`].
     #[cfg(feature = "__expert")]
     #[must_use]

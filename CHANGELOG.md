@@ -33,23 +33,36 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
     (single-slab strided and banded views, validating dimensions before writing)
     and return the decoded image's authoritative `zenpixels::PixelFormat`.
     Removed `DecodeRequest::{decode_rgba_into, decode_rgb_into, stride}`.
+  - Removed unused `MuxError::FrameOutOfBounds` (#78-C).
+  - Added `WebPDecoder::new_with_config` to enforce `Limits` during header parsing.
   - `StreamingDecoder::{finish, finish_rgba, finish_rgb}` now return
     `DecodeResult<zenpixels::PixelBuf>`.
-  - `zenwebp::oneshot` is now the flat/raw-buffer adapter layer: `decode_rgba`,
-    `decode_rgb`, `decode_bgra`, `decode_bgr`, `decode_rgba_premultiplied`,
-    `decode_bgra_premultiplied`, and `decode_*_into` adapt `decoder::*` zero-copy
-    to `(Vec<u8>, u32, u32)` / `&mut [u8]`; `decode_argb`, `decode_argb_premultiplied`,
-    `decode_rgb565`, and `decode_rgba4444` live exclusively in `oneshot`.
+  - `zenwebp::oneshot` is now the flat/raw-buffer adapter layer: `decode` returns
+    native `zenpixels::PixelBuf`; `decode_rgba`, `decode_rgb`, `decode_bgra`,
+    `decode_bgr`, `decode_rgba_premultiplied`, `decode_bgra_premultiplied`, and
+    `decode_*_into` adapt `decoder::*` zero-copy to `(Vec<u8>, u32, u32)` /
+    `&mut [u8]`; `decode_argb`, `decode_argb_premultiplied`, `decode_rgb565`,
+    and `decode_rgba4444` live exclusively in `oneshot`.
   - Added `EncodeRequest::{lossy_view, lossless_view, new_view}` accepting
-    `zenpixels::PixelView<'_>` (supporting strided zero-copy U8, banded views,
-    linear F32, and automatic ICC forwarding/synthesis from `PixelFormat`).
+    `zenpixels::PixelView<'_>` (supporting strided zero-copy U8 including `BGR8`,
+    banded views, `AlphaMode::Opaque` clamping, pending EXIF orientation
+    reconciliation, linear F32 quantized to sRGB8, and automatic ICC
+    forwarding/synthesis from `PixelFormat`; explicit `.with_icc_profile(...)`
+    overrides verbatim without validation or conversion).
+  - Fixed memory-limit enforcement across `decode()`, `finish()`,
+    `decode_yuv420()`, `AnimationDecoder`, and `EncodeRequest`.
+  - Fixed `decoder::decode()` to retain real VP8L transparency even when the
+    header `alpha_is_used` hint is cleared.
+  - Fixed single-walk ICC/EXIF parsing on decode (no second demuxer; ICC bytes
+    budgeted and validated before mutating caller output buffers).
+  - Migration note: tuple callers should switch to `zenwebp::oneshot::decode_rgba`;
+    `finish_rgba_into` is replaced by `finish_into(&mut PixelViewMut<'_>)`
+    (byte-strided `PixelViewMut`, vs pixel-strided `oneshot::decode_*_into`).
 
 ### QUEUED BREAKING CHANGES
 
 <!-- Not yet landed. Batch into a future 0.x minor once approved. -->
-- Remove `MuxError::FrameOutOfBounds` — never constructed anywhere in the crate (#78-C).
 - Decide default and semantics for `LossyConfig::exact` (lossy transparent-area cleanup opt-out, #78-A).
-- Align duplicate-chunk policy across demuxer (last-wins) and decoder (first-wins) for `ICCP`/`EXIF`/`XMP`/`VP8L` (#78-C).
 
 ## [0.5.2] - 2026-12-20
 
