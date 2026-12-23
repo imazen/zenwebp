@@ -109,7 +109,6 @@ impl From<DecodeError> for At<zencodec::CodecError> {
     }
 }
 
-#[cfg(feature = "inventory")]
 fn categorized_error(
     error: impl zencodec::errors::CategorizedError + core::error::Error + Send + Sync + 'static,
 ) -> zencodec::CodecError {
@@ -120,21 +119,33 @@ fn categorized_error(
     )
 }
 
+/// Wrap a typed [`zencodec::LimitExceeded`] cause in the codec error envelope
+/// so callers can downcast the exact limit kind across every trait boundary.
+#[track_caller]
+fn wrap_limit_error(error: zencodec::LimitExceeded) -> At<zencodec::CodecError> {
+    at!(categorized_error(error))
+}
+
 /// Bridge a decode-sink error into the same envelope used by native decode.
 #[track_caller]
 fn wrap_sink_to_codec(e: SinkError) -> At<zencodec::CodecError> {
     zencodec::CodecError::of(at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
 }
 
-/// Enforce an optional input-byte limit on the decode path.
+/// Enforce an optional input-byte limit on the decode path, preserving the
+/// typed [`zencodec::LimitExceeded::InputSize`] cause.
 #[track_caller]
-fn check_input_size(data_len: usize, limit: Option<u64>) -> Result<(), At<DecodeError>> {
+fn check_input_size_limit(
+    data_len: usize,
+    limit: Option<u64>,
+) -> Result<(), At<zencodec::CodecError>> {
     if let Some(max) = limit
         && data_len as u64 > max
     {
-        return Err(at!(DecodeError::InvalidParameter(alloc::format!(
-            "input size {data_len} exceeds limit {max}"
-        ))));
+        return Err(wrap_limit_error(zencodec::LimitExceeded::InputSize {
+            actual: data_len as u64,
+            max,
+        }));
     }
     Ok(())
 }

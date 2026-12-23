@@ -412,3 +412,220 @@ fn complete_invalid_extended_file_is_not_an_incomplete_header() {
     D::new().job().probe(&extended[..30]).unwrap();
     assert!(D::new().job().probe(&extended).is_err());
 }
+
+#[test]
+fn issue_172_limits_honesty_across_still_push_probe_and_animation() {
+    use zencodec::decode::{AnimationFrameDecoder as _, Decode as _};
+    use zencodec::encode::AnimationFrameEncoder as _;
+    use zencodec::errors::ErrorCategory;
+
+    // Build a 3-frame 32x24 animation (768 px/frame -> 2,304 total px, 300 ms total).
+    let (w, h) = (32u32, 24u32);
+    let make_anim_with_limits = |limits: ResourceLimits| {
+        let mut enc = E::lossless()
+            .job()
+            .with_limits(limits)
+            .animation_frame_encoder()
+            .unwrap();
+        for i in 0..3u8 {
+            let img = tk::TestImage::rgb8_gradient_seeded(w, h, i);
+            enc.push_frame(
+                img.as_slice(),
+                zencodec::animation::FrameDuration::from_millis(100),
+                None,
+            )?;
+        }
+        enc.finish(None)
+    };
+
+    // 1. Animation encode enforces cumulative max_total_pixels and max_animation_ms.
+    let err =
+        make_anim_with_limits(ResourceLimits::none().with_max_total_pixels(1536)).unwrap_err();
+    assert_eq!(
+        err.limit_exceeded(),
+        Some(&LimitExceeded::TotalPixels {
+            actual: 2304,
+            max: 1536
+        }),
+        "animation encode must reject cumulative pixels: {err:?}"
+    );
+    let err = make_anim_with_limits(ResourceLimits::none().with_max_animation_ms(250)).unwrap_err();
+    assert_eq!(
+        err.limit_exceeded(),
+        Some(&LimitExceeded::Duration {
+            actual: 300,
+            max: 250
+        }),
+        "animation encode must reject cumulative duration: {err:?}"
+    );
+
+    let anim_bytes = make_anim_with_limits(ResourceLimits::none()).unwrap();
+    let anim = anim_bytes.data();
+
+    // 2. Animation decode enforces cumulative max_total_pixels, max_animation_ms, and max_frames
+    //    with typed LimitExceeded causes (not InvalidParameters).
+    for (limits, expected) in [
+        (
+            ResourceLimits::none().with_max_total_pixels(1536),
+            LimitExceeded::TotalPixels {
+                actual: 2304,
+                max: 1536,
+            },
+        ),
+        (
+            ResourceLimits::none().with_max_animation_ms(250),
+            LimitExceeded::Duration {
+                actual: 300,
+                max: 250,
+            },
+        ),
+        (
+            ResourceLimits::none().with_max_frames(2),
+            LimitExceeded::Frames { actual: 3, max: 2 },
+        ),
+    ] {
+        let err = match D::new()
+            .job()
+            .with_limits(limits)
+            .animation_frame_decoder(Cow::Borrowed(anim), &[])
+        {
+            Err(e) => e,
+            Ok(mut dec) => {
+                let mut err = None;
+                while let Some(res) = dec.render_next_frame(None).transpose() {
+                    if let Err(e) = res {
+                        err = Some(e);
+                        break;
+                    }
+                }
+                err.expect("animation decode must enforce limit")
+            }
+        };
+        assert_eq!(
+            err.limit_exceeded(),
+            Some(&expected),
+            "animation decode wrong error: {err:?}"
+        );
+    }
+
+    // 3. Still one-shot and push preserve typed LimitExceeded (width, height, pixels, input).
+    let still_img = tk::TestImage::rgb8_gradient(32, 24);
+    let still_bytes = E::lossy().job().encode(still_img.as_slice()).unwrap();
+    let still = still_bytes.data();
+    let input_cap = (still.len() - 1) as u64;
+    for (limits, expected) in [
+        (
+            ResourceLimits::none().with_max_width(16),
+            LimitExceeded::Width {
+                actual: 32,
+                max: 16,
+            },
+        ),
+        (
+            ResourceLimits::none().with_max_height(16),
+            LimitExceeded::Height {
+                actual: 24,
+                max: 16,
+            },
+        ),
+        (
+            ResourceLimits::none().with_max_pixels(500),
+            LimitExceeded::Pixels {
+                actual: 768,
+                max: 500,
+            },
+        ),
+        (
+            ResourceLimits::none().with_max_input_bytes(input_cap),
+            LimitExceeded::InputSize {
+                actual: still.len() as u64,
+                max: input_cap,
+            },
+        ),
+    ] {
+        let dec_err = D::new()
+            .job()
+            .with_limits(limits)
+            .decoder(Cow::Borrowed(still), &[])
+            .unwrap()
+            .decode()
+            .unwrap_err();
+        assert_eq!(
+            dec_err.limit_exceeded(),
+            Some(&expected),
+            "still decode wrong error: {dec_err:?}"
+        );
+        let mut sink = CollectSink::new();
+        let push_err = D::new()
+            .job()
+            .with_limits(limits)
+            .push_decoder(Cow::Borrowed(still), &mut sink, &[])
+            .unwrap_err();
+        assert_eq!(
+            push_err.limit_exceeded(),
+            Some(&expected),
+            "push decode wrong error: {push_err:?}"
+        );
+        // Inherent WebpDecoderConfig::with_limits must propagate to decode()
+        // and enforce max_input_bytes on probe_header(), while letting
+        // dimension/pixel header probes succeed for inspect-then-decide callers.
+        let cfg_dec_err = D::new().with_limits(limits).decode(still).unwrap_err();
+        assert_eq!(
+            cfg_dec_err.limit_exceeded(),
+            Some(&expected),
+            "config.with_limits().decode() wrong error: {cfg_dec_err:?}"
+        );
+        if matches!(expected, LimitExceeded::InputSize { .. }) {
+            let hdr_err = D::new()
+                .with_limits(limits)
+                .probe_header(still)
+                .unwrap_err();
+            assert_eq!(
+                hdr_err.limit_exceeded(),
+                Some(&expected),
+                "probe_header input limit wrong error: {hdr_err:?}"
+            );
+        } else {
+            let info = D::new().with_limits(limits).probe_header(still).unwrap();
+            assert_eq!((info.width, info.height), (32, 24));
+        }
+    }
+
+    // 4. probe honors pre-cancellation and allows 1-byte pixel-buffer memory cap
+    //    (decode rejects with Memory limit category).
+    struct AlwaysCancelled;
+    impl enough::Stop for AlwaysCancelled {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            Err(enough::StopReason::Cancelled)
+        }
+    }
+    use zencodec::Pulse as _;
+    let cancel_pulse = how_far::StopOnly::new(AlwaysCancelled).share().unwrap();
+    let cancel_err = D::new()
+        .job()
+        .with_pulse(cancel_pulse)
+        .probe(still)
+        .unwrap_err();
+    assert_eq!(
+        cancel_err.error().category(),
+        ErrorCategory::Stopped(enough::StopReason::Cancelled),
+        "pre-cancelled probe must fail cancelled: {cancel_err:?}"
+    );
+    let info = D::new()
+        .with_limits(ResourceLimits::none().with_max_memory(1))
+        .probe_header(still)
+        .unwrap();
+    assert_eq!((info.width, info.height), (32, 24));
+    let mem_err = D::new()
+        .with_limits(ResourceLimits::none().with_max_memory(1))
+        .decode(still)
+        .unwrap_err();
+    assert_eq!(
+        mem_err.limit_exceeded(),
+        Some(&LimitExceeded::Memory {
+            actual: 32 * 24 * 3,
+            max: 1
+        }),
+        "1-byte memory cap must reject decode: {mem_err:?}"
+    );
+}

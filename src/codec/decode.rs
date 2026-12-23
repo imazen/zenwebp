@@ -20,8 +20,8 @@ use super::color::{decode_buffer_error, decode_color_error};
 use super::orientation::{apply_orientation_to_output, report_probe_for_hint, resolve_orientation};
 use super::streaming::WebpStreamingDecoder;
 use super::{
-    alloc_pref_from_zencodec, apply_decode_policy, check_input_size, native_controls,
-    to_image_info, wrap_sink_to_codec,
+    alloc_pref_from_zencodec, apply_decode_policy, check_input_size_limit, native_controls,
+    to_image_info, wrap_limit_error, wrap_sink_to_codec,
 };
 use crate::mux::AnimationDecoder;
 use crate::{DecodeConfig, DecodeError, DecodeRequest};
@@ -34,6 +34,7 @@ use crate::{DecodeConfig, DecodeError, DecodeRequest};
 #[derive(Clone, Debug)]
 pub struct WebpDecoderConfig {
     inner: DecodeConfig,
+    limits: ResourceLimits,
     prefer_streaming: bool,
 }
 
@@ -43,6 +44,7 @@ impl WebpDecoderConfig {
     pub fn new() -> Self {
         Self {
             inner: DecodeConfig::default(),
+            limits: ResourceLimits::none(),
             prefer_streaming: true,
         }
     }
@@ -61,9 +63,10 @@ impl WebpDecoderConfig {
         self
     }
 
-    /// Set resource limits on the inner decode config.
+    /// Set resource limits on the inner decode config and trait job defaults.
     #[must_use]
     pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
+        self.limits = limits;
         if let Some(px) = limits.max_pixels {
             self.inner.limits = self.inner.limits.max_total_pixels(px);
         }
@@ -75,6 +78,12 @@ impl WebpDecoderConfig {
                 limits.max_width.unwrap_or(u32::MAX),
                 limits.max_height.unwrap_or(u32::MAX),
             );
+        }
+        if let Some(max_frames) = limits.max_frames {
+            self.inner.limits = self.inner.limits.max_frame_count(u64::from(max_frames));
+        }
+        if let Some(max_input) = limits.max_input_bytes {
+            self.inner.limits = self.inner.limits.max_file_size(max_input);
         }
         self
     }
@@ -180,10 +189,11 @@ impl zencodec::decode::DecoderConfig for WebpDecoderConfig {
     }
 
     fn job<'a>(self) -> Self::Job<'a> {
+        let limits = self.limits;
         WebpDecodeJob {
             config: self,
             pulse: None,
-            limits: ResourceLimits::none(),
+            limits,
             start_frame_index: 0,
             policy: None,
             preferred: Vec::new(),
@@ -328,6 +338,29 @@ impl WebpDecodeJob {
             .max_input_bytes
             .or(self.config.inner.limits.max_file_size)
     }
+
+    /// Merge job-level [`ResourceLimits`] with any caps set on the inner native
+    /// [`DecodeConfig::limits`] (taking the stricter non-`None` value).
+    fn effective_limits(&self) -> ResourceLimits {
+        fn min_opt<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+            match (a, b) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            }
+        }
+        let native = &self.config.inner.limits;
+        let mut limits = self.limits;
+        limits.max_width = min_opt(limits.max_width, native.max_width);
+        limits.max_height = min_opt(limits.max_height, native.max_height);
+        limits.max_pixels = min_opt(limits.max_pixels, native.max_total_pixels);
+        limits.max_memory_bytes = min_opt(limits.max_memory_bytes, native.max_memory);
+        limits.max_input_bytes = min_opt(limits.max_input_bytes, native.max_file_size);
+        limits.max_frames = min_opt(
+            limits.max_frames,
+            native.max_frame_count.and_then(|n| u32::try_from(n).ok()),
+        );
+        limits
+    }
     /// Try to extract a static lossy VP8 bitstream (+ optional unfiltered alpha
     /// plane) for native strip/direct-to-sink decoding.
     ///
@@ -351,17 +384,7 @@ impl WebpDecodeJob {
         )>,
         At<zencodec::CodecError>,
     > {
-        if let Some(max) = self.effective_input_size_limit()
-            && data.len() as u64 > max
-        {
-            return Err(zencodec::CodecError::of(at!(
-                DecodeError::InvalidParameter(alloc::format!(
-                    "input size {} exceeds limit {}",
-                    data.len(),
-                    max
-                ))
-            )));
-        }
+        check_input_size_limit(data.len(), self.effective_input_size_limit())?;
 
         // The strip pipeline only implements fancy upsampling.
         if cfg.upsampling == crate::decoder::UpsamplingMethod::Simple {
@@ -404,11 +427,9 @@ impl WebpDecodeJob {
 
         // Enforce dimension/pixel limits and cooperative cancellation before
         // allocating or decoding any ALPH plane.
-        self.limits
+        self.effective_limits()
             .check_dimensions(native_info.width, native_info.height)
-            .map_err(|e| {
-                zencodec::CodecError::of(at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
-            })?;
+            .map_err(wrap_limit_error)?;
         if let Some(ref p) = self.pulse {
             enough::Stop::check(p)
                 .map_err(|e| zencodec::CodecError::of(at!(DecodeError::Cancelled(e))))?;
@@ -513,6 +534,12 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
     }
 
     fn probe(&self, data: &[u8]) -> Result<ImageInfo, At<zencodec::CodecError>> {
+        if let Some(ref stop) = self.pulse {
+            enough::Stop::check(stop)
+                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::Cancelled(e))))?;
+        }
+        let limits = self.effective_limits();
+        check_input_size_limit(data.len(), limits.max_input_bytes)?;
         let mut info = match crate::ImageInfo::from_webp(data) {
             Ok(native) => to_image_info(&native, None),
             Err(error)
@@ -546,6 +573,12 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             }
             Err(error) => return Err(zencodec::CodecError::of(error)),
         };
+        // Return header metadata even when dimensions/pixels/frames/future
+        // pixel-buffer memory exceed decode caps so callers can inspect the
+        // image and call `limits.check_image_info(&info)` (or crop/downscale).
+        // Pre-cancellation and `max_input_bytes` are enforced above because
+        // they bound the probe operation itself.
+        //
         // Report consistently with what `decode()` will produce. `Preserve`
         // (default) keeps `to_image_info`'s stored dims + intrinsic EXIF tag.
         // The bake hints report the display (post-orientation) dims + Identity.
@@ -586,9 +619,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             job.strip_xmp = !policy.resolve_xmp(true);
             job.deny_animation = !policy.resolve_animation(true);
         }
-        // `do_decode` checks the job's limits against `from_webp`'s dimensions,
-        // and `build_config` hands the frame limit to `read_data` on the general
-        // (animated) path. `probe()` applies neither.
+        // `do_decode` and `probe` both enforce dimensions/pixels/input limits.
         if let Ok(info) = crate::ImageInfo::from_webp(data) {
             if let Err(e) = self.limits.check_dimensions(info.width, info.height) {
                 job.decode_fails = Some(alloc::format!("{e}"));
@@ -663,11 +694,13 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         preferred: &[PixelFormat],
     ) -> Result<WebpDecoder<'a>, At<zencodec::CodecError>> {
         let cfg = self.build_config();
+        let limits = self.effective_limits();
+        let input_size_limit = limits.max_input_bytes;
         Ok(WebpDecoder {
             config: cfg,
             pulse: self.pulse.take(),
-            input_size_limit: self.effective_input_size_limit(),
-            limits: self.limits,
+            input_size_limit,
+            limits,
             data,
             preferred: preferred.to_vec(),
             policy: self.policy,
@@ -762,17 +795,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
             return Err(DecodeError::from(UnsupportedOperation::AnimationDecode).into());
         }
 
-        if let Some(max) = self.effective_input_size_limit()
-            && data.len() as u64 > max
-        {
-            return Err(zencodec::CodecError::of(at!(
-                DecodeError::InvalidParameter(alloc::format!(
-                    "input size {} exceeds limit {}",
-                    data.len(),
-                    max
-                ))
-            )));
-        }
+        check_input_size_limit(data.len(), self.effective_input_size_limit())?;
 
         let cfg = self.build_config();
 
@@ -802,9 +825,24 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
         }
 
         // Probe animation metadata with a temporary decoder.
+        let limits = self.effective_limits();
+        if let Some(ref ni) = native_info {
+            limits
+                .check_dimensions(ni.width, ni.height)
+                .map_err(wrap_limit_error)?;
+        }
         let probe_anim = AnimationDecoder::new_with_config(&data, &cfg)
             .at()
-            .map_err(zencodec::CodecError::of)?;
+            .map_err(|e| {
+                if let DecodeError::InvalidParameter(msg) = e.error()
+                    && let Some(rest) = msg.strip_prefix("frame count ")
+                    && let Some((a, m)) = rest.split_once(" exceeds limit ")
+                    && let (Ok(actual), Ok(max)) = (a.parse::<u32>(), m.parse::<u32>())
+                {
+                    return wrap_limit_error(zencodec::LimitExceeded::Frames { actual, max });
+                }
+                zencodec::CodecError::of(e)
+            })?;
         let anim_info = probe_anim.info();
         let total_frames = anim_info.frame_count;
         let anim_loop_count = match anim_info.loop_count {
@@ -883,6 +921,7 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
                 .map_err(|_| zencodec::CodecError::of(at!(DecodeError::MemoryLimitExceeded)))?
         };
 
+        let limits = self.effective_limits();
         Ok(WebpAnimationFrameDecoder {
             inner: WebpAnimationInner::Native(alloc::boxed::Box::new(
                 NativeAnimationFrameDecoder {
@@ -906,8 +945,9 @@ impl<'a> zencodec::decode::DecodeJob<'a> for WebpDecodeJob {
                     info: shared_info,
                     total_frames,
                     anim_loop_count,
-                    limits: self.limits,
+                    limits,
                     accumulated_duration_ms: 0,
+                    accumulated_pixels: 0,
                 },
             )),
         })
@@ -1017,26 +1057,35 @@ impl WebpDecoder<'_> {
     pub(super) fn do_decode(
         &self,
         data: &[u8],
-    ) -> Result<(DecodeOutput, Option<[u32; 4]>), At<DecodeError>> {
+    ) -> Result<(DecodeOutput, Option<[u32; 4]>), At<zencodec::CodecError>> {
         // Honor cancellation before any work, and never swallow a
         // cancellation from the lossy fast path by retrying the general
         // path — a pre-stopped token must fail the decode.
         if let Some(ref stop) = self.pulse {
-            enough::Stop::check(stop).map_err(|e| at!(DecodeError::Cancelled(e)))?;
+            enough::Stop::check(stop)
+                .map_err(|e| zencodec::CodecError::of(at!(DecodeError::Cancelled(e))))?;
         }
-        check_input_size(data.len(), self.input_size_limit).at()?;
+        check_input_size_limit(data.len(), self.input_size_limit)?;
 
         if let Ok(info) = crate::ImageInfo::from_webp(data) {
             self.limits
                 .check_dimensions(info.width, info.height)
-                .map_err(|e| at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))?;
+                .map_err(wrap_limit_error)?;
+            let min_out = u64::from(info.width)
+                .saturating_mul(u64::from(info.height))
+                .saturating_mul(if info.has_alpha { 4 } else { 3 });
+            self.limits
+                .check_memory(min_out)
+                .map_err(wrap_limit_error)?;
         }
 
         // Try early-stop cropped VP8 strip decode when a partial source crop
         // is requested (skips all VP8 macroblock rows below `cy + ch` and
         // avoids allocating a full-frame output buffer).
         if self.crop_hint.is_some()
-            && let Some(cropped) = self.try_decode_vp8_cropped(data)?
+            && let Some(cropped) = self
+                .try_decode_vp8_cropped(data)
+                .map_err(zencodec::CodecError::of)?
         {
             return Ok(cropped);
         }
@@ -1046,12 +1095,16 @@ impl WebpDecoder<'_> {
         match self.do_decode_lossy(data) {
             Ok(result) => return Ok((result, None)),
             // Preserve the cancellation trace — don't retry the general path.
-            Err(e) if matches!(e.error(), DecodeError::Cancelled(_)) => return Err(e),
+            Err(e) if matches!(e.error(), DecodeError::Cancelled(_)) => {
+                return Err(zencodec::CodecError::of(e));
+            }
             Err(_) => {}
         }
 
         // General path (lossless VP8L, animation, etc) — single-pass RGB / RGBA / BGRA.
-        self.do_decode_general(data).map(|out| (out, None))
+        self.do_decode_general(data)
+            .map(|out| (out, None))
+            .map_err(zencodec::CodecError::of)
     }
 
     /// Fast early-stop VP8 strip decode for partial `crop_hint` requests:
@@ -1438,10 +1491,7 @@ impl WebpDecoder<'_> {
     pub(super) fn decode_with_orientation(
         self,
     ) -> Result<OrientedDecode, At<zencodec::CodecError>> {
-        let (output, already_cropped) = self
-            .do_decode(&self.data)
-            .at()
-            .map_err(zencodec::CodecError::of)?;
+        let (output, already_cropped) = self.do_decode(&self.data)?;
         let (output, crop_applied) = if already_cropped.is_some() {
             (output, already_cropped)
         } else {
@@ -1795,17 +1845,7 @@ fn push_vp8l_direct_to_sink(
     use crate::decoder::lossless::{EmitRowsFn, emit_bgra_rows, emit_rgb_rows, emit_rgba_rows};
     use crate::decoder::vp8v2::OutputFormat;
 
-    if let Some(max) = job.effective_input_size_limit()
-        && data.len() as u64 > max
-    {
-        return Err(zencodec::CodecError::of(at!(
-            DecodeError::InvalidParameter(alloc::format!(
-                "input size {} exceeds limit {}",
-                data.len(),
-                max
-            ))
-        )));
-    }
+    check_input_size_limit(data.len(), job.effective_input_size_limit())?;
 
     if let Some(ref p) = job.pulse {
         enough::Stop::check(p)
@@ -1841,9 +1881,9 @@ fn push_vp8l_direct_to_sink(
     if resolve_crop_rect(job.crop_hint, width, height).is_some() {
         return Ok(DirectPushOutcome::Fallback);
     }
-    job.limits.check_dimensions(width, height).map_err(|e| {
-        zencodec::CodecError::of(at!(DecodeError::InvalidParameter(alloc::format!("{e}"))))
-    })?;
+    job.effective_limits()
+        .check_dimensions(width, height)
+        .map_err(wrap_limit_error)?;
 
     let native_info = decoder.info();
     let raw_info = to_image_info(&native_info, None);

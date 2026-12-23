@@ -905,6 +905,7 @@ impl zencodec::encode::EncodeJob for WebpEncodeJob {
                 .unwrap_or_default()
                 .resolve_color(zencodec::ColorEmitPolicy::Balanced),
             frames: 0,
+            accumulated_pixels: 0,
             frame_color: None,
             failed: false,
             pack_scratch: Vec::new(),

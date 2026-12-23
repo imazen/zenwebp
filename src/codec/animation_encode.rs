@@ -44,6 +44,7 @@ pub struct WebpAnimationFrameEncoder {
     pub(super) cicp: Option<zencodec::Cicp>,
     pub(super) color_policy: zencodec::ColorEmitPolicy,
     pub(super) frames: u32,
+    pub(super) accumulated_pixels: u64,
     pub(super) frame_color: Option<ColorSpace>,
     pub(super) failed: bool,
     /// Reusable scratch buffer for packing padded or banded frames across pushes.
@@ -140,18 +141,25 @@ impl WebpAnimationFrameEncoder {
                 ))
             )));
         }
+        let frame_pixels = u64::from(pixels.width()).saturating_mul(u64::from(pixels.height()));
+        let next_pixels = self
+            .accumulated_pixels
+            .checked_add(frame_pixels)
+            .ok_or_else(|| {
+                super::wrap_limit_error(zencodec::LimitExceeded::TotalPixels {
+                    actual: u64::MAX,
+                    max: self.limits.max_total_pixels.unwrap_or(u64::MAX),
+                })
+            })?;
         self.limits
             .check_frames(frames)
             .and_then(|_| {
                 self.limits
                     .check_dimensions(pixels.width(), pixels.height())
             })
-            .map_err(|e| {
-                zencodec::CodecError::of(at!(EncodeError::LimitExceeded(
-                    e.kind(),
-                    alloc::format!("{e}")
-                )))
-            })?;
+            .and_then(|_| self.limits.check_animation_ms(u64::from(next_ms)))
+            .and_then(|_| self.limits.check_total_pixels(next_pixels))
+            .map_err(super::wrap_limit_error)?;
         if self
             .canvas_size
             .is_some_and(|size| size != (pixels.width(), pixels.height()))
@@ -278,6 +286,7 @@ impl WebpAnimationFrameEncoder {
         self.cumulative_ms = next_ms;
         self.last_frame_duration_ms = duration_ms;
         self.frames = frames;
+        self.accumulated_pixels = next_pixels;
         self.frame_color = Some(desc.color().clone());
         if let Some(pulse) = &self.pulse {
             how_far::Report::advance(pulse, 1);
