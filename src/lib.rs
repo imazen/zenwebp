@@ -17,7 +17,7 @@
 //! # Features
 //!
 //! - `std` (default): Enables [`EncodeRequest::encode_to`]. Everything else works without it.
-//! - `pixel-types`: Type-safe pixel formats via the `rgb` crate.
+//! - `pixel-types`: Type-safe pixel encoding traits via the `rgb` crate.
 //!
 //! # no_std Support
 //!
@@ -43,22 +43,31 @@
 //! # Ok::<(), whereat::At<zenwebp::EncodeError>>(())
 //! ```
 //!
+//! For zero-copy encoding from a [`zenpixels::PixelView`] (preserving color
+//! space metadata automatically), prefer [`EncodeRequest::lossy_view`] /
+//! [`EncodeRequest::lossless_view`].
+//!
 //! # Decoding
 //!
-//! Use [`decoder::decode`] for color-tagged decoding into a [`zenpixels::PixelBuf`]
-//! (samples are unchanged; no color management is applied; preserves native
-//! `RGB8`/`RGBA8`, tags embedded `ICCP` profiles or implicit sRGB via
-//! `ColorOrigin`, and attaches pending EXIF orientation):
+//! Use [`decoder::decode`] (or `decoder::decode_rgba` / `decode_rgb` /
+//! `decode_bgra` / `decode_bgr` / `decode_yuv420`) for color-tagged decoding
+//! into a [`zenpixels::PixelBuf`] (or [`zenpixels::PlanarBuf`]): samples are
+//! unchanged, no color management is applied, embedded `ICCP` profiles (or
+//! implicit sRGB when untagged) and [`ColorOrigin`](zenpixels::ColorOrigin) are
+//! attached, and pending EXIF [`Orientation`] is preserved:
 //!
 //! ```rust,no_run
 //! let webp_data: &[u8] = &[]; // your WebP data
 //! let pixels = zenwebp::decoder::decode(webp_data)?;
-//! println!("{}x{} ({:?})", pixels.width(), pixels.height(), pixels.format());
+//! println!(
+//!     "{}x{} ({:?}, orient={:?})",
+//!     pixels.width(),
+//!     pixels.height(),
+//!     pixels.format(),
+//!     pixels.orientation(),
+//! );
 //! # Ok::<(), whereat::At<zenwebp::DecodeError>>(())
 //! ```
-//!
-//! For flat raw byte tuples `(Vec<u8>, width, height)` (without color-space
-//! metadata), use the [`oneshot`] adapter module (`oneshot::decode_rgba`, etc.).
 //!
 //! Or [`WebPDecoder`] for two-phase decoding (inspect headers before allocating):
 //!
@@ -176,20 +185,17 @@ mod slice_reader;
 #[cfg(test)]
 pub(crate) mod test_token_lock;
 
-/// Type-safe pixel format traits for decoding and encoding.
+/// Type-safe pixel format traits for encoding.
 #[cfg(feature = "pixel-types")]
 pub mod pixel;
 
 /// Resource estimation heuristics for encoding and decoding operations.
 pub mod heuristics;
 
-/// One-shot decode convenience functions (`decode_rgba`, `decode_rgb`, etc.).
-pub mod oneshot;
-
 // Re-export core decoder types
 pub use decoder::{
-    DecodeConfig, DecodeError, DecodeRequest, DecodeResult, ImageInfo, Limits, StreamingDecoder,
-    WebPDecoder,
+    DecodeConfig, DecodeError, DecodeRequest, DecodeResult, DecodedInfo, ImageInfo, Limits,
+    StreamingDecoder, WebPDecoder,
 };
 
 // Re-export Orientation from zenpixels (canonical EXIF orientation for the zen ecosystem)

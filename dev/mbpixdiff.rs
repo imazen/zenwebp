@@ -142,8 +142,12 @@ fn main() {
 
     // zenwebp's decoder is bit-exact vs libwebp's for a GIVEN bitstream, so any
     // pixel difference here is the two ENCODERS disagreeing, not the decoders.
-    let (zpix, zw, zh) = zenwebp::oneshot::decode_rgba(&zen).unwrap();
-    let (lpix, lw, lh) = zenwebp::oneshot::decode_rgba(&lib).unwrap();
+    let __zpix_buf = zenwebp::decoder::decode_rgba(&zen).unwrap();
+    let (zw, zh) = (__zpix_buf.width(), __zpix_buf.height());
+    let zpix = __zpix_buf.into_vec::<u8>().unwrap();
+    let __lpix_buf = zenwebp::decoder::decode_rgba(&lib).unwrap();
+    let (lw, lh) = (__lpix_buf.width(), __lpix_buf.height());
+    let lpix = __lpix_buf.into_vec::<u8>().unwrap();
     assert_eq!((zw, zh), (lw, lh));
     let stride = (zw as usize) * 4;
 

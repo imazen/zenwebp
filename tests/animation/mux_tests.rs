@@ -1269,7 +1269,9 @@ fn single_frame_lossless_animation_produces_static_vp8l() {
     assert!(!data.windows(4).any(|w| w == b"ANIM"));
 
     // Lossless round-trip: pixels must match exactly
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&data).unwrap();
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&data).unwrap();
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (8, 8));
     assert_eq!(decoded, rgba);
 }
@@ -1314,8 +1316,12 @@ fn single_frame_matches_static_encoder_output() {
     let anim_webp = enc.finalize(100).unwrap();
 
     // Both must decode to the same pixels
-    let (static_px, sw, sh) = zenwebp::oneshot::decode_rgba(&static_webp).unwrap();
-    let (anim_px, aw, ah) = zenwebp::oneshot::decode_rgba(&anim_webp).unwrap();
+    let __static_px_buf = zenwebp::decoder::decode_rgba(&static_webp).unwrap();
+    let (sw, sh) = (__static_px_buf.width(), __static_px_buf.height());
+    let static_px = __static_px_buf.into_vec::<u8>().unwrap();
+    let __anim_px_buf = zenwebp::decoder::decode_rgba(&anim_webp).unwrap();
+    let (aw, ah) = (__anim_px_buf.width(), __anim_px_buf.height());
+    let anim_px = __anim_px_buf.into_vec::<u8>().unwrap();
     assert_eq!((sw, sh), (aw, ah));
     assert_eq!(
         static_px, anim_px,

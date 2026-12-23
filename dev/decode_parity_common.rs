@@ -210,28 +210,6 @@ fn to_rgba(px: &[u8], layout: &str) -> Vec<u8> {
     }
 }
 
-/// A zenwebp `decode_*_into(data, output, stride_pixels)` entry point.
-type IntoFn = fn(&[u8], &mut [u8], u32) -> zenwebp::DecodeResult<(u32, u32)>;
-
-/// `*_into` with a padded stride: fill with a sentinel, decode, require the
-/// padding to be untouched, and return the tight rows.
-fn into_stride(data: &[u8], bpp: usize, f: IntoFn) -> Out {
-    let info = zenwebp::ImageInfo::from_webp(data).map_err(e)?;
-    let (w, h) = (info.width as usize, info.height as usize);
-    let stride = w + 3;
-    let mut buf = vec![0xA5u8; stride * h * bpp];
-    let (rw, rh) = f(data, &mut buf, stride as u32).map_err(e)?;
-    let mut tight = Vec::with_capacity(w * h * bpp);
-    for y in 0..h {
-        let row = &buf[y * stride * bpp..(y + 1) * stride * bpp];
-        if row[w * bpp..].iter().any(|&b| b != 0xA5) {
-            return Err(format!("padding clobbered in row {y}"));
-        }
-        tight.extend_from_slice(&row[..w * bpp]);
-    }
-    Ok((tight, rw, rh))
-}
-
 struct CollectSink {
     buf: Vec<u8>,
     w: u32,
@@ -352,26 +330,69 @@ pub fn pack_planes(
 /// Decode `data` through zenwebp in `mode`.
 pub fn zen_decode(mode: &str, data: &[u8]) -> Out {
     use zenpixels::PixelFormat as P;
-    use zenwebp::oneshot as o;
+    use zenwebp::decoder as dec;
     use zenwebp::zencodec::WebpDecoderConfig as Zc;
+    let flat = |r: zenwebp::DecodeResult<zenpixels::PixelBuf>| -> Out {
+        let b = r.map_err(e)?;
+        let (w, h) = (b.width(), b.height());
+        Ok((b.into_vec::<u8>().map_err(e)?, w, h))
+    };
+    let to_argb = |(mut rgba, w, h): (Vec<u8>, u32, u32)| {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [px[3], px[0], px[1], px[2]];
+        }
+        (rgba, w, h)
+    };
+    let pack16 = |(rgba, w, h): (Vec<u8>, u32, u32), pack: fn(&[u8; 4]) -> [u8; 2]| {
+        let mut out = Vec::with_capacity((w * h * 2) as usize);
+        for px in rgba.as_chunks::<4>().0 {
+            out.extend_from_slice(&pack(px));
+        }
+        (out, w, h)
+    };
+    let view_into = |data: &[u8], fmt: P| -> Out {
+        let info = zenwebp::ImageInfo::from_webp(data).map_err(e)?;
+        let (w, h) = (info.width, info.height);
+        let bpp = fmt.layout().bytes_per_pixel();
+        let stride = (w as usize + 7) * bpp;
+        let mut buf = vec![0u8; stride * h as usize];
+        let mut view = zenpixels::PixelViewMut::new(&mut buf, w, h, stride, &fmt).map_err(e)?;
+        zenwebp::decoder::decode_into(data, &mut view).map_err(e)?;
+        let mut tight = Vec::with_capacity(w as usize * h as usize * bpp);
+        for y in 0..h as usize {
+            tight.extend_from_slice(&buf[y * stride..][..w as usize * bpp]);
+        }
+        Ok((tight, w, h))
+    };
     let simple = || DecodeConfig::default().upsampling(UpsamplingMethod::Simple);
     let dither = |s| DecodeConfig::default().with_dithering_strength(s);
     match mode {
-        "rgba" => o::decode_rgba(data).map_err(e),
-        "rgb" => o::decode_rgb(data).map_err(e),
-        "bgra" => o::decode_bgra(data).map_err(e),
-        "bgr" => o::decode_bgr(data).map_err(e),
-        "argb" => o::decode_argb(data).map_err(e),
-        "rgba_premul" => o::decode_rgba_premultiplied(data).map_err(e),
-        "bgra_premul" => o::decode_bgra_premultiplied(data).map_err(e),
-        "argb_premul" => o::decode_argb_premultiplied(data).map_err(e),
-        "rgb565" => o::decode_rgb565(data).map_err(e),
-        "rgba4444" => o::decode_rgba4444(data).map_err(e),
-        "rgba_into_stride" => into_stride(data, 4, o::decode_rgba_into),
-        "rgb_into_stride" => into_stride(data, 3, o::decode_rgb_into),
-        "bgra_into_stride" => into_stride(data, 4, o::decode_bgra_into),
-        "argb_into_stride" => into_stride(data, 4, o::decode_argb_into),
-        "bgr_into_stride" => into_stride(data, 3, o::decode_bgr_into),
+        "rgba" => flat(dec::decode_rgba(data)),
+        "rgb" => flat(dec::decode_rgb(data)),
+        "bgra" => flat(dec::decode_bgra(data)),
+        "bgr" => flat(dec::decode_bgr(data)),
+        "argb" => flat(dec::decode_rgba(data)).map(to_argb),
+        "rgba_premul" => flat(dec::decode_rgba_premultiplied(data)),
+        "bgra_premul" => flat(dec::decode_bgra_premultiplied(data)),
+        "argb_premul" => flat(dec::decode_rgba_premultiplied(data)).map(to_argb),
+        "rgb565" => flat(dec::decode_rgba(data)).map(|img| {
+            pack16(img, |p| {
+                [
+                    (p[0] & 0xf8) | (p[1] >> 5),
+                    ((p[1] << 3) & 0xe0) | (p[2] >> 3),
+                ]
+            })
+        }),
+        "rgba4444" => flat(dec::decode_rgba(data)).map(|img| {
+            pack16(img, |p| {
+                [(p[0] & 0xf0) | (p[1] >> 4), (p[2] & 0xf0) | (p[3] >> 4)]
+            })
+        }),
+        "rgba_into_stride" => view_into(data, P::RGBA8_SRGB),
+        "rgb_into_stride" => view_into(data, P::RGB8_SRGB),
+        "bgra_into_stride" => view_into(data, P::BGRA8_SRGB),
+        "argb_into_stride" => view_into(data, P::RGBA8_SRGB).map(to_argb),
+        "bgr_into_stride" => view_into(data, P::BGR8_SRGB),
         "streaming_rgba" => {
             let mut s = StreamingDecoder::new();
             for chunk in data.chunks(977) {
@@ -414,11 +435,23 @@ pub fn zen_decode(mode: &str, data: &[u8]) -> Out {
         "rgb_dither100" => request(data, dither(100), true),
         "rgba_nofancy_dither100" => request(data, simple().with_dithering_strength(100), false),
         "yuv" => {
-            let p = o::decode_yuv420(data).map_err(e)?;
-            let (w, h) = (p.y_width as usize, p.y_height as usize);
-            let uvw = p.uv_width as usize;
-            let packed = pack_planes(&p.y, w, &p.u, uvw, &p.v, uvw, w, h).ok_or("short plane")?;
-            Ok((packed, p.y_width, p.y_height))
+            let p = zenwebp::decoder::decode_yuv420(data).map_err(e)?;
+            let (w, h) = (p.width() as usize, p.height() as usize);
+            let v = p.as_view();
+            let (yv, cbv, crv, _) = v.ycbcra_planes().ok_or("missing YCbCr planes")?;
+            let uvw = cbv.width() as usize;
+            let packed = pack_planes(
+                yv.as_strided().ok_or("non-strided Y")?.0,
+                w,
+                cbv.as_strided().ok_or("non-strided Cb")?.0,
+                uvw,
+                crv.as_strided().ok_or("non-strided Cr")?.0,
+                uvw,
+                w,
+                h,
+            )
+            .ok_or("short plane")?;
+            Ok((packed, p.width(), p.height()))
         }
         "anim" => {
             let mut d = AnimationDecoder::new(data).map_err(e)?;

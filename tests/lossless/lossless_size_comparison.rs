@@ -148,7 +148,9 @@ fn lossless_roundtrip_all_methods() {
             webp.push(0);
         }
 
-        let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode failed");
+        let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode failed");
+        let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+        let decoded = __decoded_buf.into_vec::<u8>().unwrap();
         assert_eq!(dw, width);
         assert_eq!(dh, height);
 

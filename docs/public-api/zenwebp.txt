@@ -6,35 +6,34 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1157 lines (supported surface) | zenwebp.features.txt 45 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,pixel-types,std) | zenwebp.internal.txt 955 lines (1191 hidden + 310 excluded-feature)
+# files: zenwebp.txt 1131 lines (supported surface) | zenwebp.features.txt 44 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,pixel-types,std) | zenwebp.internal.txt 956 lines (1192 hidden + 310 excluded-feature)
 
 ## summary
 #
-#   pub modules                                17
+#   pub modules                                16
 #   pub types (struct/enum/trait/alias)        92
-#   pub consts/statics                         86
-#   free functions                             72
-#   inherent methods                          375
-#   struct fields                             275
+#   pub consts/statics                         83
+#   free functions                             52
+#   inherent methods                          379
+#   struct fields                             268
 #   enum variants                             195
 #   re-exports                                 20
-#   trait roster entries (type × trait)       319
+#   trait roster entries (type × trait)       317
 #   auto-trait-complete types                  46
 #   auto-trait exceptions                      15
 #
 # per-module pub lines:
-#   (root)                          466
-#   decoder                          90
+#   (root)                          472
+#   decoder                          81
 #   detect                           25
 #   encoder                         291
 #   heuristics                       14
 #   metadata                         10
 #   mux                             151
-#   oneshot                          17
-#   pixel                            11
+#   pixel                             4
 #   zencodec                         57
 
-## items (1069 lines)
+## items (1043 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -108,15 +107,18 @@ pub fn DecodeRequest<'a>::decode(self) -> DecodeResult<zenpixels::pixel::buf::Pi
 pub fn DecodeRequest<'a>::decode_bgr(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_bgra(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_bgra_premultiplied(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn DecodeRequest<'a>::decode_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<zenpixels::color::PixelFormat>
+pub fn DecodeRequest<'a>::decode_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<DecodedInfo>
 pub fn DecodeRequest<'a>::decode_rgb(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_rgba(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_rgba_premultiplied(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn DecodeRequest<'a>::decode_yuv420(self) -> DecodeResult<decoder::YuvPlanes>
+pub fn DecodeRequest<'a>::decode_yuv420(self) -> DecodeResult<zenpixels::planar::PlanarBuf>
 pub fn DecodeRequest<'a>::info(self) -> DecodeResult<ImageInfo>
 pub fn DecodeRequest<'a>::new(&'a DecodeConfig, &'a [u8]) -> Self
 pub fn DecodeRequest<'a>::pulse(self, &'a dyn how_far::pulse::Pulse) -> Self
 pub fn DecodeRequest<'a>::stop(self, &'a dyn enough::Stop) -> Self
+pub fn DecodedInfo::color_origin(&self) -> &zenpixels::color::ColorOrigin
+pub fn DecodedInfo::format(&self) -> &zenpixels::color::PixelFormat
+pub fn DecodedInfo::orientation(&self) -> zenpixels::orientation::Orientation
 pub decoder::ImageInfo::exif: core::option::Option<alloc::vec::Vec<u8>>
 pub decoder::ImageInfo::format: decoder::BitstreamFormat
 pub decoder::ImageInfo::frame_count: u32
@@ -151,7 +153,7 @@ pub fn Limits::none() -> Self
 pub fn StreamingDecoder::append(&mut self, &[u8]) -> core::result::Result<decoder::StreamStatus, whereat::at::At<DecodeError>>
 pub fn StreamingDecoder::bytes_buffered(&self) -> usize
 pub fn StreamingDecoder::finish(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn StreamingDecoder::finish_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<zenpixels::color::PixelFormat>
+pub fn StreamingDecoder::finish_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<DecodedInfo>
 pub fn StreamingDecoder::finish_rgb(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn StreamingDecoder::finish_rgba(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn StreamingDecoder::info(&self) -> DecodeResult<ImageInfo>
@@ -186,25 +188,15 @@ pub fn WebPDecoder<'a>::set_memory_limit(&mut self, usize)
 pub fn WebPDecoder<'a>::set_pulse(&mut self, core::option::Option<&'a dyn how_far::pulse::Pulse>)
 pub fn WebPDecoder<'a>::set_stop(&mut self, core::option::Option<&'a dyn enough::Stop>)
 pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Option<alloc::vec::Vec<u8>>>
-pub struct decoder::YuvPlanes
-pub decoder::YuvPlanes::u: alloc::vec::Vec<u8>
-pub decoder::YuvPlanes::uv_height: u32
-pub decoder::YuvPlanes::uv_width: u32
-pub decoder::YuvPlanes::v: alloc::vec::Vec<u8>
-pub decoder::YuvPlanes::y: alloc::vec::Vec<u8>
-pub decoder::YuvPlanes::y_height: u32
-pub decoder::YuvPlanes::y_width: u32
-pub fn decoder::YuvPlanes::as_planar_view(&self) -> core::result::Result<zenpixels::planar::PlanarView<'_>, whereat::at::At<zenpixels::pixel_ops::BufferError>>
-pub fn decoder::YuvPlanes::into_planar_buf(self) -> core::result::Result<zenpixels::planar::PlanarBuf, whereat::at::At<zenpixels::pixel_ops::BufferError>>
-pub fn decoder::decode(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf> [also: oneshot]
+pub fn decoder::decode(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn decoder::decode_bgr(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn decoder::decode_bgra(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn decoder::decode_bgra_premultiplied(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn decoder::decode_into(&[u8], &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<zenpixels::color::PixelFormat>
+pub fn decoder::decode_into(&[u8], &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<DecodedInfo>
 pub fn decoder::decode_rgb(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn decoder::decode_rgba(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn decoder::decode_rgba_premultiplied(&[u8]) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn decoder::decode_yuv420(&[u8]) -> DecodeResult<decoder::YuvPlanes> [also: oneshot]
+pub fn decoder::decode_yuv420(&[u8]) -> DecodeResult<zenpixels::planar::PlanarBuf>
 pub mod detect
 pub enum detect::BitstreamType
 pub detect::BitstreamType::Lossless
@@ -749,33 +741,10 @@ pub fn mux::WebPMux::set_xmp(&mut self, alloc::vec::Vec<u8>)
 pub fn mux::WebPMux::unknown_chunks(&self) -> impl core::iter::traits::exact_size::ExactSizeIterator<Item = ([u8; 4], &[u8])> + '_
 pub fn mux::WebPMux::xmp(&self) -> core::option::Option<&[u8]>
 pub type mux::MuxResult<T> = core::result::Result<T, whereat::at::At<mux::MuxError>>
-pub mod oneshot
-pub fn oneshot::decode_argb(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_argb_into(&[u8], &mut [u8], u32) -> DecodeResult<(u32, u32)>
-pub fn oneshot::decode_argb_premultiplied(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_bgr(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_bgr_into(&[u8], &mut [u8], u32) -> DecodeResult<(u32, u32)>
-pub fn oneshot::decode_bgra(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_bgra_into(&[u8], &mut [u8], u32) -> DecodeResult<(u32, u32)>
-pub fn oneshot::decode_bgra_premultiplied(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_rgb(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_rgb565(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_rgb_into(&[u8], &mut [u8], u32) -> DecodeResult<(u32, u32)>
-pub fn oneshot::decode_rgba(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_rgba4444(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
-pub fn oneshot::decode_rgba_into(&[u8], &mut [u8], u32) -> DecodeResult<(u32, u32)>
-pub fn oneshot::decode_rgba_premultiplied(&[u8]) -> DecodeResult<(alloc::vec::Vec<u8>, u32, u32)>
 pub mod pixel
-pub trait pixel::DecodePixel: core::marker::Copy + 'static + pixel::private::Sealed
-pub const pixel::DecodePixel::CHANNELS: usize
-pub const pixel::DecodePixel::HAS_ALPHA: bool
-pub const pixel::DecodePixel::IS_BGR: bool
 pub trait pixel::EncodePixel: core::marker::Copy + 'static + pixel::private::Sealed
 pub const pixel::EncodePixel::CHANNELS: usize
 pub fn pixel::EncodePixel::color_type() -> PixelLayout
-pub fn pixel::decode<P: pixel::DecodePixel>(&[u8]) -> DecodeResult<(alloc::vec::Vec<P>, u32, u32)> where [u8]: rgb::legacy::internal::convert::AsPixels<P>
-pub fn pixel::decode_append<P: pixel::DecodePixel>(&[u8], &mut alloc::vec::Vec<P>) -> DecodeResult<(u32, u32)> where [u8]: rgb::legacy::internal::convert::AsPixels<P>
-pub fn pixel::decode_into<P: pixel::DecodePixel>(&[u8], &mut [P], u32) -> DecodeResult<(u32, u32)> where [P]: rgb::legacy::internal::pixel::ComponentBytes<u8>
 pub fn pixel::encode<P: pixel::EncodePixel>(&[P], u32, u32) -> EncodeResult<alloc::vec::Vec<u8>> where [P]: rgb::legacy::internal::pixel::ComponentBytes<u8>
 pub mod zencodec
 pub struct zencodec::WebpAnimationFrameDecoder
@@ -966,15 +935,19 @@ pub fn DecodeRequest<'a>::decode(self) -> DecodeResult<zenpixels::pixel::buf::Pi
 pub fn DecodeRequest<'a>::decode_bgr(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_bgra(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_bgra_premultiplied(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn DecodeRequest<'a>::decode_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<zenpixels::color::PixelFormat>
+pub fn DecodeRequest<'a>::decode_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<DecodedInfo>
 pub fn DecodeRequest<'a>::decode_rgb(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_rgba(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn DecodeRequest<'a>::decode_rgba_premultiplied(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn DecodeRequest<'a>::decode_yuv420(self) -> DecodeResult<decoder::YuvPlanes>
+pub fn DecodeRequest<'a>::decode_yuv420(self) -> DecodeResult<zenpixels::planar::PlanarBuf>
 pub fn DecodeRequest<'a>::info(self) -> DecodeResult<ImageInfo>
 pub fn DecodeRequest<'a>::new(&'a DecodeConfig, &'a [u8]) -> Self
 pub fn DecodeRequest<'a>::pulse(self, &'a dyn how_far::pulse::Pulse) -> Self
 pub fn DecodeRequest<'a>::stop(self, &'a dyn enough::Stop) -> Self
+#[non_exhaustive] pub struct DecodedInfo [also: decoder]
+pub fn DecodedInfo::color_origin(&self) -> &zenpixels::color::ColorOrigin
+pub fn DecodedInfo::format(&self) -> &zenpixels::color::PixelFormat
+pub fn DecodedInfo::orientation(&self) -> zenpixels::orientation::Orientation
 pub struct EncodeRequest<'a> [also: encoder]
 pub fn EncodeRequest<'a>::encode(self) -> EncodeResult<alloc::vec::Vec<u8>>
 pub fn EncodeRequest<'a>::encode_into(self, &mut alloc::vec::Vec<u8>) -> EncodeResult<()>
@@ -1067,7 +1040,7 @@ pub struct StreamingDecoder [also: decoder]
 pub fn StreamingDecoder::append(&mut self, &[u8]) -> core::result::Result<decoder::StreamStatus, whereat::at::At<DecodeError>>
 pub fn StreamingDecoder::bytes_buffered(&self) -> usize
 pub fn StreamingDecoder::finish(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
-pub fn StreamingDecoder::finish_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<zenpixels::color::PixelFormat>
+pub fn StreamingDecoder::finish_into(self, &mut zenpixels::pixel::view::PixelViewMut<'_>) -> DecodeResult<DecodedInfo>
 pub fn StreamingDecoder::finish_rgb(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn StreamingDecoder::finish_rgba(self) -> DecodeResult<zenpixels::pixel::buf::PixelBuf>
 pub fn StreamingDecoder::info(&self) -> DecodeResult<ImageInfo>
@@ -1112,6 +1085,7 @@ CostModel: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 DecodeConfig: Clone, Debug, Default, Forget, Move, PartialEq
 DecodeError: Debug, Display, Error, Forget, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, Move, zencodec::error::CategorizedError
 DecodeRequest<'a>: Forget, Move
+DecodedInfo: Clone, Debug, Eq, Forget, Move, PartialEq
 EncodeError: Debug, Display, Error, Forget, From<core::io::error::Error>, From<enough::reason::StopReason>, From<zencodec::capabilities::UnsupportedOperation>, Move, zencodec::error::CategorizedError
 EncodeRequest<'a>: Forget, Move
 ImageInfo: Clone, Debug, Forget, Move
@@ -1128,7 +1102,6 @@ decoder::BitstreamFormat: Clone, Copy, Debug, Default, Display, Eq, Forget, Move
 decoder::LoopCount: Clone, Copy, Debug, Display, Eq, Forget, From<u16>, Move, PartialEq
 decoder::StreamStatus: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
 decoder::UpsamplingMethod: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-decoder::YuvPlanes: Clone, Debug, Forget, Move
 detect::BitstreamType: Clone, Debug, Forget, Move
 detect::ProbeError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq, zencodec::error::CategorizedError
 detect::WebPProbe: Clone, Debug, Forget, Move, zencodec::detect::SourceEncodingDetails
@@ -1161,12 +1134,12 @@ mux::MuxOptions: Clone, Debug, Default, Eq, Forget, Move, PartialEq
 mux::WebPDemuxer<'a>: Forget, Move
 mux::WebPMux: Forget, Move
 rgb::formats::argb::Argb<u8>: pixel::EncodePixel
-rgb::formats::bgr::Bgr<u8>: pixel::DecodePixel, pixel::EncodePixel
-rgb::formats::bgra::Bgra<u8>: pixel::DecodePixel, pixel::EncodePixel
+rgb::formats::bgr::Bgr<u8>: pixel::EncodePixel
+rgb::formats::bgra::Bgra<u8>: pixel::EncodePixel
 rgb::formats::gray::Gray_v08<u8>: pixel::EncodePixel
 rgb::formats::gray_alpha::GrayAlpha_v08<u8>: pixel::EncodePixel
-rgb::formats::rgb::Rgb<u8>: pixel::DecodePixel, pixel::EncodePixel
-rgb::formats::rgba::Rgba<u8>: pixel::DecodePixel, pixel::EncodePixel
+rgb::formats::rgb::Rgb<u8>: pixel::EncodePixel
+rgb::formats::rgba::Rgba<u8>: pixel::EncodePixel
 whereat::at::At<zencodec::error::CodecError>: From<DecodeError>, From<EncodeError>
 zencodec::WebpAnimationFrameDecoder: Forget, Move, zencodec::traits::decoder::AnimationFrameDecoder
 zencodec::WebpAnimationFrameEncoder: Forget, Move, zencodec::traits::encoder::AnimationFrameEncoder

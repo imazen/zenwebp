@@ -102,7 +102,9 @@ fn encode_roundtrip(pixels_bytes: &[u8], descriptor: PixelFormat, lossless: bool
         .expect("encode")
         .data()
         .to_vec();
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&bytes).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&bytes).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (W, H));
     decoded
 }

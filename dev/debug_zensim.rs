@@ -33,7 +33,9 @@ fn main() {
         let cfg = LossyConfig::new().with_quality(q).with_method(4);
         let req = EncodeRequest::lossy(&cfg, &buf, PixelLayout::Rgb8, w, h);
         let webp = req.encode().unwrap();
-        let (rgb, w2, h2) = zenwebp::oneshot::decode_rgb(&webp).unwrap();
+        let __rgb_buf = zenwebp::decoder::decode_rgb(&webp).unwrap();
+        let (w2, h2) = (__rgb_buf.width(), __rgb_buf.height());
+        let rgb = __rgb_buf.into_vec::<u8>().unwrap();
         assert_eq!((w2, h2), (w, h));
         let mut dec_chunks: Vec<[u8; 3]> = Vec::with_capacity((w2 * h2) as usize);
         for px in rgb.as_chunks::<3>().0.iter() {

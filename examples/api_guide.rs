@@ -267,19 +267,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .encode()?
     };
 
-    // 3.1 Convenience functions (simplest API)
+    // 3.1 Color- and orientation-tagged convenience functions (simplest API)
     println!("3.1 Convenience functions");
-    let (pixels, w, h) = zenwebp::oneshot::decode_rgb(&test_webp)?;
-    println!("  ✓ decode_rgb() → {}x{}, {} bytes", w, h, pixels.len());
+    let buf = zenwebp::decoder::decode_rgb(&test_webp)?;
+    println!(
+        "  ✓ decode_rgb() → {}x{} ({:?}, orient={:?})",
+        buf.width(),
+        buf.height(),
+        buf.format(),
+        buf.orientation(),
+    );
 
-    let (pixels, w, h) = zenwebp::oneshot::decode_rgba(&test_webp)?;
-    println!("  ✓ decode_rgba() → {}x{}, {} bytes", w, h, pixels.len());
+    let buf = zenwebp::decoder::decode_rgba(&test_webp)?;
+    println!(
+        "  ✓ decode_rgba() → {}x{} ({:?})",
+        buf.width(),
+        buf.height(),
+        buf.format(),
+    );
 
-    let (pixels, w, h) = zenwebp::oneshot::decode_bgr(&test_webp)?;
-    println!("  ✓ decode_bgr() → {}x{}, {} bytes", w, h, pixels.len());
+    let buf = zenwebp::decoder::decode_bgr(&test_webp)?;
+    println!("  ✓ decode_bgr() → {}x{}", buf.width(), buf.height());
 
-    let (pixels, w, h) = zenwebp::oneshot::decode_bgra(&test_webp)?;
-    println!("  ✓ decode_bgra() → {}x{}, {} bytes\n", w, h, pixels.len());
+    let buf = zenwebp::decoder::decode_bgra(&test_webp)?;
+    println!("  ✓ decode_bgra() → {}x{}\n", buf.width(), buf.height());
 
     // 3.2 WebPDecoder (full control)
     println!("3.2 WebPDecoder API");
@@ -294,11 +305,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     decoder.read_image(&mut output)?;
     println!("  ✓ Decoded {} bytes\n", output.len());
 
-    // 3.3 Decode into pre-allocated buffer
+    // 3.3 Decode into pre-allocated PixelViewMut buffer (returns DecodedInfo)
     println!("3.3 Decode into buffer");
     let mut buffer = vec![0u8; width as usize * height as usize * 4];
-    zenwebp::oneshot::decode_rgba_into(&test_webp, &mut buffer, width)?;
-    println!("  ✓ Decoded into buffer → {} bytes\n", buffer.len());
+    let dst_fmt = zenpixels::PixelFormat::RGBA8_SRGB;
+    let mut view = zenpixels::PixelViewMut::from_bytes(&mut buffer, width, height, &dst_fmt)
+        .expect("valid destination view");
+    let info = zenwebp::decoder::decode_into(&test_webp, &mut view)?;
+    println!(
+        "  ✓ Decoded into buffer → {} bytes (orient={:?})\n",
+        buffer.len(),
+        info.orientation(),
+    );
 
     // 3.4 Metadata extraction
     println!("3.4 Metadata extraction");
@@ -558,8 +576,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("7.2 Decode error handling");
 
     // Invalid data
-    let result: Result<(Vec<u8>, u32, u32), whereat::At<DecodeError>> =
-        zenwebp::oneshot::decode_rgba(b"not a webp");
+    let result: Result<zenpixels::PixelBuf, whereat::At<DecodeError>> =
+        zenwebp::decoder::decode_rgba(b"not a webp");
     if let Err(e) = result {
         println!("  ✓ Invalid data: {}", e);
     }

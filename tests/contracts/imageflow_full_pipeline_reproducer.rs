@@ -16,7 +16,9 @@ fn rgba_to_bgra_inplace(bytes: &mut [u8]) {
 #[test]
 fn reencode_rose_lossless_bgra_dispatch() {
     let data = std::fs::read("tests/images/gallery2/1_webp_ll.webp").expect("read rose");
-    let (rgba, w, h) = zenwebp::oneshot::decode_rgba(&data).expect("decode rose");
+    let __rgba_buf = zenwebp::decoder::decode_rgba(&data).expect("decode rose");
+    let (w, h) = (__rgba_buf.width(), __rgba_buf.height());
+    let rgba = __rgba_buf.into_vec::<u8>().unwrap();
     eprintln!("decoded rose: {w}x{h}, {} bytes", rgba.len());
 
     // Sample: what does the decoded image look like? Pick a pixel we expect
@@ -50,7 +52,9 @@ fn reencode_rose_lossless_bgra_dispatch() {
     let webp = output.data();
 
     // Decode the re-encoded output back to RGBA and compare to original.
-    let (redecoded, dw, dh) = zenwebp::oneshot::decode_rgba(webp).expect("decode output");
+    let __redecoded_buf = zenwebp::decoder::decode_rgba(webp).expect("decode output");
+    let (dw, dh) = (__redecoded_buf.width(), __redecoded_buf.height());
+    let redecoded = __redecoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     let probe_re = &redecoded[probe_ix..probe_ix + 4];
@@ -114,14 +118,18 @@ fn reencode_rose_lossless_rgba_direct() {
     // Control: same rose, but via EncodeRequest::lossless RGBA — should pass
     // (this is what the golden test exercises).
     let data = std::fs::read("tests/images/gallery2/1_webp_ll.webp").expect("read rose");
-    let (rgba, w, h) = zenwebp::oneshot::decode_rgba(&data).expect("decode rose");
+    let __rgba_buf = zenwebp::decoder::decode_rgba(&data).expect("decode rose");
+    let (w, h) = (__rgba_buf.width(), __rgba_buf.height());
+    let rgba = __rgba_buf.into_vec::<u8>().unwrap();
 
     use zenwebp::{EncodeRequest, PixelLayout};
     let cfg = zenwebp::LosslessConfig::new();
     let webp = EncodeRequest::lossless(&cfg, &rgba, PixelLayout::Rgba8, w, h)
         .encode()
         .expect("encode rgba");
-    let (redecoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode output");
+    let __redecoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode output");
+    let (dw, dh) = (__redecoded_buf.width(), __redecoded_buf.height());
+    let redecoded = __redecoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     let mut mismatch = 0usize;

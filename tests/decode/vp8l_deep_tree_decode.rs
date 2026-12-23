@@ -87,9 +87,11 @@ fn decode_libwebp_deep_tree_streams() {
             "libwebp roundtrip must be lossless (m{method})"
         );
 
-        let (zen_pixels, zw, zh) = zenwebp::oneshot::decode_rgba(&webp).unwrap_or_else(|e| {
+        let zen_buf = zenwebp::decoder::decode_rgba(&webp).unwrap_or_else(|e| {
             panic!("zenwebp failed to decode valid libwebp m{method} stream: {e:?}")
         });
+        let (zw, zh) = (zen_buf.width(), zen_buf.height());
+        let zen_pixels = zen_buf.into_vec::<u8>().unwrap();
         assert_eq!((zw, zh), (w, h));
         assert_eq!(
             zen_pixels, lib_pixels,

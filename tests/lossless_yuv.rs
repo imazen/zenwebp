@@ -16,7 +16,15 @@ mod cases;
 
 fn digest(data: &[u8]) -> u64 {
     let p = zenwebp::decoder::decode_yuv420(data).unwrap();
-    cases::yuv_digest(p.y_width, p.y_height, &p.y, &p.u, &p.v)
+    let v = p.as_view();
+    let (yv, cbv, crv, _) = v.ycbcra_planes().unwrap();
+    cases::yuv_digest(
+        p.width(),
+        p.height(),
+        yv.as_strided().unwrap().0,
+        cbv.as_strided().unwrap().0,
+        crv.as_strided().unwrap().0,
+    )
 }
 
 const CORPUS_MAIN: &[(&str, u64)] = &[

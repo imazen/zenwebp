@@ -20,7 +20,9 @@ fn zen_roundtrip(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     let webp = EncodeRequest::lossless(&cfg, rgba, PixelLayout::Rgba8, w, h)
         .encode()
         .expect("zen encode");
-    let (out, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("zen decode");
+    let __out_buf = zenwebp::decoder::decode_rgba(&webp).expect("zen decode");
+    let (dw, dh) = (__out_buf.width(), __out_buf.height());
+    let out = __out_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h), "zen roundtrip dimensions");
     out
 }
@@ -36,7 +38,9 @@ fn lib_roundtrip(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
         .expect("lib encode");
     // Decode with zenwebp for an apples-to-apples RGBA output (both paths
     // therefore share the same decoder; any divergence is encoder-only).
-    let (out, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("lib decode via zen");
+    let __out_buf = zenwebp::decoder::decode_rgba(&webp).expect("lib decode via zen");
+    let (dw, dh) = (__out_buf.width(), __out_buf.height());
+    let out = __out_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h), "lib roundtrip dimensions");
     out
 }
@@ -139,7 +143,9 @@ fn default_lossless_zeroes_rgb_under_alpha_zero() {
     let webp = EncodeRequest::lossless(&cfg, &rgba, PixelLayout::Rgba8, 64, 64)
         .encode()
         .unwrap();
-    let (out, _, _) = zenwebp::oneshot::decode_rgba(&webp).unwrap();
+    let __out_buf = zenwebp::decoder::decode_rgba(&webp).unwrap();
+    let (_, _) = (__out_buf.width(), __out_buf.height());
+    let out = __out_buf.into_vec::<u8>().unwrap();
     for i in 0..(64 * 64) {
         let src_a = rgba[i * 4 + 3];
         let dec = &out[i * 4..i * 4 + 4];
@@ -167,7 +173,9 @@ fn rgba_gallery_rose_100x100() {
     let Ok(data) = std::fs::read("tests/images/gallery2/1_webp_a.webp") else {
         return;
     };
-    let (src, w, h) = zenwebp::oneshot::decode_rgba(&data).expect("decode gallery rose");
+    let __src_buf = zenwebp::decoder::decode_rgba(&data).expect("decode gallery rose");
+    let (w, h) = (__src_buf.width(), __src_buf.height());
+    let src = __src_buf.into_vec::<u8>().unwrap();
     let cw = 100u32.min(w);
     let ch = 100u32.min(h);
     let mut crop = Vec::with_capacity((cw * ch * 4) as usize);

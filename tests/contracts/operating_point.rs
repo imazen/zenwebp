@@ -49,7 +49,9 @@ fn image() -> ImageCharacteristics {
 
 fn checked_pixels(bytes: &[u8]) -> Vec<u8> {
     let (reference, w, h) = webpx::decode_rgba(bytes).unwrap();
-    let (native, nw, nh) = zenwebp::oneshot::decode_rgba(bytes).unwrap();
+    let __native_buf = zenwebp::decoder::decode_rgba(bytes).unwrap();
+    let (nw, nh) = (__native_buf.width(), __native_buf.height());
+    let native = __native_buf.into_vec::<u8>().unwrap();
     assert_eq!((w, h), (W, H));
     assert_eq!((nw, nh), (w, h));
     assert_eq!(native, reference);

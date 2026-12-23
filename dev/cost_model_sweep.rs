@@ -81,7 +81,10 @@ fn encode(rgb: &[u8], w: u32, h: u32, p: Preset, q: f32, m: u8, cm: CostModel) -
 }
 
 fn decode_rgba(webp: &[u8]) -> Vec<u8> {
-    zenwebp::oneshot::decode_rgba(webp).unwrap().0
+    zenwebp::decoder::decode_rgba(webp)
+        .unwrap()
+        .into_vec::<u8>()
+        .unwrap()
 }
 
 fn rgba_to_rgb_vec(rgba: &[u8]) -> Vec<RGB8> {

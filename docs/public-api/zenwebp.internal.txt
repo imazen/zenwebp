@@ -13,7 +13,7 @@
 #   pub types (struct/enum/trait/alias)        81
 #   pub consts/statics                         79
 #   free functions                            176
-#   inherent methods                          240
+#   inherent methods                          241
 #   struct fields                             296
 #   enum variants                             103
 #   re-exports                                  5
@@ -21,7 +21,7 @@
 #   auto-trait-complete types                  34
 #
 # per-module pub lines:
-#   (root)                           76
+#   (root)                           77
 #   __expert                          5
 #   __test_helpers                   32
 #   common                           62
@@ -32,7 +32,7 @@
 #   sweep                           100
 #   zencodec                          7
 
-## items (898 lines)
+## items (899 lines)
 
 #[non_exhaustive] pub enum SharpYuvConfig [also: encoder, encoder::config]
 #[non_exhaustive] pub enum SharpYuvSetting [also: encoder, encoder::config]
@@ -101,6 +101,7 @@ pub enum encoder::cost::MbModeHint
 pub enum encoder::cost::TokenType [also: encoder::cost::stats]
 pub enum sweep::QualityGrid
 pub enum sweep::SweepVariant
+pub fn DecodedInfo::assert_fields_are_eq(&self)
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::lossless(&'a encoder::config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossless_view(&'a encoder::config::LosslessConfig, zenpixels::pixel::view::PixelView<'a>) -> Self

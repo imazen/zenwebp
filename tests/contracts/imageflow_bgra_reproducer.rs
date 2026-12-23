@@ -53,7 +53,9 @@ fn zencodec_dispatch_bgra_lossless_preserves_channels() {
     // visible pixels (α>0). Alpha=0 pixels may have RGB zeroed by default
     // (exact=false), but here all alphas of interest are non-zero inside the
     // disk, so those pixels must match exactly.
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(webp).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(webp).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     let mut mismatch = 0usize;
@@ -108,7 +110,9 @@ fn zencodec_dispatch_bgra_lossless_with_padded_stride() {
     let output = encoder.encode(ps).expect("encode");
     let webp = output.data();
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(webp).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(webp).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     let mut mismatch = 0usize;

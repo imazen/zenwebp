@@ -22,7 +22,9 @@ pub fn decode(suite: &mut zenbench::Suite, lossless: bool) {
     let fixtures = if lossless { LOSSLESS } else { LOSSY };
     let kind = if lossless { "vp8l" } else { "vp8" };
     for (i, bytes) in fixtures.into_iter().enumerate() {
-        let (rgba, w, h) = zenwebp::oneshot::decode_rgba(bytes).unwrap();
+        let __rgba_buf = zenwebp::decoder::decode_rgba(bytes).unwrap();
+        let (w, h) = (__rgba_buf.width(), __rgba_buf.height());
+        let rgba = __rgba_buf.into_vec::<u8>().unwrap();
         let oracle = webp::Decoder::new(bytes).decode().unwrap();
         assert_eq!((oracle.width(), oracle.height()), (w, h));
         if oracle.is_alpha() {
@@ -47,7 +49,7 @@ pub fn decode(suite: &mut zenbench::Suite, lossless: bool) {
             group.throughput(Throughput::Elements(u64::from(w) * u64::from(h)));
             group.throughput_unit("pixels");
             group.bench("zenwebp", move |b| {
-                b.iter(move || black_box(zenwebp::oneshot::decode_rgba(black_box(bytes)).unwrap()))
+                b.iter(move || black_box(zenwebp::decoder::decode_rgba(black_box(bytes)).unwrap()))
             });
             group.bench("libwebp", move |b| {
                 b.iter(move || black_box(webp::Decoder::new(black_box(bytes)).decode().unwrap()))

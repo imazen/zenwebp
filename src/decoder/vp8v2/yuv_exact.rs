@@ -36,6 +36,7 @@ pub(crate) enum OutputFormat {
     Rgba,
     Bgr,
     Bgra,
+    #[cfg_attr(not(test), allow(dead_code))]
     Argb,
 }
 

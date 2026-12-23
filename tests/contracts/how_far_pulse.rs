@@ -361,8 +361,14 @@ fn yuv_reports_rows_and_honors_cancellation() {
             .decode_yuv420()
             .unwrap();
         assert_eq!(observed(&pulse), (Total::Exact(129), 129));
+        let pv = planes.as_view();
+        let (yv, cbv, crv, _) = pv.ycbcra_planes().unwrap();
         assert_eq!(
-            (planes.y.len(), planes.u.len(), planes.v.len()),
+            (
+                yv.as_strided().unwrap().0.len(),
+                cbv.as_strided().unwrap().0.len(),
+                crv.as_strided().unwrap().0.len(),
+            ),
             (33 * 129, 17 * 65, 17 * 65)
         );
         // A stop at the end of row decoding must also reach conversion or repacking.

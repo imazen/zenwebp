@@ -27,33 +27,62 @@ zenwebp = "0.6.0"
 ```
 
 ```rust
-use zenwebp::{EncodeRequest, LossyConfig, PixelLayout};
+use zenwebp::{EncodeRequest, LossyConfig};
 
-// Decode any WebP to packed RGBA8 (width * height * 4 bytes) in one call:
-let (rgba, width, height) = zenwebp::oneshot::decode_rgba(webp_bytes)?;
+// Decode to a color- and orientation-tagged zenpixels::PixelBuf (native RGB8 or RGBA8):
+let img = zenwebp::decoder::decode(webp_bytes)?;
+let (w, h) = (img.width(), img.height());
+let fmt = img.format();            // embedded ICC profile when present, or ColorSpace::SRGB
+let orient = img.orientation();    // pending EXIF orientation
 
-// Encode 8-bit pixels to lossy WebP at quality 85 (RGB shown; RGBA/BGRA/L8/… also accepted):
-let rgb: &[u8] = /* width * height * 3 bytes */;
-let webp = EncodeRequest::lossy(&LossyConfig::new().with_quality(85.0), rgb, PixelLayout::Rgb8, width, height)
+// Re-encode zero-copy from a PixelView (preserves ICC / color metadata automatically):
+let webp = EncodeRequest::lossy_view(&LossyConfig::new().with_quality(85.0), img.as_view())
     .encode()?;
 ```
 
 **New to zenwebp?** The [API guide](https://github.com/imazen/zenwebp/blob/main/examples/api_guide.rs)
-demonstrates 100% of the public API with runnable examples.
+demonstrates the public API with runnable examples.
 
 ## Decoding
 
+All top-level decode functions return color- and orientation-tagged `zenpixels`
+buffers so ICC profiles, `ColorOrigin`, `AlphaMode`, and pending EXIF
+orientation are never silently dropped:
+
 ```rust
-// One-shot decode — always 4-channel RGBA8 (alpha = 255 for opaque images):
-let (pixels, width, height) = zenwebp::oneshot::decode_rgba(webp_bytes)?;
+// Native layout (RGB8 when opaque, RGBA8 when alpha is present):
+let img = zenwebp::decoder::decode(webp_bytes)?;
+
+// Or request a specific layout (alpha = 255 for opaque images on RGBA/BGRA):
+let rgba = zenwebp::decoder::decode_rgba(webp_bytes)?;
+
+// Planar YUV 4:2:0 as a zenpixels::PlanarBuf (Center, BT.601, Narrow + ICC/SRGB/origin/orientation):
+let yuv = zenwebp::decoder::decode_yuv420(webp_bytes)?;
 ```
 
-The `oneshot` module also has `decode_rgb`, `decode_bgra`, `decode_argb`,
-`decode_yuv420`, `decode_rgb565`, `decode_rgba4444`, premultiplied variants, and
-`*_into` versions that decode into a caller-provided buffer.
+Also available on both `zenwebp::decoder` and `DecodeRequest`: `decode_rgb`,
+`decode_bgra`, `decode_bgr`, `decode_rgba_premultiplied`,
+`decode_bgra_premultiplied`, and `decode_into(&mut PixelViewMut<'_>)` (returns
+`DecodedInfo` with `format()`, `color_origin()`, and `orientation()`).
 
-For control over headers, dithering, upsampling, and limits, use `WebPDecoder`
-for two-phase decoding (inspect headers before allocating):
+**Color tagging.** `SampleLayout::{RGB8,RGBA8,BGR8,BGRA8}` describes the byte
+order only — color space is stored separately in `PixelFormat::color()`. When a
+WebP carries an `ICCP` chunk, `zenwebp` tags the output with that embedded ICC
+profile (`ColorAuthority::Icc` — **not** sRGB). When untagged, it defaults to
+`ColorSpace::SRGB` (`Primaries::Bt709` + `Transfer::Srgb`). No color conversion
+is performed during decode.
+
+**Migrating from `webpx`, `webp`, or `libwebp`:** `decoder::decode_rgba` is
+still a one-line call. If your caller explicitly wants untagged bytes and
+handles color/orientation separately, unwrap at your boundary:
+
+```rust
+let img = zenwebp::decoder::decode_rgba(webp_bytes)?;
+let (w, h, format, orient) = (img.width(), img.height(), img.format().clone(), img.orientation());
+let raw_bytes: Vec<u8> = img.into_vec::<u8>()?; // explicit opt-out of metadata carrier
+```
+
+For two-phase decoding (inspect headers before allocating), use `WebPDecoder`:
 
 ```rust
 use zenwebp::WebPDecoder;
@@ -73,50 +102,55 @@ packed **RGBA8** (4 bytes/pixel, `R,G,B,A`) when `info.has_alpha`, otherwise pac
 **RGB8** (3 bytes/pixel, `R,G,B`). It does not take a format parameter — the channel
 count follows the bitstream. The buffer must be **exactly** `output_buffer_size()`
 bytes (`width * height * {3 or 4}`); any other length returns
-`DecodeError::ImageTooLarge`. Branch on `info.has_alpha` before interpreting the
-bytes. If you always want 4-channel output regardless of the source, use
-`oneshot::decode_rgba` / `DecodeRequest::decode_rgba` instead (alpha is set to 255
-for opaque images).
+`DecodeError::ImageTooLarge`. Check `info.icc_profile` and `info.orientation`
+alongside `info.has_alpha` before interpreting the bytes.
 
 ## Encoding
 
-Build a reusable `LossyConfig` or `LosslessConfig` and drive it with
-`EncodeRequest`. Lossy encode accepts any interleaved or planar `PixelLayout`:
-`Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`, `Argb8`, `L8`, `La8`, and `Yuv420` — pass the
-variant that matches your buffer (e.g. `PixelLayout::Rgba8` for 4-channel RGBA, no
-pre-conversion needed). Alpha-bearing layouts encode an alpha plane; the rest are
-opaque. (See the [feature comparison](https://github.com/imazen/zenwebp#feature-comparison-with-libwebp)
-for the full input-format matrix.)
+Prefer `EncodeRequest::lossy_view` / `lossless_view` with a
+`zenpixels::PixelView<'_>` (or `lossy_planar` with a `zenpixels::PlanarView<'_>`):
+embedded RGB ICC profiles are forwarded automatically, non-sRGB primaries (such
+as Display P3) synthesize ICC, and pending EXIF orientation is reconciled.
 
 ```rust
-use zenwebp::{LossyConfig, EncodeRequest, PixelLayout};
+use zenpixels::{PixelFormat, PixelView};
+use zenwebp::{EncodeRequest, LossyConfig};
 
 let rgb_pixels: &[u8] = /* your RGB data */;
 let (width, height) = (800, 600);
+let fmt = PixelFormat::RGB8_SRGB;
+let view = PixelView::from_bytes(rgb_pixels, width, height, &fmt)?;
 
 let config = LossyConfig::new()
     .with_quality(85.0)
     .with_method(4);  // 0 = fast, 6 = best
 
-let webp = EncodeRequest::lossy(&config, rgb_pixels, PixelLayout::Rgb8, width, height)
-    .encode()?;
+let webp = EncodeRequest::lossy_view(&config, view).encode()?;
 ```
 
-Lossless takes the same shape:
+Lossless takes the same shape via `EncodeRequest::lossless_view`:
 
 ```rust
-use zenwebp::{LosslessConfig, EncodeRequest, PixelLayout};
+use zenpixels::{PixelFormat, PixelView};
+use zenwebp::{EncodeRequest, LosslessConfig};
 
 let rgba_pixels: &[u8] = /* your RGBA data */;
 let (width, height) = (800, 600);
+let fmt = PixelFormat::RGBA8_SRGB;
+let view = PixelView::from_bytes(rgba_pixels, width, height, &fmt)?;
 
 let config = LosslessConfig::new()
     .with_quality(90.0)
     .with_method(6);
 
-let webp = EncodeRequest::lossless(&config, rgba_pixels, PixelLayout::Rgba8, width, height)
-    .encode()?;
+let webp = EncodeRequest::lossless_view(&config, view).encode()?;
 ```
+
+For raw untagged byte slices (no ICC unless you attach one with
+`.with_icc_profile(...)`), `EncodeRequest::lossy` / `lossless` also accept
+`PixelLayout`: `Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`, `Argb8`, `L8`, `La8`, and
+`Yuv420`. (See the [feature comparison](https://github.com/imazen/zenwebp#feature-comparison-with-libwebp)
+for the full input-format matrix.)
 
 ICC/EXIF/XMP metadata can be embedded during encode with
 `EncodeRequest::with_icc_profile` / `with_metadata`, or added to, read from, and
@@ -133,11 +167,6 @@ let pixels = zenwebp::decoder::decode(input_webp)?;
 let cfg = LossyConfig::new().with_quality(75.0);
 let out = EncodeRequest::lossy_view(&cfg, pixels.as_view()).encode()?;
 ```
-
-For raw flat byte tuples `(Vec<u8>, width, height)` (drops color metadata), use
-`zenwebp::oneshot::decode_rgba(input_webp)?` with
-`EncodeRequest::lossy(&cfg, &rgba, PixelLayout::Rgba8, w, h)`. Note that
-`zenwebp::oneshot::decode` returns the native `zenpixels::PixelBuf`.
 
 Explicit `.with_icc_profile(bytes)` overrides the view's `ColorSpace` verbatim
 without validation or conversion.
@@ -302,9 +331,10 @@ These abstractions may not be perfect, but we trust them over hand-rolled unsafe
 ### Decoder
 
 Supports all WebP features: lossy and lossless compression, alpha channel,
-animation, and the extended format with ICC/EXIF/XMP chunks. Output formats: RGB,
-RGBA, BGR, BGRA, ARGB, YUV 4:2:0, RGB565, RGBA4444, and premultiplied
-RGBA/BGRA/ARGB. Chroma dithering matches libwebp pixel-for-pixel.
+animation, and the extended format with ICC/EXIF/XMP chunks. Output formats:
+RGB, RGBA, BGR, BGRA, premultiplied RGBA/BGRA (as `zenpixels::PixelBuf`), and
+YUV 4:2:0 (as `zenpixels::PlanarBuf`), all carrying embedded ICC/`ColorOrigin`
+and pending EXIF orientation. Chroma dithering matches libwebp pixel-for-pixel.
 
 ### Encoder
 

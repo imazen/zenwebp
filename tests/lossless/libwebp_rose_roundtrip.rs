@@ -6,7 +6,9 @@
 #[test]
 fn libwebp_rose_lossless_bitexact_on_visible_pixels() {
     let data = std::fs::read("tests/images/gallery2/1_webp_ll.webp").expect("read rose");
-    let (rgba, w, h) = zenwebp::oneshot::decode_rgba(&data).expect("decode rose");
+    let __rgba_buf = zenwebp::decoder::decode_rgba(&data).expect("decode rose");
+    let (w, h) = (__rgba_buf.width(), __rgba_buf.height());
+    let rgba = __rgba_buf.into_vec::<u8>().unwrap();
 
     // Encode through libwebp (via webpx), default exact=false.
     let webp_bytes = webpx::EncoderConfig::new_lossless()

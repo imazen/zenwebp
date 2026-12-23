@@ -11,7 +11,7 @@
 #
 #   pub types (struct/enum/trait/alias)         2
 #   pub consts/statics                          2
-#   free functions                             22
+#   free functions                             21
 #   inherent methods                            1
 #   struct fields                              28
 #   trait roster entries (type × trait)         6
@@ -19,10 +19,10 @@
 #
 # per-module pub lines:
 #   encoder                          52
-#   pixel                             2
+#   pixel                             1
 #   zencodec                          1
 
-## items (43 lines)
+## items (42 lines)
 
 pub encoder::analysis::classifier::ZenanalyzeDiag::distinct_color_bins: u32
 pub encoder::analysis::classifier::ZenanalyzeDiag::edge_density: f32
@@ -64,7 +64,6 @@ pub fn encoder::analysis::decide_bucket_stable(&encoder::analysis::classifier::Z
 pub fn encoder::analysis::diag_from_offer(&zenanalyze_api::Offer<'_>) -> encoder::analysis::classifier::ZenanalyzeDiag [also: encoder::analysis::classifier]
 pub fn encoder::analysis::diag_from_owned_offer(&zenanalyze_api::OwnedOffer) -> encoder::analysis::classifier::ZenanalyzeDiag [also: encoder::analysis::classifier]
 pub fn encoder::analysis::rgba8_to_rgb8(&[u8]) -> alloc::vec::Vec<u8> [also: encoder::analysis::classifier]
-pub fn pixel::decode_to_img<P: pixel::DecodePixel>(&[u8]) -> DecodeResult<imgref::ImgVec<P>> where [u8]: rgb::legacy::internal::convert::AsPixels<P>
 pub fn pixel::encode_img<P: pixel::EncodePixel>(imgref::ImgRef<'_, P>) -> EncodeResult<alloc::vec::Vec<u8>> where [P]: rgb::legacy::internal::pixel::ComponentBytes<u8>
 pub fn zencodec::WebpDecodeJob::inventory(&self, &[u8]) -> core::result::Result<zencodec::inventory::Inventory, whereat::at::At<zencodec::error::CodecError>>
 
