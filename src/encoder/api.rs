@@ -1694,6 +1694,16 @@ impl<'a> EncodeRequest<'a> {
                     )
                     .at()?,
                 };
+                // Check explicit EXIF + effective ICC + XMP before reconciling EXIF
+                // (upsert_orientation serializes a full copy for rotated views).
+                let pre_meta_bytes =
+                    self.resolved_metadata_bytes(resolved_icc.as_deref(), self.exif_metadata);
+                self.config.check_memory_budget(
+                    self.width,
+                    self.height,
+                    est_bpp,
+                    pre_meta_bytes,
+                )?;
                 let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
                 let meta_bytes =
                     self.resolved_metadata_bytes(resolved_icc.as_deref(), resolved_exif.as_deref());
@@ -2241,6 +2251,19 @@ impl<'a> EncodeRequest<'a> {
                     )
                     .at()?,
                 };
+                // Check explicit EXIF + effective ICC + XMP before reconciling EXIF
+                // (upsert_orientation serializes a full copy for rotated views).
+                let pre_meta_bytes = resolved_icc
+                    .as_deref()
+                    .map_or(0, |b| b.len() as u64)
+                    .saturating_add(self.exif_metadata.map_or(0, |b| b.len() as u64))
+                    .saturating_add(xmp_bytes);
+                self.config.check_memory_budget(
+                    self.width,
+                    self.height,
+                    est_bpp,
+                    pre_meta_bytes,
+                )?;
                 let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
                 let meta_bytes = resolved_icc
                     .as_deref()
@@ -2265,11 +2288,11 @@ impl<'a> EncodeRequest<'a> {
                         encoder.set_params(params);
                         encoder.set_stop(stop);
                         encoder.set_progress(progress);
-                        if let Some(icc) = resolved_icc.as_deref() {
-                            encoder.set_icc_profile(icc.to_vec());
+                        if let Some(icc) = resolved_icc {
+                            encoder.set_icc_profile(icc.into_owned());
                         }
-                        if let Some(exif) = resolved_exif.as_deref() {
-                            encoder.set_exif_metadata(exif.to_vec());
+                        if let Some(exif) = resolved_exif {
+                            encoder.set_exif_metadata(exif.into_owned());
                         }
                         if let Some(xmp) = self.xmp_metadata {
                             encoder.set_xmp_metadata(xmp.to_vec());
