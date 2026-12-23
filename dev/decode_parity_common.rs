@@ -308,7 +308,9 @@ fn zc_push(
 
 fn request(data: &[u8], cfg: DecodeConfig, rgb: bool) -> Out {
     let r = DecodeRequest::new(&cfg, data);
-    if rgb { r.decode_rgb() } else { r.decode_rgba() }.map_err(e)
+    let buf = if rgb { r.decode_rgb() } else { r.decode_rgba() }.map_err(e)?;
+    let (w, h) = (buf.width(), buf.height());
+    Ok((buf.into_vec::<u8>().map_err(e)?, w, h))
 }
 
 fn webpdecoder(data: &[u8], up: UpsamplingMethod) -> Out {
@@ -375,7 +377,9 @@ pub fn zen_decode(mode: &str, data: &[u8]) -> Out {
             for chunk in data.chunks(977) {
                 s.append(chunk).map_err(e)?;
             }
-            s.finish_rgba().map_err(e)
+            let buf = s.finish_rgba().map_err(e)?;
+            let (w, h) = (buf.width(), buf.height());
+            Ok((buf.into_vec::<u8>().map_err(e)?, w, h))
         }
         "webpdecoder" => webpdecoder(data, UpsamplingMethod::Bilinear),
         "webpdecoder_nofancy" => webpdecoder(data, UpsamplingMethod::Simple),

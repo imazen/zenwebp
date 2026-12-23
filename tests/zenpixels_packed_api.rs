@@ -200,3 +200,160 @@ fn linear_f32_view_encodes_and_decodes_cleanly() {
     assert_eq!((decoded.width(), decoded.height()), (w, h));
     assert_eq!(decoded.format(), &PixelFormat::RGB8_SRGB);
 }
+
+#[test]
+fn all_core_decoder_formats_preserve_icc_and_match_oneshot_flat_adapters() {
+    let (w, h) = (16, 12);
+    let rgba = pattern_rgba(w, h);
+    let p3_format = PixelFormat::new(
+        SampleLayout::RGBA8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::SignalRange::Full,
+            AlphaMode::Straight,
+            None,
+        ),
+    )
+    .unwrap();
+    let view = PixelView::from_bytes(&rgba, w, h, &p3_format).unwrap();
+    let webp = EncodeRequest::lossless_view(&LosslessConfig::new(), view)
+        .encode()
+        .unwrap();
+    let expected_icc = zenwebp::metadata::icc_profile(&webp)
+        .unwrap()
+        .expect("embedded Display P3 ICC");
+
+    let cases = [
+        (
+            "rgba",
+            zenwebp::decoder::decode_rgba(&webp).unwrap(),
+            zenwebp::oneshot::decode_rgba(&webp).unwrap(),
+            AlphaMode::Straight,
+        ),
+        (
+            "rgb",
+            zenwebp::decoder::decode_rgb(&webp).unwrap(),
+            zenwebp::oneshot::decode_rgb(&webp).unwrap(),
+            AlphaMode::None,
+        ),
+        (
+            "bgra",
+            zenwebp::decoder::decode_bgra(&webp).unwrap(),
+            zenwebp::oneshot::decode_bgra(&webp).unwrap(),
+            AlphaMode::Straight,
+        ),
+        (
+            "bgr",
+            zenwebp::decoder::decode_bgr(&webp).unwrap(),
+            zenwebp::oneshot::decode_bgr(&webp).unwrap(),
+            AlphaMode::None,
+        ),
+        (
+            "rgba_premul",
+            zenwebp::decoder::decode_rgba_premultiplied(&webp).unwrap(),
+            zenwebp::oneshot::decode_rgba_premultiplied(&webp).unwrap(),
+            AlphaMode::Premultiplied,
+        ),
+        (
+            "bgra_premul",
+            zenwebp::decoder::decode_bgra_premultiplied(&webp).unwrap(),
+            zenwebp::oneshot::decode_bgra_premultiplied(&webp).unwrap(),
+            AlphaMode::Premultiplied,
+        ),
+    ];
+
+    for (name, buf, (flat, fw, fh), expected_alpha) in cases {
+        assert_eq!((buf.width(), buf.height()), (w, h), "{name} dims");
+        assert_eq!((fw, fh), (w, h), "{name} flat dims");
+        assert_eq!(buf.format().color().alpha(), expected_alpha, "{name} alpha");
+        match buf.format().color() {
+            ColorSpace::Icc { profile, .. } => {
+                assert_eq!(profile.as_ref(), expected_icc.as_slice(), "{name} ICC");
+            }
+            other => panic!("{name}: expected ColorSpace::Icc, got {other:?}"),
+        }
+        assert_eq!(
+            buf.as_contiguous_bytes().unwrap(),
+            flat.as_slice(),
+            "{name} oneshot adapter must match core PixelBuf byte-for-byte"
+        );
+    }
+}
+
+#[test]
+fn decode_into_pixel_view_mut_strided_premul_and_validation() {
+    let (w, h) = (17, 13);
+    let rgba = pattern_rgba(w, h);
+    let p3_format = PixelFormat::new(
+        SampleLayout::RGBA8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            zenpixels::SignalRange::Full,
+            AlphaMode::Straight,
+            None,
+        ),
+    )
+    .unwrap();
+    let view = PixelView::from_bytes(&rgba, w, h, &p3_format).unwrap();
+    let webp = EncodeRequest::lossless_view(&LosslessConfig::new(), view)
+        .encode()
+        .unwrap();
+    let expected_icc = zenwebp::metadata::icc_profile(&webp).unwrap().unwrap();
+    let expected_premul = zenwebp::decoder::decode_rgba_premultiplied(&webp).unwrap();
+
+    // Odd byte stride (non-pixel-aligned) + premultiplied alpha + sentinel preservation
+    let row_bytes = (w as usize) * 4;
+    let stride = row_bytes + 7;
+    let mut dst_buf = vec![0xCCu8; stride * (h as usize)];
+    let premul_fmt = PixelFormat::RGBA8_SRGB
+        .with_alpha(AlphaMode::Premultiplied)
+        .unwrap();
+    let mut dst_view =
+        zenpixels::PixelViewMut::new(&mut dst_buf, w, h, stride, premul_fmt).unwrap();
+    let got_fmt = zenwebp::decoder::decode_into(&webp, &mut dst_view).unwrap();
+    assert_eq!(got_fmt.color().alpha(), AlphaMode::Premultiplied);
+    match got_fmt.color() {
+        ColorSpace::Icc { profile, .. } => assert_eq!(profile.as_ref(), expected_icc.as_slice()),
+        other => panic!("expected ColorSpace::Icc from decode_into, got {other:?}"),
+    }
+    let exp_bytes = expected_premul.as_contiguous_bytes().unwrap();
+    for y in 0..h as usize {
+        assert_eq!(
+            &dst_buf[y * stride..y * stride + row_bytes],
+            &exp_bytes[y * row_bytes..(y + 1) * row_bytes],
+            "row {y} pixels"
+        );
+        assert!(
+            dst_buf[y * stride + row_bytes..(y + 1) * stride]
+                .iter()
+                .all(|&b| b == 0xCC),
+            "row {y} padding must remain untouched"
+        );
+    }
+
+    // Wrong dimensions (same byte count: w*h swapped? Use (w+1, h-1) or (1, w*h)) rejected
+    let mut wrong_buf = vec![0xAAu8; (w * h * 4) as usize];
+    let fmt_rgba = PixelFormat::RGBA8_SRGB;
+    let mut wrong_view =
+        zenpixels::PixelViewMut::from_bytes(&mut wrong_buf, 1, w * h, &fmt_rgba).unwrap();
+    let err = zenwebp::decoder::decode_into(&webp, &mut wrong_view);
+    assert!(
+        err.is_err(),
+        "dimension mismatch must be rejected before writing"
+    );
+    assert!(
+        wrong_buf.iter().all(|&b| b == 0xAA),
+        "destination must remain untouched on dimension mismatch"
+    );
+
+    // Unsupported layout (RGB16) rejected
+    let mut buf16 = vec![0u8; (w * h * 6) as usize];
+    let fmt16 = PixelFormat::RGB16_SRGB;
+    let mut view16 = zenpixels::PixelViewMut::from_bytes(&mut buf16, w, h, &fmt16).unwrap();
+    assert!(
+        zenwebp::decoder::decode_into(&webp, &mut view16).is_err(),
+        "RGB16 output view must be rejected"
+    );
+}

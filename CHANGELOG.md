@@ -23,12 +23,23 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
   with `zenwebp`'s own `#[non_exhaustive]` `SharpYuvConfig` enum (`Libwebp`
   default) backed by the exact libwebp SharpYUV port, and removed the unused
   `ValidationError::SharpYuvConvergenceThresholdInvalid` variant.
-- **`zenpixels`-native packed decode & encode API:**
-  - `DecodeRequest::decode(self)` now returns `DecodeResult<zenpixels::PixelBuf>`
-    (instead of `(Vec<u8>, u32, u32, PixelLayout)`), returning native `RGB8` or
-    `RGBA8` tagged with the embedded `ICCP` color space (or `sRGB`) and `ColorOrigin`.
-    Raw-byte callers can continue using `decode_rgb` / `decode_rgba` / `*_into`.
-  - Added `oneshot::decode(data) -> DecodeResult<zenpixels::PixelBuf>`.
+- **`zenpixels`-native core decode & encode API (`oneshot` adapts to raw flat buffers):**
+  - `DecodeRequest::{decode, decode_rgba, decode_rgb, decode_bgra, decode_bgr, decode_rgba_premultiplied, decode_bgra_premultiplied}`
+    and matching `decoder::*` free functions now return `DecodeResult<zenpixels::PixelBuf>`
+    tagged with the embedded `ICCP` color space (or `sRGB`), `ColorOrigin`, and
+    `AlphaMode` (`Straight`, `None`, or `Premultiplied`).
+  - `DecodeRequest::decode_into(&mut PixelViewMut<'_>)`, `decoder::decode_into`,
+    and `StreamingDecoder::finish_into` accept `zenpixels::PixelViewMut<'_>`
+    (single-slab strided and banded views, validating dimensions before writing)
+    and return the decoded image's authoritative `zenpixels::PixelFormat`.
+    Removed `DecodeRequest::{decode_rgba_into, decode_rgb_into, stride}`.
+  - `StreamingDecoder::{finish, finish_rgba, finish_rgb}` now return
+    `DecodeResult<zenpixels::PixelBuf>`.
+  - `zenwebp::oneshot` is now the flat/raw-buffer adapter layer: `decode_rgba`,
+    `decode_rgb`, `decode_bgra`, `decode_bgr`, `decode_rgba_premultiplied`,
+    `decode_bgra_premultiplied`, and `decode_*_into` adapt `decoder::*` zero-copy
+    to `(Vec<u8>, u32, u32)` / `&mut [u8]`; `decode_argb`, `decode_argb_premultiplied`,
+    `decode_rgb565`, and `decode_rgba4444` live exclusively in `oneshot`.
   - Added `EncodeRequest::{lossy_view, lossless_view, new_view}` accepting
     `zenpixels::PixelView<'_>` (supporting strided zero-copy U8, banded views,
     linear F32, and automatic ICC forwarding/synthesis from `PixelFormat`).

@@ -46,10 +46,9 @@ pub(crate) mod vp8v2;
 // Re-export public API
 pub use api::{
     BitstreamFormat, DecodeConfig, DecodeError, DecodeRequest, DecodeResult, ImageInfo, LoopCount,
-    UpsamplingMethod, WebPDecoder, YuvPlanes, decode, decode_argb, decode_argb_into,
-    decode_argb_premultiplied, decode_bgr, decode_bgr_into, decode_bgra, decode_bgra_into,
-    decode_bgra_premultiplied, decode_rgb, decode_rgb_into, decode_rgb565, decode_rgba,
-    decode_rgba_into, decode_rgba_premultiplied, decode_rgba4444, decode_yuv420,
+    UpsamplingMethod, WebPDecoder, YuvPlanes, decode, decode_bgr, decode_bgra,
+    decode_bgra_premultiplied, decode_into, decode_rgb, decode_rgba, decode_rgba_premultiplied,
+    decode_yuv420,
 };
 #[allow(deprecated)]
 pub use limits::Limits;

@@ -346,7 +346,10 @@ fn test_scraped_webp_corpus() {
         }));
 
         let zen = match zen_result {
-            Ok(r) => r.ok(),
+            Ok(r) => r.ok().map(|b| {
+                let (w, h) = (b.width(), b.height());
+                (b.into_vec::<u8>().unwrap(), w, h)
+            }),
             Err(_) => {
                 panicked += 1;
                 eprintln!("  PANIC: {}", path.display());

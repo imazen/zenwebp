@@ -390,9 +390,11 @@ fn encode_lossless(img: &TestImage, cfg: &LosslessCfg) -> Vec<u8> {
 
 fn decode_rgba(webp: &[u8]) -> (Vec<u8>, u32, u32) {
     let cfg = DecodeConfig::default();
-    DecodeRequest::new(&cfg, webp)
+    let buf = DecodeRequest::new(&cfg, webp)
         .decode_rgba()
-        .expect("decode failed")
+        .expect("decode failed");
+    let (w, h) = (buf.width(), buf.height());
+    (buf.into_vec::<u8>().expect("contiguous U8"), w, h)
 }
 
 // ---------------------------------------------------------------------------

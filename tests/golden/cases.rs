@@ -479,11 +479,17 @@ pub fn zen_decode(mode: &str, d: &[u8]) -> (Vec<u8>, u32, u32) {
         "rgba4444" => o::decode_rgba4444(d),
         "rgba_nofancy" => {
             let c = DecodeConfig::default().upsampling(UpsamplingMethod::Simple);
-            DecodeRequest::new(&c, d).decode_rgba()
+            DecodeRequest::new(&c, d).decode_rgba().map(|b| {
+                let (w, h) = (b.width(), b.height());
+                (b.into_vec::<u8>().unwrap(), w, h)
+            })
         }
         "rgba_dither50" => {
             let c = DecodeConfig::default().with_dithering_strength(50);
-            DecodeRequest::new(&c, d).decode_rgba()
+            DecodeRequest::new(&c, d).decode_rgba().map(|b| {
+                let (w, h) = (b.width(), b.height());
+                (b.into_vec::<u8>().unwrap(), w, h)
+            })
         }
         "yuv" => {
             let p = o::decode_yuv420(d).unwrap();

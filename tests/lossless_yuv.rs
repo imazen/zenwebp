@@ -47,8 +47,11 @@ fn lossless_yuv_matches_libwebp_main_on_synthetic_alpha() {
     for (&(name, w, h), &want) in cases::SYNTHETIC.iter().zip(SYNTHETIC_MAIN) {
         let rgba = cases::synthetic_rgba(name, w, h);
         let webp = cases::encode_exact(&rgba, w, h);
-        let (back, _, _) = zenwebp::decoder::decode_rgba(&webp).unwrap();
-        assert!(back == rgba, "{name} {w}x{h}: lossless roundtrip");
+        let back = zenwebp::decoder::decode_rgba(&webp).unwrap();
+        assert!(
+            back.as_contiguous_bytes().unwrap() == rgba.as_slice(),
+            "{name} {w}x{h}: lossless roundtrip"
+        );
         if digest(&webp) != want {
             wrong.push(format!("{name} {w}x{h}"));
         }

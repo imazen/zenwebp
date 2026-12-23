@@ -104,7 +104,9 @@ fn main() {
                 .encode_with_metrics()
                 .expect("encode");
             let encode_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let (dec, dw, dh) = zenwebp::decoder::decode_rgb(&bytes).expect("decode");
+            let buf = zenwebp::decoder::decode_rgb(&bytes).expect("decode");
+            let (dw, dh) = (buf.width(), buf.height());
+            let dec = buf.into_vec::<u8>().expect("contiguous U8");
             assert_eq!((dw, dh), (w, h), "decode dims");
             let s = pub02_score(&rgb, &dec, w, h);
             write_png(

@@ -13,9 +13,11 @@ fn roundtrip_check(width: u32, height: u32, rgb: &[u8]) {
             .expect("encode failed");
 
     let decode_config = DecodeConfig::default();
-    let (decoded, dec_w, dec_h) = DecodeRequest::new(&decode_config, &webp_data)
+    let buf = DecodeRequest::new(&decode_config, &webp_data)
         .decode_rgb()
         .expect("decode failed");
+    let (dec_w, dec_h) = (buf.width(), buf.height());
+    let decoded = buf.into_vec::<u8>().expect("contiguous U8");
 
     assert_eq!(dec_w, width, "width mismatch");
     assert_eq!(dec_h, height, "height mismatch");

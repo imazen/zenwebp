@@ -25,7 +25,7 @@
 //!     }
 //! }
 //!
-//! let (pixels, w, h) = decoder.finish_rgba()?;
+//! let pixels = decoder.finish_rgba()?;
 //! # Ok::<(), whereat::At<zenwebp::DecodeError>>(())
 //! ```
 
@@ -195,28 +195,48 @@ impl StreamingDecoder {
             .is_some_and(|s| self.buf.len() as u64 >= u64::from(s) + 8)
     }
 
-    /// Consume the decoder and decode to RGBA pixels.
+    /// Consume the decoder and decode to its native pixel format as a
+    /// [`zenpixels::PixelBuf`].
     ///
-    /// Returns an error if data is incomplete.
-    pub fn finish_rgba(self) -> DecodeResult<(Vec<u8>, u32, u32)> {
+    /// Returns `RGBA8` when the image has alpha or `RGB8` when opaque, tagged
+    /// with the embedded ICC profile (`ICCP` chunk) when present or sRGB
+    /// otherwise. Returns an error if data is incomplete.
+    pub fn finish(self) -> DecodeResult<zenpixels::PixelBuf> {
+        self.ensure_complete().at()?;
+        super::api::DecodeRequest::new(&self.config, &self.buf).decode()
+    }
+
+    /// Consume the decoder and decode to a [`zenpixels::PixelBuf`] in
+    /// [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8).
+    ///
+    /// Attaches the embedded ICC profile (`ICCP` chunk) when present or sRGB
+    /// otherwise. Returns an error if data is incomplete.
+    pub fn finish_rgba(self) -> DecodeResult<zenpixels::PixelBuf> {
         self.ensure_complete().at()?;
         super::api::DecodeRequest::new(&self.config, &self.buf).decode_rgba()
     }
 
-    /// Consume the decoder and decode to RGB pixels.
+    /// Consume the decoder and decode to a [`zenpixels::PixelBuf`] in
+    /// [`SampleLayout::RGB8`](zenpixels::SampleLayout::RGB8).
     ///
-    /// Returns an error if data is incomplete.
-    pub fn finish_rgb(self) -> DecodeResult<(Vec<u8>, u32, u32)> {
+    /// Attaches the embedded ICC profile (`ICCP` chunk) when present or sRGB
+    /// otherwise. Returns an error if data is incomplete.
+    pub fn finish_rgb(self) -> DecodeResult<zenpixels::PixelBuf> {
         self.ensure_complete().at()?;
         super::api::DecodeRequest::new(&self.config, &self.buf).decode_rgb()
     }
 
-    /// Consume the decoder and decode RGBA into a pre-allocated buffer.
+    /// Consume the decoder and decode directly into a caller-owned
+    /// [`zenpixels::PixelViewMut`].
     ///
-    /// Returns an error if data is incomplete.
-    pub fn finish_rgba_into(self, output: &mut [u8]) -> DecodeResult<(u32, u32)> {
+    /// Returns the decoded image's authoritative [`zenpixels::PixelFormat`],
+    /// or an error if data is incomplete.
+    pub fn finish_into(
+        self,
+        output: &mut zenpixels::PixelViewMut<'_>,
+    ) -> DecodeResult<zenpixels::PixelFormat> {
         self.ensure_complete().at()?;
-        super::api::DecodeRequest::new(&self.config, &self.buf).decode_rgba_into(output)
+        super::api::DecodeRequest::new(&self.config, &self.buf).decode_into(output)
     }
 
     /// Take ownership of the buffered data without decoding.

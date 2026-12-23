@@ -162,13 +162,16 @@ fn still_decodes_report_rows_to_completion() {
         ("lossy 1 row", lossy(40, 1), 1),
     ] {
         let t = tree();
-        let (with, ..) = DecodeRequest::new(&config, &data)
+        let with = DecodeRequest::new(&config, &data)
             .pulse(&t)
             .decode_rgba()
             .unwrap();
         assert_eq!(observed(&t), (Total::Exact(h), h), "{label}");
-        let (without, ..) = DecodeRequest::new(&config, &data).decode_rgba().unwrap();
-        assert!(with == without, "{label}: pixels");
+        let without = DecodeRequest::new(&config, &data).decode_rgba().unwrap();
+        assert!(
+            with.as_contiguous_bytes().unwrap() == without.as_contiguous_bytes().unwrap(),
+            "{label}: pixels"
+        );
     }
 }
 

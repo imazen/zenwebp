@@ -28,9 +28,13 @@ use zenwebp::{DecodeConfig, DecodeRequest, EncodeRequest, EncoderConfig, PixelLa
 /// Decode WebP bytes with zenwebp decoder, returning RGBA.
 fn decode_with_zenwebp(webp_data: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     let config = DecodeConfig::default();
-    let (rgba, w, h) = DecodeRequest::new(&config, webp_data)
+    let buf = DecodeRequest::new(&config, webp_data)
         .decode_rgba()
         .map_err(|e| format!("zenwebp decode failed: {e}"))?;
+    let (w, h) = (buf.width(), buf.height());
+    let rgba = buf
+        .into_vec::<u8>()
+        .map_err(|e| format!("zenwebp contiguous bytes failed: {e}"))?;
     Ok((rgba, w, h))
 }
 
@@ -762,9 +766,11 @@ fn varied_size_decode_produces_correct_output() {
     for (i, webp) in webp_files.iter().enumerate() {
         let (iw, ih, _) = &images[i];
         let config = DecodeConfig::default();
-        let (rgba, w, h) = DecodeRequest::new(&config, webp)
+        let buf = DecodeRequest::new(&config, webp)
             .decode_rgba()
             .unwrap_or_else(|e| panic!("image {i} ({iw}x{ih}): decode failed: {e}"));
+        let (w, h) = (buf.width(), buf.height());
+        let rgba = buf.into_vec::<u8>().expect("contiguous U8");
 
         assert_eq!(w, *iw, "image {i}: width mismatch");
         assert_eq!(h, *ih, "image {i}: height mismatch");

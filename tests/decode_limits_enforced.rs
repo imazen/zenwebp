@@ -72,11 +72,13 @@ fn max_dimensions_enforced_on_decode_rgb_and_into() {
         "decode_rgb must honor max_dimensions"
     );
     let mut buf = vec![0u8; 200 * 200 * 4];
+    let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
+    let mut dst = zenpixels::PixelViewMut::from_bytes(&mut buf, 200, 200, &fmt_rgba).unwrap();
     assert!(
         DecodeRequest::new(&tight, &webp)
-            .decode_rgba_into(&mut buf)
+            .decode_into(&mut dst)
             .is_err(),
-        "decode_rgba_into must honor max_dimensions"
+        "decode_into must honor max_dimensions"
     );
 }
 

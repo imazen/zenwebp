@@ -323,15 +323,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config = zenwebp::DecodeConfig::default().limits(limits);
     let request = zenwebp::DecodeRequest::new(&config, &test_webp);
-    let (_pixels, w, h) = request.decode_rgba()?;
-    println!("  ✓ With limits → {}x{}\n", w, h);
+    let pixels = request.decode_rgba()?;
+    println!("  ✓ With limits → {}x{}\n", pixels.width(), pixels.height());
 
     // 3.6 Decoding with cancellation
     println!("3.6 Decoding with cancellation");
     let config = zenwebp::DecodeConfig::default();
     let request = zenwebp::DecodeRequest::new(&config, &test_webp).stop(&Unstoppable as &dyn Stop);
-    let (_pixels, w, h) = request.decode_rgba()?;
-    println!("  ✓ With cancellation → {}x{}\n", w, h);
+    let pixels = request.decode_rgba()?;
+    println!(
+        "  ✓ With cancellation → {}x{}\n",
+        pixels.width(),
+        pixels.height()
+    );
 
     // ========================================================================
     // SECTION 4: ANIMATION
@@ -561,7 +565,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Exceeded limits
-    let result: Result<(Vec<u8>, u32, u32), whereat::At<DecodeError>> = {
+    let result: Result<zenpixels::PixelBuf, whereat::At<DecodeError>> = {
         let limits = Limits::default().max_total_pixels(100);
         let config = zenwebp::DecodeConfig::default().limits(limits);
         let request = zenwebp::DecodeRequest::new(&config, &test_webp);

@@ -1308,11 +1308,11 @@ mod corpus_tests {
             );
 
             // Verify output is valid WebP
-            let (decoded, dw, dh) = zenwebp::decoder::decode_rgb(&target_output)
+            let buf = zenwebp::decoder::decode_rgb(&target_output)
                 .expect("Failed to decode target-size encoded output");
-            assert_eq!(dw, w);
-            assert_eq!(dh, h);
-            assert!(!decoded.is_empty());
+            assert_eq!(buf.width(), w);
+            assert_eq!(buf.height(), h);
+            assert!(!buf.as_contiguous_bytes().unwrap().is_empty());
         }
     }
 

@@ -65,8 +65,20 @@ fn pixel_decodes_of_animated_files_return_the_first_frame() {
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
 
-    assert_eq!(decoder::decode_rgba(&data).unwrap(), (first.clone(), W, H));
-    assert_eq!(decoder::decode_rgb(&data).unwrap(), (rgb.clone(), W, H));
+    assert_eq!(
+        decoder::decode_rgba(&data)
+            .unwrap()
+            .into_vec::<u8>()
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        decoder::decode_rgb(&data)
+            .unwrap()
+            .into_vec::<u8>()
+            .unwrap(),
+        rgb
+    );
     let config = DecodeConfig::default();
     let decoded = DecodeRequest::new(&config, &data).decode().unwrap();
     assert_eq!((decoded.width(), decoded.height()), (W, H));
@@ -77,7 +89,9 @@ fn pixel_decodes_of_animated_files_return_the_first_frame() {
         other => panic!("unexpected layout {other:?}"),
     }
     let mut buf = vec![0u8; (W * H * 4) as usize];
-    decoder::decode_rgba_into(&data, &mut buf, W).unwrap();
+    let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
+    let mut dst = zenpixels::PixelViewMut::from_bytes(&mut buf, W, H, &fmt_rgba).unwrap();
+    decoder::decode_into(&data, &mut dst).unwrap();
     assert!(buf == first);
 
     let out = WebpDecoderConfig::new()

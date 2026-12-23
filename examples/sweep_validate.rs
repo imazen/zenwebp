@@ -52,8 +52,9 @@ mod ssim2_metric;
 /// a HARD failure at any quality (pattern 14). `Ok(None)` = decoded
 /// but ssim2 skipped (tiny image below metric minimum).
 fn decode_and_score(img: &Image, webp: &[u8]) -> Result<(Vec<u8>, Option<f64>), String> {
-    let (decoded, dw, dh) =
-        zenwebp::decoder::decode_rgb(webp).map_err(|e| format!("decode failed: {e:?}"))?;
+    let buf = zenwebp::decoder::decode_rgb(webp).map_err(|e| format!("decode failed: {e:?}"))?;
+    let (dw, dh) = (buf.width(), buf.height());
+    let decoded = buf.into_vec::<u8>().map_err(|e| format!("into_vec: {e}"))?;
     if (dw, dh) != (img.w, img.h) {
         return Err(format!("decoded {dw}x{dh}, expected {}x{}", img.w, img.h));
     }
