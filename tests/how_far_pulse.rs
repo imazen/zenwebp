@@ -341,3 +341,48 @@ fn zencodec_jobs_report_through_with_pulse() {
         .decode();
     assert!(res.is_err());
 }
+
+#[test]
+fn yuv_reports_rows_and_honors_cancellation() {
+    let cfg = DecodeConfig::default();
+    for data in [lossy(33, 129), lossless(33, 129)] {
+        let pulse = tree();
+        let planes = DecodeRequest::new(&cfg, &data)
+            .pulse(&pulse)
+            .decode_yuv420()
+            .unwrap();
+        assert_eq!(observed(&pulse), (Total::Exact(129), 129));
+        assert_eq!(
+            (planes.y.len(), planes.u.len(), planes.v.len()),
+            (33 * 129, 17 * 65, 17 * 65)
+        );
+        // A stop at the end of row decoding must also reach conversion or repacking.
+        for at in [16, 129] {
+            let stop = CancelAfter::new(at);
+            let err = DecodeRequest::new(&cfg, &data)
+                .pulse(&stop)
+                .decode_yuv420()
+                .unwrap_err();
+            assert!(matches!(
+                err.error(),
+                DecodeError::Cancelled(StopReason::Cancelled)
+            ));
+            assert!(stop.advanced() >= at);
+        }
+    }
+}
+
+#[test]
+fn cancelled_view_encode_preserves_the_reason_and_reports_no_progress() {
+    let pulse = CancelAfter::new(0);
+    let pixels = zenpixels::PixelBuf::new(16, 16, zenpixels::PixelFormat::RGBF32_LINEAR).unwrap();
+    let error = EncodeRequest::new_view(&EncoderConfig::new_lossy(), pixels.as_view())
+        .with_pulse(&pulse)
+        .encode()
+        .unwrap_err();
+    assert!(matches!(
+        error.error(),
+        zenwebp::EncodeError::Cancelled(StopReason::Cancelled)
+    ));
+    assert_eq!(pulse.advanced(), 0);
+}

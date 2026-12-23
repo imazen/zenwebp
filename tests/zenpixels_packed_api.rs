@@ -3,6 +3,7 @@
 //! - `oneshot::decode() -> DecodeResult<zenpixels::PixelBuf>`
 //! - `EncodeRequest::{lossy_view, lossless_view, new_view}(..., zenpixels::PixelView<'_>)`
 
+use zencodec::errors::{CategorizedError, ErrorCategory, RequestError};
 use zenpixels::{
     AlphaMode, ColorSpace, PixelBuf, PixelFormat, PixelView, Primaries, SampleLayout, Transfer,
 };
@@ -85,6 +86,19 @@ fn encode_view_strided_matches_packed_byte_for_byte() {
         .encode()
         .unwrap();
     assert_eq!(from_view, from_packed);
+
+    // Single-pass targeting must use only visible samples when packing the source.
+    let targeted = lossy_cfg.clone().with_target_zensim(80.0);
+    let packed = EncodeRequest::lossy(&targeted, &rgb, PixelLayout::Rgb8, w, h)
+        .encode()
+        .unwrap();
+    let strided = EncodeRequest::lossy_view(&targeted, view.clone())
+        .encode()
+        .unwrap();
+    assert_eq!(strided, packed);
+    let (reference, sw, sh) = webpx::decode_rgb(&strided).unwrap();
+    assert_eq!((sw, sh), (w, h));
+    assert_eq!(zenwebp::oneshot::decode_rgb(&strided).unwrap().0, reference);
 
     // Lossless
     let lossless_cfg = LosslessConfig::new().with_method(4);
@@ -175,6 +189,10 @@ fn unsupported_sample_layout_rejected_without_silent_narrowing() {
         res.is_err(),
         "RGB16 must be rejected with a typed error, never silently narrowed"
     );
+    assert!(matches!(
+        res.unwrap_err().error(),
+        zenwebp::EncodeError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
+    ));
 }
 
 #[test]
@@ -193,12 +211,25 @@ fn linear_f32_view_encodes_and_decodes_cleanly() {
     }
     let fmt = PixelFormat::RGBF32_LINEAR;
     let view = PixelView::from_bytes(&f32_bytes, w, h, &fmt).unwrap();
+    let narrow = LosslessConfig::new().with_max_dimensions(w - 1, h);
+    assert!(
+        EncodeRequest::lossless_view(&narrow, view.clone())
+            .encode()
+            .is_err()
+    );
     let webp = EncodeRequest::lossless_view(&LosslessConfig::new(), view)
         .encode()
         .unwrap();
     let decoded = zenwebp::oneshot::decode(&webp).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (w, h));
     assert_eq!(decoded.format(), &PixelFormat::RGB8_SRGB);
+    // Linear samples 0, 0.25 and 0.5 map to sRGB codes 0, 137 and 188.
+    let (lib, ..) = webpx::decode_rgb(&webp).unwrap();
+    assert_eq!(decoded.as_contiguous_bytes().unwrap(), lib);
+    let samples = lib.as_chunks::<3>().0;
+    assert_eq!(samples[0], [0, 0, 137]);
+    assert_eq!(samples[w as usize / 2], [188, 0, 137]);
+    assert_eq!(samples[(w * h / 2) as usize], [0, 188, 137]);
 }
 
 #[test]
@@ -319,6 +350,24 @@ fn decode_into_pixel_view_mut_strided_premul_and_validation() {
         other => panic!("expected ColorSpace::Icc from decode_into, got {other:?}"),
     }
     let exp_bytes = expected_premul.as_contiguous_bytes().unwrap();
+    // Independent floor premultiplication, including pixels crossing band boundaries.
+    let bgra: Vec<u8> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[r, g, b, a]| {
+            let mul = |c| (u16::from(c) * u16::from(a) / 255) as u8;
+            [mul(b), mul(g), mul(r), a]
+        })
+        .collect();
+    let fmt = PixelFormat::BGRA8_SRGB
+        .with_alpha(AlphaMode::Premultiplied)
+        .unwrap();
+    let mut bands = PixelBuf::new_banded(w, h, fmt, zenpixels::BandSizing::RowsPerBand(5)).unwrap();
+    let spec = zenwebp::decoder::decode_into(&webp, &mut bands.as_view_mut()).unwrap();
+    assert_eq!(spec.layout(), SampleLayout::BGRA8);
+    assert_eq!(spec.color().alpha(), AlphaMode::Premultiplied);
+    assert!(bands.rows().eq(bgra.chunks_exact(row_bytes)));
     for y in 0..h as usize {
         assert_eq!(
             &dst_buf[y * stride..y * stride + row_bytes],
@@ -510,6 +559,10 @@ fn pending_orientation_roundtrips_and_conflicts_fail() {
         err.is_err(),
         "conflicting EXIF orientation must be rejected"
     );
+    assert!(matches!(
+        err.unwrap_err().error().category(),
+        ErrorCategory::Request(RequestError::Invalid(_))
+    ));
 }
 
 #[test]
@@ -622,6 +675,17 @@ fn vp8l_lying_alpha_hint_preserves_alpha_and_rejects_opaque_dest_and_tight_cap()
         opaque_buf.iter().all(|&b| b == 0x77),
         "Opaque destination must remain untouched when VP8L contains live alpha"
     );
+    let mut bands =
+        PixelBuf::new_banded(w, h, opaque_fmt, zenpixels::BandSizing::RowsPerBand(7)).unwrap();
+    for row in bands.rows_mut() {
+        row.fill(0x77);
+    }
+    let err = zenwebp::decoder::decode_into(&webp, &mut bands.as_view_mut()).unwrap_err();
+    assert!(matches!(
+        err.error(),
+        zenwebp::DecodeError::InvalidParameter(_)
+    ));
+    assert!(bands.rows().flatten().all(|&v| v == 0x77));
 }
 
 #[test]
@@ -718,6 +782,7 @@ fn opaque_animation_direct_bgr_bgra_argb_match_rgb() {
     // Verify native decode stays opaque RGB8 and direct conversions match RGB byte-for-byte.
     let (rgb, dw, dh) = zenwebp::oneshot::decode_rgb(&anim).unwrap();
     assert_eq!((dw, dh), (w, h));
+    assert_eq!(rgb, rgb0);
     let (bgr, _, _) = zenwebp::oneshot::decode_bgr(&anim).unwrap();
     let (bgra, _, _) = zenwebp::oneshot::decode_bgra(&anim).unwrap();
     let (argb, _, _) = zenwebp::oneshot::decode_argb(&anim).unwrap();
@@ -736,4 +801,263 @@ fn opaque_animation_direct_bgr_bgra_argb_match_rgb() {
         .decode_into(&mut bgr_view)
         .unwrap();
     assert_eq!(bgr_out, bgr);
+}
+
+#[test]
+fn opaque_bands_and_pushed_rows_ignore_stored_alpha() {
+    use zencodec::encode::{EncodeDeclaration, EncodeJob, Encoder, EncoderConfig as _, RowEncoder};
+    use zenwebp::zencodec::WebpEncoderConfig;
+
+    let (w, h) = (17, 13);
+    for format in [
+        PixelFormat::RGBA8_SRGB,
+        PixelFormat::BGRA8_SRGB,
+        PixelFormat::GRAYA8_SRGB,
+    ] {
+        let format = format.with_alpha(AlphaMode::Opaque).unwrap();
+        let mut buf =
+            PixelBuf::new_banded(w, h, &format, zenpixels::BandSizing::RowsPerBand(7)).unwrap();
+        let mut expected = Vec::new();
+        let channels = format.layout().bytes_per_pixel();
+        for (y, row) in buf.rows_mut().enumerate() {
+            for (x, p) in row.chunks_exact_mut(channels).enumerate() {
+                let c = (x * 7 + y * 3) as u8;
+                let rgb = if channels == 2 { [c; 3] } else { [c, 82, 201] };
+                if channels == 2 {
+                    p[0] = c;
+                } else if format.layout() == SampleLayout::BGRA8 {
+                    p[..3].copy_from_slice(&[201, 82, c]);
+                } else {
+                    p[..3].copy_from_slice(&rgb);
+                }
+                p[channels - 1] = 17;
+                expected.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        let view = buf.as_view();
+        assert!(view.as_strided().is_none());
+        let native = EncodeRequest::lossless_view(&LosslessConfig::new(), view.clone())
+            .encode()
+            .unwrap();
+        let shared = WebpEncoderConfig::lossless()
+            .job()
+            .encoder()
+            .unwrap()
+            .encode(view.clone())
+            .unwrap();
+        for bytes in [native.as_slice(), shared.data()] {
+            let rgba = webpx::decode_rgba(bytes).unwrap().0;
+            assert_eq!(rgba, expected);
+        }
+        // A genuinely opaque VP8L must also succeed on the staged output path.
+        let opaque = PixelFormat::RGBA8_SRGB
+            .with_alpha(AlphaMode::Opaque)
+            .unwrap();
+        let mut out =
+            PixelBuf::new_banded(w, h, opaque, zenpixels::BandSizing::RowsPerBand(5)).unwrap();
+        zenwebp::decoder::decode_into(&native, &mut out.as_view_mut()).unwrap();
+        assert!(out.rows().eq(expected.chunks_exact(w as usize * 4)));
+        let cfg = WebpEncoderConfig::lossy();
+        let full = cfg
+            .clone()
+            .job()
+            .encoder()
+            .unwrap()
+            .encode(view.clone())
+            .unwrap();
+        let mut rows = cfg
+            .job()
+            .row_encoder(&EncodeDeclaration::new(w, h, format.clone()))
+            .unwrap();
+        rows.push_rows(view.sub_rows(0, 7).unwrap()).unwrap();
+        rows.push_rows(view.sub_rows(7, 6).unwrap()).unwrap();
+        let pushed = rows.finish().unwrap();
+        for bytes in [full.data(), pushed.data()] {
+            let rgba = webpx::decode_rgba(bytes).unwrap().0;
+            assert_eq!(rgba.len(), expected.len());
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        }
+        assert_eq!(full.data(), pushed.data());
+    }
+}
+
+#[test]
+fn targeted_exif_counts_rewritten_bytes_but_borrows_matching_orientation() {
+    use zenpixels::Orientation;
+    use zenwebp::EncodeError;
+
+    let rgb = pattern_rgb(16, 16);
+    let view = PixelView::from_bytes(&rgb, 16, 16, PixelFormat::RGB8_SRGB)
+        .unwrap()
+        .with_orientation(Orientation::Rotate90);
+    // TIFF IFD0 with a large ImageDescription and no orientation.
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x0e\x01\x02\0".to_vec();
+    let len = 64 * 1024u32;
+    exif.extend_from_slice(&len.to_le_bytes());
+    exif.extend_from_slice(&[26, 0, 0, 0, 0, 0, 0, 0]);
+    exif.resize(26 + len as usize - 1, b'x');
+    exif.push(0);
+    let base = zenwebp::heuristics::estimate_encode(16, 16, 3, &EncoderConfig::new_lossy())
+        .peak_memory_bytes;
+    // Leave room for one copy plus orientation, but not two simultaneous copies.
+    let direct = LossyConfig::new().with_max_memory(base + u64::from(len) + 4096);
+    let target = direct.clone().with_target_zensim(80.0);
+    let encode = |cfg: &LossyConfig, data: &[u8]| {
+        EncodeRequest::lossy_view(cfg, view.clone())
+            .with_exif(data)
+            .encode()
+    };
+    let err = encode(&target, &exif).unwrap_err();
+    assert!(matches!(
+        err.error(),
+        EncodeError::LimitExceeded(zencodec::errors::LimitKind::Memory, _)
+    ));
+    let direct_webp = encode(&direct, &exif).unwrap();
+    let tagged = webpx::get_exif(&direct_webp).unwrap().unwrap();
+    assert!(tagged.len() >= len as usize);
+    let borrowed = encode(&target, &tagged).unwrap();
+    assert_eq!(webpx::get_exif(&borrowed).unwrap().unwrap(), tagged);
+    assert_eq!(
+        zenwebp::decoder::decode(&borrowed).unwrap().orientation(),
+        Orientation::Rotate90
+    );
+
+    // Oversized invalid EXIF must be refused on budget before parsing.
+    let too_large = vec![0; len as usize * 2];
+    assert!(matches!(
+        encode(&direct, &too_large).unwrap_err().error(),
+        EncodeError::LimitExceeded(zencodec::errors::LimitKind::Memory, _)
+    ));
+    assert!(matches!(
+        encode(&direct, b"bad TIFF").unwrap_err().error().category(),
+        ErrorCategory::Request(RequestError::Invalid(_))
+    ));
+}
+
+#[test]
+fn yuv_admission_covers_live_planes_and_checks_inner_dimensions() {
+    use zenwebp::DecodeError;
+    let decode = |data: &[u8], limit| {
+        DecodeRequest::new(&DecodeConfig::default().max_memory(limit), data).decode_yuv420()
+    };
+    // VP8 adds a row to each padded chroma plane. A 17-wide image
+    // additionally needs the three tight planes during repacking.
+    for (w, limit) in [(16, 400), (17, 800 + 17 * 16 + 2 * 9 * 8)] {
+        let mut bytes = EncodeRequest::lossy(
+            &LossyConfig::new(),
+            &pattern_rgb(w, 16),
+            PixelLayout::Rgb8,
+            w,
+            16,
+        )
+        .with_xmp(b"test")
+        .encode()
+        .unwrap();
+        assert!(matches!(
+            decode(&bytes, limit - 1).unwrap_err().error(),
+            DecodeError::MemoryLimitExceeded
+        ));
+        let planes = decode(&bytes, limit).unwrap();
+        let oracle = webpx::decode_yuv(&bytes).unwrap();
+        assert_eq!(
+            (planes.y, planes.u, planes.v),
+            (oracle.y, oracle.u, oracle.v)
+        );
+        assert_eq!(&bytes[12..16], b"VP8X");
+        bytes[24] = 7; // Advertise an 8-wide canvas, leaving the VP8 frame intact.
+        assert!(matches!(
+            decode(&bytes, limit).unwrap_err().error(),
+            DecodeError::InvalidParameter(_)
+        ));
+    }
+    // A two-color VP8L has compact history. RGB alone fits, but the
+    // simultaneous RGB and YUV buffers need exactly 4.5 bytes per pixel.
+    let rgb = [0, 42, 91, 34, 80, 250].repeat(64 * 64 / 2);
+    let bytes = EncodeRequest::lossless(&LosslessConfig::new(), &rgb, PixelLayout::Rgb8, 64, 64)
+        .encode()
+        .unwrap();
+    let limit = 64 * 64 * 9 / 2;
+    let tight = DecodeConfig::default().max_memory(limit - 1);
+    assert_eq!(
+        DecodeRequest::new(&tight, &bytes)
+            .decode_rgb()
+            .unwrap()
+            .as_contiguous_bytes()
+            .unwrap(),
+        rgb
+    );
+    assert!(matches!(
+        decode(&bytes, limit - 1).unwrap_err().error(),
+        DecodeError::MemoryLimitExceeded
+    ));
+    assert_eq!(decode(&bytes, limit).unwrap().y.len(), 64 * 64);
+}
+
+#[test]
+fn raw_decoders_honor_pixel_stride_channel_order_and_padding() {
+    use zenwebp::oneshot::{
+        decode_argb_into, decode_bgr_into, decode_bgra_into, decode_rgb_into, decode_rgba_into,
+    };
+    let (w, h) = (19, 13);
+    let rgba = pattern_rgba(w, h);
+    let bytes = EncodeRequest::lossless(&LosslessConfig::new(), &rgba, PixelLayout::Rgba8, w, h)
+        .encode()
+        .unwrap();
+    assert_eq!(webpx::decode_rgba(&bytes).unwrap().0, rgba);
+    // WebP stores RGB samples. A gray ICC cannot describe them.
+    let mut gray = [0u8; 132];
+    gray[..4].copy_from_slice(&132u32.to_be_bytes());
+    gray[12..20].copy_from_slice(b"mntrGRAY");
+    gray[36..40].copy_from_slice(b"acsp");
+    let incompatible =
+        EncodeRequest::lossless(&LosslessConfig::new(), &rgba, PixelLayout::Rgba8, w, h)
+            .with_icc_profile(&gray)
+            .encode()
+            .unwrap();
+    assert_eq!(
+        webpx::get_icc_profile(&incompatible).unwrap().unwrap(),
+        gray
+    );
+    let stride = w + 3;
+    for (decode, order) in [
+        (
+            decode_rgb_into as fn(&[u8], &mut [u8], u32) -> zenwebp::DecodeResult<(u32, u32)>,
+            &[0, 1, 2][..],
+        ),
+        (decode_bgr_into, &[2, 1, 0]),
+        (decode_rgba_into, &[0, 1, 2, 3]),
+        (decode_bgra_into, &[2, 1, 0, 3]),
+        (decode_argb_into, &[3, 0, 1, 2]),
+    ] {
+        let pitch = stride as usize * order.len();
+        let mut dst = vec![0xcd; pitch * h as usize];
+        let err = decode(&incompatible, &mut dst, stride).unwrap_err();
+        assert!(matches!(
+            err.error(),
+            zenwebp::DecodeError::InvalidParameter(_)
+        ));
+        assert!(dst.iter().all(|&v| v == 0xcd));
+        for (len, s) in [(dst.len(), w - 1), (pitch * (h - 1) as usize, stride)] {
+            let err = decode(&bytes, &mut dst[..len], s).unwrap_err();
+            assert!(matches!(
+                err.error(),
+                zenwebp::DecodeError::InvalidParameter(_)
+            ));
+            assert!(dst.iter().all(|&v| v == 0xcd));
+        }
+        assert_eq!(decode(&bytes, &mut dst, stride).unwrap(), (w, h));
+        for (src, row) in rgba
+            .chunks_exact(w as usize * 4)
+            .zip(dst.chunks_exact(pitch))
+        {
+            let expected: Vec<_> = src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| order.iter().map(move |&i| p[i]))
+                .collect();
+            assert_eq!(&row[..expected.len()], expected);
+            assert!(row[expected.len()..].iter().all(|&v| v == 0xcd));
+        }
+    }
 }

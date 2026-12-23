@@ -102,3 +102,45 @@ fn pixel_decodes_of_animated_files_return_the_first_frame() {
         "zencodec still decode returns the first frame"
     );
 }
+
+#[test]
+fn decode_all_rewinds_and_budgets_retained_frames() {
+    // Leave enough space for the VP8L tables even at the smaller retention cap.
+    let (w, h) = (64, 64);
+    let mut encoder = AnimationEncoder::new(w, h, AnimationConfig::default()).unwrap();
+    for (time, red) in [(0, 42), (50, 200)] {
+        let pixels = [red, 68, 94, 123].repeat((w * h) as usize);
+        encoder
+            .add_frame(
+                &pixels,
+                PixelLayout::Rgba8,
+                time,
+                &EncoderConfig::new_lossless(),
+            )
+            .unwrap();
+    }
+    let data = encoder.finalize(50).unwrap();
+    let oracle = webpx::AnimationDecoder::new(&data)
+        .unwrap()
+        .decode_all()
+        .unwrap();
+    let canvas = u64::from(w * h * 4);
+    let open = |limit| {
+        AnimationDecoder::new_with_config(&data, &DecodeConfig::default().max_memory(limit))
+    };
+    assert!(
+        matches!(open(canvas - 1), Err(e) if matches!(e.error(), DecodeError::MemoryLimitExceeded))
+    );
+    let mut short = open(3 * canvas - 1).unwrap();
+    let err = short.decode_all().unwrap_err();
+    assert!(matches!(err.error(), DecodeError::MemoryLimitExceeded));
+    // Refusing the second snapshot must leave that frame available to stream.
+    assert_eq!(short.next_frame().unwrap().unwrap().data, oracle[1].data);
+    let mut exact = open(3 * canvas).unwrap();
+    exact.decode_next().unwrap().unwrap();
+    let frames = exact.decode_all().unwrap();
+    assert_eq!(frames.len(), 2);
+    for (frame, reference) in frames.iter().zip(oracle) {
+        assert_eq!(frame.data, reference.data);
+    }
+}

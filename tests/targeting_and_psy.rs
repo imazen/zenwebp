@@ -1693,3 +1693,85 @@ fn psy_veto_deferred_laziness_rejection_damped_retry_and_errors() {
         assert!(!res_prep.spatial_rdo_vetoed());
     }
 }
+
+#[test]
+fn metric_views_match_packed_and_refuse_materialization_before_scoring() {
+    use zenpixels::{AlphaMode, BandSizing, Orientation, PixelBuf, PixelFormat, PixelView};
+
+    let (w, h) = (64, 48);
+    let rgb = make_textured_rgb(w, h);
+    let cfg = LossyConfig::new();
+    let target = PsyTarget::new(32.0);
+    let mut metric = PsnrMetric::new();
+    let expected = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .encode_to_metric(&mut metric, &target)
+        .unwrap();
+    let fmt = PixelFormat::RGB8_SRGB;
+    let view = PixelView::from_bytes(&rgb, w, h, &fmt).unwrap();
+    let actual = EncodeRequest::lossy_view(&cfg, view.clone())
+        .encode_to_metric(&mut metric, &target)
+        .unwrap();
+    assert_eq!(actual.bytes(), expected.bytes());
+    assert_eq!(actual.score(), expected.score());
+
+    let banded = PixelBuf::new_banded(w, h, &fmt, BandSizing::RowsPerBand(7)).unwrap();
+    let linear = PixelBuf::new(w, h, PixelFormat::RGBF32_LINEAR).unwrap();
+    let opaque = PixelBuf::new(
+        w,
+        h,
+        PixelFormat::RGBA8_SRGB
+            .with_alpha(AlphaMode::Opaque)
+            .unwrap(),
+    )
+    .unwrap();
+    let tiny = LossyConfig::new().with_max_memory(1);
+    let mut unused = PsnrMetric::new();
+    for (config, input) in [
+        (&tiny, banded.as_view()),
+        (&tiny, linear.as_view()),
+        (&cfg, view.with_orientation(Orientation::Rotate90)),
+        (&cfg, opaque.as_view()),
+    ] {
+        let err = EncodeRequest::lossy_view(config, input)
+            .encode_to_metric(&mut unused, &target)
+            .unwrap_err();
+        assert!(matches!(
+            err.error(),
+            EncodeError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
+        ));
+    }
+    let yuv = zenwebp::decoder::decode_yuv420(actual.bytes()).unwrap();
+    let planar = EncodeRequest::lossy_planar(&cfg, yuv.as_planar_view().unwrap())
+        .encode_to_metric(&mut unused, &target)
+        .unwrap_err();
+    assert!(matches!(
+        planar.error(),
+        EncodeError::UnsupportedOperation(zencodec::UnsupportedOperation::PixelFormat)
+    ));
+    assert_eq!(unused.eval_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn spatial_veto_scores_baseline_and_candidate() {
+    // One primary pass at high quality leaves room to save bytes at a
+    // permissive target, so spatial refinement must actually consult the veto.
+    let (w, h) = (128, 96);
+    let rgb = make_textured_rgb(w, h);
+    let cfg = LossyConfig::new().with_quality(90.0);
+    let target = PsyTarget::new(20.0)
+        .with_max_passes(1)
+        .with_spatial_rdo(true);
+    let mut primary = MapPsnrMetric {
+        map_requests: AtomicUsize::new(0),
+    };
+    let mut veto = PsnrMetric::new();
+    veto.cancel_after_evals = Some(2);
+    let err = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+        .encode_to_metric_with_veto(&mut primary, &target, &mut veto, &PsyVeto::new(0.0))
+        .unwrap_err();
+    assert!(matches!(
+        err.error(),
+        EncodeError::Cancelled(StopReason::Cancelled)
+    ));
+    assert_eq!(veto.eval_calls.load(Ordering::Relaxed), 2);
+}

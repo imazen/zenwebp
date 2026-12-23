@@ -167,3 +167,42 @@ fn into_inner_returns_exact_buffer() {
     }
     assert_eq!(dec.into_inner(), webp);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finish_rgb_and_finish_into_require_the_complete_declared_payload() {
+    let (webp, _, w, h) = test_webp();
+    let mut partial = StreamingDecoder::new();
+    partial.append(&webp[..webp.len() - 1]).unwrap();
+    let mut dst = zenpixels::PixelBuf::new(w, h, zenpixels::PixelFormat::RGB8_SRGB).unwrap();
+    let err = partial.finish_into(&mut dst.as_view_mut()).unwrap_err();
+    assert!(matches!(
+        err.error(),
+        zenwebp::DecodeError::InvalidParameter(_)
+    ));
+    assert!(dst.rows().flatten().all(|&b| b == 0));
+
+    let mut complete = StreamingDecoder::new();
+    for chunk in webp.chunks(11) {
+        complete.append(chunk).unwrap();
+    }
+    let rgb = complete.finish_rgb().unwrap();
+    assert_eq!(rgb.format(), &zenpixels::PixelFormat::RGB8_SRGB);
+    assert_eq!(
+        rgb.as_contiguous_bytes().unwrap(),
+        webpx::decode_rgb(&webp).unwrap().0
+    );
+}
+
+#[test]
+fn riff_payload_plus_header_exceeds_u32() {
+    let mut dec = StreamingDecoder::new();
+    let status = dec.append(b"RIFF\xfc\xff\xff\xffWEBP").unwrap();
+    assert_ne!(status, StreamStatus::Complete);
+    assert!(!dec.is_complete());
+    assert_eq!(dec.total_size(), usize::try_from(0x1_0000_0004_u64).ok());
+    assert!(matches!(
+        dec.finish_rgb().unwrap_err().error(),
+        zenwebp::DecodeError::InvalidParameter(_)
+    ));
+}
