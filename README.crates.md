@@ -199,8 +199,9 @@ let (w, h) = (pixels.width(), pixels.height());
 `Limits::none()` removes every cap (only for fully trusted input).
 
 The two-phase `WebPDecoder` accepts the same `DecodeConfig` via
-`WebPDecoder::new_with_config`, enforcing limits **during** header parsing
-before any allocation:
+`WebPDecoder::new_with_config`, enforcing dimension/pixel/frame/file-size limits
+**during** header parsing (and check `config.limits.check_memory(output_len)?`
+before allocating the output buffer):
 
 ```rust
 use zenwebp::{DecodeConfig, WebPDecoder};

@@ -49,9 +49,12 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
     reconciliation, linear F32 quantized to sRGB8, and automatic ICC
     forwarding/synthesis from `PixelFormat`; explicit `.with_icc_profile(...)`
     overrides verbatim without validation or conversion).
-  - Fixed memory-limit checks across `decode()`, `finish()`,
+  - Tightened memory-limit checks across `decode()`, `finish()`,
     `decode_yuv420()`, `AnimationDecoder`, and `EncodeRequest`, including
-    in-place `RGBA -> RGB` compaction for opaque VP8L and pre-conversion memory
+    in-place `RGBA -> RGB` compaction for opaque VP8L, live-output + ICC
+    deduction from the VP8L workspace budget, direct RGB-to-BGR/BGRA/ARGB
+    conversion without intermediate RGBA buffers, metadata byte accounting on
+    encode admission (`LimitExceeded(Memory)`), and pre-conversion memory
     checks on targeted encodes.
   - Fixed `decoder::decode()` to inspect decoded VP8L alpha bytes even when
     the header `alpha_is_used` hint is cleared (never silently drops real

@@ -995,18 +995,28 @@ impl<'a> ConfigKind<'a> {
         }
     }
 
-    /// Check estimated peak working set + input bytes against `Limits::max_memory`
-    /// without truncating on 32-bit targets.
-    fn check_memory_budget(&self, width: u32, height: u32, bpp: u8) -> EncodeResult<()> {
+    /// Check estimated peak working set + input bytes + copied metadata bytes
+    /// against `Limits::max_memory` without truncating on 32-bit targets.
+    fn check_memory_budget(
+        &self,
+        width: u32,
+        height: u32,
+        bpp: u8,
+        metadata_bytes: u64,
+    ) -> EncodeResult<()> {
         let input_bytes = u64::from(width) * u64::from(height) * u64::from(bpp);
         let est = crate::heuristics::estimate_encode(width, height, bpp, &self.to_encoder_config());
-        let total = est.peak_memory_bytes.saturating_add(input_bytes);
+        let total = est
+            .peak_memory_bytes
+            .saturating_add(input_bytes)
+            .saturating_add(metadata_bytes);
         if let Some(max) = self.get_limits().max_memory
             && total > max
         {
-            return Err(at!(EncodeError::InvalidBufferSize(format!(
-                "estimated memory {total} bytes exceeds limit {max} bytes"
-            ))));
+            return Err(at!(EncodeError::LimitExceeded(
+                zencodec::errors::LimitKind::Memory,
+                format!("estimated memory {total} bytes exceeds limit {max} bytes"),
+            )));
         }
         Ok(())
     }
@@ -1658,8 +1668,12 @@ impl<'a> EncodeRequest<'a> {
                     .check_dimensions(self.width, self.height)
                     .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
                 let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
+                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
+                    + self.exif_metadata.map_or(0, <[u8]>::len)
+                    + self.xmp_metadata.map_or(0, <[u8]>::len))
+                    as u64;
                 self.config
-                    .check_memory_budget(self.width, self.height, est_bpp)?;
+                    .check_memory_budget(self.width, self.height, est_bpp, meta_bytes)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
                     view,
                     alloc_pref,
@@ -1708,8 +1722,11 @@ impl<'a> EncodeRequest<'a> {
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
         let bpp = color_type.bytes_per_pixel();
+        let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
+            + self.exif_metadata.map_or(0, <[u8]>::len)
+            + self.xmp_metadata.map_or(0, <[u8]>::len)) as u64;
         self.config
-            .check_memory_budget(self.width, self.height, bpp as u8)?;
+            .check_memory_budget(self.width, self.height, bpp as u8, meta_bytes)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(
             pixels_slice.len(),
@@ -1954,8 +1971,12 @@ impl<'a> EncodeRequest<'a> {
                     )));
                 }
                 let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
+                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
+                    + self.exif_metadata.map_or(0, <[u8]>::len)
+                    + self.xmp_metadata.map_or(0, <[u8]>::len))
+                    as u64;
                 self.config
-                    .check_memory_budget(self.width, self.height, est_bpp)?;
+                    .check_memory_budget(self.width, self.height, est_bpp, meta_bytes)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
                     &view,
                     params.alloc_pref,
@@ -2009,8 +2030,11 @@ impl<'a> EncodeRequest<'a> {
         }
 
         let bpp = color.bytes_per_pixel();
+        let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
+            + self.exif_metadata.map_or(0, <[u8]>::len)
+            + self.xmp_metadata.map_or(0, <[u8]>::len)) as u64;
         self.config
-            .check_memory_budget(self.width, self.height, bpp as u8)?;
+            .check_memory_budget(self.width, self.height, bpp as u8, meta_bytes)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(pixels.len(), self.width, self.height, stride_bytes, bpp)?;
 
@@ -2151,8 +2175,12 @@ impl<'a> EncodeRequest<'a> {
                 force_opaque,
             } => {
                 let bpp = color_type.bytes_per_pixel();
+                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
+                    + self.exif_metadata.map_or(0, <[u8]>::len)
+                    + self.xmp_metadata.map_or(0, <[u8]>::len))
+                    as u64;
                 self.config
-                    .check_memory_budget(self.width, self.height, bpp as u8)?;
+                    .check_memory_budget(self.width, self.height, bpp as u8, meta_bytes)?;
                 let stride_bytes = resolve_stride_bytes(self.width, bpp, stride)?;
                 if color_type != PixelLayout::Yuv420 {
                     validate_buffer_size_bytes(
@@ -2194,8 +2222,12 @@ impl<'a> EncodeRequest<'a> {
             }
             PixelSource::View(view) => {
                 let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
+                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
+                    + self.exif_metadata.map_or(0, <[u8]>::len)
+                    + self.xmp_metadata.map_or(0, <[u8]>::len))
+                    as u64;
                 self.config
-                    .check_memory_budget(self.width, self.height, est_bpp)?;
+                    .check_memory_budget(self.width, self.height, est_bpp, meta_bytes)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
                     &view,
                     params.alloc_pref,
@@ -2251,8 +2283,12 @@ impl<'a> EncodeRequest<'a> {
                         "YUV 4:2:0 planar input only supports lossy encoding".into(),
                     )));
                 }
+                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
+                    + self.exif_metadata.map_or(0, <[u8]>::len)
+                    + self.xmp_metadata.map_or(0, <[u8]>::len))
+                    as u64;
                 self.config
-                    .check_memory_budget(self.width, self.height, 3)?;
+                    .check_memory_budget(self.width, self.height, 3, meta_bytes)?;
                 let (y_bytes, u_bytes, v_bytes, alpha_plane) =
                     crate::decoder::yuv::import_yuv420_planar_view(&planes, params.alloc_pref)
                         .at()?;

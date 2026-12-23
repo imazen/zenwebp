@@ -110,7 +110,8 @@ impl DecoderContext {
             let mb_w = (w as usize).div_ceil(16);
             let mb_h = (h as usize).div_ceil(16);
             let padded_luma = (mb_w * 16).saturating_mul(mb_h * 16);
-            let padded_chroma = (mb_w * 8).saturating_mul(mb_h * 8);
+            // VP8 frame decoding allocates `mb_h * 8 + 1` chroma rows.
+            let padded_chroma = (mb_w * 8).saturating_mul((mb_h * 8).saturating_add(1));
             let padded_total = padded_luma.saturating_add(padded_chroma.saturating_mul(2));
             let tight_total = if (w as usize) != mb_w * 16 {
                 let uv_w = (w as usize).div_ceil(2);

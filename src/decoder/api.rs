@@ -566,12 +566,20 @@ impl<'a> DecodeRequest<'a> {
                 .chunks
                 .get(&WebPRiffChunk::ICCP)
                 .map_or(0, |r| (r.end - r.start) as usize);
-            limits.check_memory(rgba_bytes.saturating_add(icc_len))?;
+            let live_bytes = rgba_bytes.saturating_add(icc_len);
+            limits.check_memory(live_bytes)?;
             let mut rgba = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, rgba_bytes)
                 .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            decoder
-                .read_lossless_into(&mut rgba, (w as usize) * 4, emit_rgba_rows)
-                .at()?;
+            // Deduct live output + ICC from the VP8L workspace budget so history
+            // + live buffers never exceed `Limits::max_memory`.
+            let saved_max = decoder.limits.max_memory;
+            if let Some(max) = saved_max {
+                decoder.limits.max_memory = Some(max.saturating_sub(live_bytes as u64));
+            }
+            let decode_res =
+                decoder.read_lossless_into(&mut rgba, (w as usize) * 4, emit_rgba_rows);
+            decoder.limits.max_memory = saved_max;
+            decode_res.at()?;
             let mut any_transparent = false;
             for (y, row) in rgba.chunks_exact((w as usize) * 4).enumerate() {
                 if y % 64 == 0 {
@@ -812,16 +820,7 @@ impl<'a> DecodeRequest<'a> {
                         "cannot decode transparent VP8L image into AlphaMode::Opaque destination"
                     ))));
                 }
-                copy_native_to_output(
-                    staged,
-                    w,
-                    h,
-                    true,
-                    format,
-                    limits.alloc_pref,
-                    dst,
-                    dst_stride,
-                )?;
+                copy_native_to_output(staged, w, h, true, format, dst, dst_stride)?;
             } else if decoder.is_static_lossless() {
                 decoder.read_lossless_into(dst, dst_stride, emit_rows_for_format(format))?;
             } else if decoder.is_static_lossy() {
@@ -846,7 +845,6 @@ impl<'a> DecodeRequest<'a> {
                         h,
                         decoder.has_alpha(),
                         format,
-                        limits.alloc_pref,
                         dst,
                         dst_stride,
                     )?;
@@ -892,7 +890,6 @@ impl<'a> DecodeRequest<'a> {
                         h,
                         decoder.has_alpha(),
                         format,
-                        limits.alloc_pref,
                         &mut pixels,
                         row_bytes,
                     )?;
@@ -995,7 +992,6 @@ impl<'a> DecodeRequest<'a> {
                     h,
                     decoder.has_alpha(),
                     format,
-                    limits.alloc_pref,
                     &mut out,
                     (w as usize) * bpp,
                 )?;
@@ -1082,7 +1078,6 @@ impl<'a> DecodeRequest<'a> {
             h,
             decoder.has_alpha(),
             format,
-            limits.alloc_pref,
             output,
             dst_stride,
         )?;
@@ -1139,16 +1134,23 @@ impl<'a> DecodeRequest<'a> {
                         rgba
                     }
                     OutputFormat::Bgr => {
-                        let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
-                        let mut bgr = super::alloc_util::alloc_zeroed(
-                            pref,
-                            true,
-                            (w as usize) * (h as usize) * 3,
-                        )
-                        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                        crate::packed_pixels::rgba_to_bgr(&rgba, &mut bgr)
-                            .map_err(|e| at!(garb_err(e)))?;
-                        bgr
+                        if !has_alpha {
+                            let mut bgr = pixels;
+                            for p in bgr.as_chunks_mut::<3>().0 {
+                                p.swap(0, 2);
+                            }
+                            bgr
+                        } else {
+                            let mut bgr = super::alloc_util::alloc_zeroed(
+                                pref,
+                                true,
+                                (w as usize) * (h as usize) * 3,
+                            )
+                            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+                            crate::packed_pixels::rgba_to_bgr(&pixels, &mut bgr)
+                                .map_err(|e| at!(garb_err(e)))?;
+                            bgr
+                        }
                     }
                 };
                 Ok((out, w, h))
@@ -1189,16 +1191,7 @@ impl<'a> DecodeRequest<'a> {
             dst_stride,
         } = res
         {
-            copy_native_to_output(
-                pixels,
-                w,
-                h,
-                has_alpha,
-                format,
-                self.config.limits.alloc_pref,
-                output,
-                dst_stride,
-            )?;
+            copy_native_to_output(pixels, w, h, has_alpha, format, output, dst_stride)?;
         }
         Ok((w, h))
     }
@@ -2999,7 +2992,6 @@ fn copy_native_to_output(
     h: u32,
     has_alpha: bool,
     format: OutputFormat,
-    pref: super::alloc_util::AllocPreference,
     output: &mut [u8],
     dst_stride: usize,
 ) -> DecodeResult<()> {
@@ -3045,19 +3037,82 @@ fn copy_native_to_output(
             }
         }
         OutputFormat::Bgra => {
-            let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
-            crate::packed_pixels::rgba_to_bgra_strided(&rgba, output, wu, hu, wu * 4, dst_stride)
+            if has_alpha {
+                crate::packed_pixels::rgba_to_bgra_strided(
+                    &pixels,
+                    output,
+                    wu,
+                    hu,
+                    wu * 4,
+                    dst_stride,
+                )
                 .map_err(|e| at!(garb_err(e)))?;
+            } else {
+                for y in 0..hu {
+                    let src = &pixels[y * wu * 3..][..wu * 3];
+                    let dst = &mut output[y * dst_stride..][..wu * 4];
+                    for (d, s) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<3>().0)
+                    {
+                        *d = [s[2], s[1], s[0], 255];
+                    }
+                }
+            }
         }
         OutputFormat::Argb => {
-            let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
-            crate::packed_pixels::rgba_to_argb_strided(&rgba, output, wu, hu, wu * 4, dst_stride)
+            if has_alpha {
+                crate::packed_pixels::rgba_to_argb_strided(
+                    &pixels,
+                    output,
+                    wu,
+                    hu,
+                    wu * 4,
+                    dst_stride,
+                )
                 .map_err(|e| at!(garb_err(e)))?;
+            } else {
+                for y in 0..hu {
+                    let src = &pixels[y * wu * 3..][..wu * 3];
+                    let dst = &mut output[y * dst_stride..][..wu * 4];
+                    for (d, s) in dst
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<3>().0)
+                    {
+                        *d = [255, s[0], s[1], s[2]];
+                    }
+                }
+            }
         }
         OutputFormat::Bgr => {
-            let rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
-            crate::packed_pixels::rgba_to_bgr_strided(&rgba, output, wu, hu, wu * 4, dst_stride)
+            if has_alpha {
+                crate::packed_pixels::rgba_to_bgr_strided(
+                    &pixels,
+                    output,
+                    wu,
+                    hu,
+                    wu * 4,
+                    dst_stride,
+                )
                 .map_err(|e| at!(garb_err(e)))?;
+            } else {
+                for y in 0..hu {
+                    let src = &pixels[y * wu * 3..][..wu * 3];
+                    let dst = &mut output[y * dst_stride..][..wu * 3];
+                    for (d, s) in dst
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<3>().0)
+                    {
+                        *d = [s[2], s[1], s[0]];
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -3500,7 +3555,7 @@ fn decode_yuv420_with_config(
         .saturating_mul(mb_h_est * 16)
         .saturating_add(
             (mb_w_est * 8)
-                .saturating_mul(mb_h_est * 8)
+                .saturating_mul((mb_h_est * 8).saturating_add(1))
                 .saturating_mul(2),
         );
     config
@@ -3521,6 +3576,12 @@ fn decode_yuv420_with_config(
         req = req.pulse(p);
     }
     let (rgb, w, h) = req.decode_format(OutputFormat::Rgb)?;
+    if let Some(stop) = stop {
+        stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+    }
+    if let Some(pulse) = pulse {
+        pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+    }
     let (mut y_bytes, mut u_bytes, mut v_bytes) = super::yuv::convert_image_yuv_fast(
         &rgb,
         crate::encoder::PixelLayout::Rgb8,
@@ -3529,6 +3590,7 @@ fn decode_yuv420_with_config(
         w as usize,
         super::yuv::ChromaPrec::LibwebpExact,
     );
+    drop(rgb);
 
     let uv_w = w.div_ceil(2);
     let uv_h = h.div_ceil(2);
@@ -3552,12 +3614,34 @@ fn decode_yuv420_with_config(
         });
     }
 
+    // Check padded + tight planes together before allocating tight output buffers.
+    let padded_live = y_bytes
+        .len()
+        .saturating_add(u_bytes.len())
+        .saturating_add(v_bytes.len());
+    let tight_out = ((w as usize).saturating_mul(h as usize)).saturating_add(
+        (uv_w as usize)
+            .saturating_mul(uv_h as usize)
+            .saturating_mul(2),
+    );
+    config
+        .limits
+        .check_memory(padded_live.saturating_add(tight_out))?;
+
     // Tight plane buffers sized from the decoded dimensions → fallible by
     // default, same policy as the lossy branch above (#63).
     let oom = |_| at!(DecodeError::MemoryLimitExceeded);
     let mut y =
         super::alloc_util::alloc_with_capacity(alloc_pref, true, (w * h) as usize).map_err(oom)?;
     for row in 0..h as usize {
+        if row % 64 == 0 {
+            if let Some(stop) = stop {
+                stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+            }
+            if let Some(pulse) = pulse {
+                pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+            }
+        }
         y.extend_from_slice(&y_bytes[row * luma_width..row * luma_width + w as usize]);
     }
 
@@ -3566,6 +3650,14 @@ fn decode_yuv420_with_config(
     let mut v = super::alloc_util::alloc_with_capacity(alloc_pref, true, (uv_w * uv_h) as usize)
         .map_err(oom)?;
     for row in 0..uv_h as usize {
+        if row % 64 == 0 {
+            if let Some(stop) = stop {
+                stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+            }
+            if let Some(pulse) = pulse {
+                pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+            }
+        }
         u.extend_from_slice(&u_bytes[row * chroma_width..row * chroma_width + uv_w as usize]);
         v.extend_from_slice(&v_bytes[row * chroma_width..row * chroma_width + uv_w as usize]);
     }

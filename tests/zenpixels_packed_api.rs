@@ -623,3 +623,61 @@ fn vp8l_lying_alpha_hint_preserves_alpha_and_rejects_opaque_dest_and_tight_cap()
         "Opaque destination must remain untouched when VP8L contains live alpha"
     );
 }
+
+#[test]
+fn encode_metadata_counts_against_memory_limit() {
+    let (w, h) = (16u32, 16u32);
+    let rgb = pattern_rgb(w, h);
+    let fmt = PixelFormat::RGB8_SRGB;
+    let view = PixelView::from_bytes(&rgb, w, h, &fmt).unwrap();
+    let xmp = vec![b' '; 10 * 1024 * 1024];
+    let cfg = LossyConfig::new().with_max_memory(9 * 1024 * 1024);
+    let err = EncodeRequest::lossy_view(&cfg, view)
+        .with_xmp(&xmp)
+        .encode()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.error(),
+            zenwebp::EncodeError::LimitExceeded(zencodec::errors::LimitKind::Memory, _)
+        ),
+        "expected LimitExceeded(Memory), got {:?}",
+        err.error()
+    );
+}
+
+#[test]
+fn opaque_animation_direct_bgr_bgra_argb_match_rgb() {
+    let (w, h) = (8u32, 6u32);
+    let mut enc =
+        zenwebp::mux::AnimationEncoder::new(w, h, zenwebp::mux::AnimationConfig::default())
+            .unwrap();
+    let rgb0 = pattern_rgb(w, h);
+    let rgb1: Vec<u8> = rgb0.iter().map(|&b| b.wrapping_add(17)).collect();
+    let ll = EncoderConfig::new_lossless();
+    enc.add_frame(&rgb0, PixelLayout::Rgb8, 0, &ll).unwrap();
+    enc.add_frame(&rgb1, PixelLayout::Rgb8, 50, &ll).unwrap();
+    let anim = enc.finalize(50).unwrap();
+
+    // Verify native decode stays opaque RGB8 and direct conversions match RGB byte-for-byte.
+    let (rgb, dw, dh) = zenwebp::oneshot::decode_rgb(&anim).unwrap();
+    assert_eq!((dw, dh), (w, h));
+    let (bgr, _, _) = zenwebp::oneshot::decode_bgr(&anim).unwrap();
+    let (bgra, _, _) = zenwebp::oneshot::decode_bgra(&anim).unwrap();
+    let (argb, _, _) = zenwebp::oneshot::decode_argb(&anim).unwrap();
+    for i in 0..(w * h) as usize {
+        let [r, g, b] = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
+        assert_eq!(&bgr[i * 3..][..3], &[b, g, r]);
+        assert_eq!(&bgra[i * 4..][..4], &[b, g, r, 255]);
+        assert_eq!(&argb[i * 4..][..4], &[255, r, g, b]);
+    }
+    // Verify direct decode_into on BGR8 matches as well.
+    let mut bgr_out = vec![0u8; (w * h * 3) as usize];
+    let bgr_fmt = PixelFormat::BGR8_SRGB;
+    let mut bgr_view = zenpixels::PixelViewMut::from_bytes(&mut bgr_out, w, h, &bgr_fmt).unwrap();
+    let cfg = DecodeConfig::default();
+    DecodeRequest::new(&cfg, &anim)
+        .decode_into(&mut bgr_view)
+        .unwrap();
+    assert_eq!(bgr_out, bgr);
+}

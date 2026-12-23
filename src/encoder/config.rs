@@ -422,22 +422,12 @@ impl LossyConfig {
         self
     }
 
-    /// Target a perceptual zensim score (closed-loop adaptive encode).
+    /// Target a perceptual zensim score (single-pass calibrated fallback).
     ///
     /// Accepts either a bare `f32` (uses
     /// [`ZensimTarget::new`](super::zensim_target::ZensimTarget::new)
-    /// defaults — overshoot=1.5, undershoot=None, max_passes=2) or a
-    /// fully-built [`ZensimTarget`](super::zensim_target::ZensimTarget)
-    /// via `Into`:
-    ///
-    /// ```ignore
-    /// use zenwebp::{LossyConfig, ZensimTarget};
-    /// // Bare f32 — default tolerances / passes:
-    /// let c = LossyConfig::new().with_target_zensim(80.0);
-    /// // Full struct — custom max_passes:
-    /// let c = LossyConfig::new()
-    ///     .with_target_zensim(ZensimTarget::new(80.0).with_max_passes(3));
-    /// ```
+    /// defaults) or a fully-built [`ZensimTarget`](super::zensim_target::ZensimTarget)
+    /// via `Into`.
     ///
     /// Note: this crate does not currently expose a `target-zensim` Cargo
     /// feature; when set, `EncodeRequest` performs a single calibrated
@@ -445,13 +435,8 @@ impl LossyConfig {
     /// [`EncodeRequest::encode_to_metric`](super::api::EncodeRequest::encode_to_metric).
     ///
     /// **Supported pixel layouts:** `PixelLayout::Rgb8` and
-    /// `PixelLayout::Rgba8`. RGBA inputs are encoded as alpha-bearing
-    /// WebP and measured against the source via zensim's
-    /// deterministic-noise compositing — the same composite is applied
-    /// to source and reconstruction, so alpha quality is well-defined.
-    /// Other layouts (BGR, BGRA, ARGB, L8, LA8, YUV420) with
-    /// `target_zensim` set return
-    /// [`EncodeError::TargetZensimUnsupportedLayout`](super::api::EncodeError::TargetZensimUnsupportedLayout).
+    /// `PixelLayout::Rgba8` (other layouts return
+    /// [`EncodeError::TargetZensimUnsupportedLayout`](super::api::EncodeError::TargetZensimUnsupportedLayout)).
     #[must_use]
     pub fn with_target_zensim<T: Into<super::zensim_target::ZensimTarget>>(
         mut self,
