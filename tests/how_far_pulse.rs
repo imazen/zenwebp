@@ -264,7 +264,16 @@ fn animation_encoder_per_frame_pulse_reports_percent() {
             &how_far::StopOnly::borrowed(&stopped),
         )
         .unwrap_err();
-    assert!(format!("{err:?}").contains("Cancel"), "{err:?}");
+    assert!(
+        matches!(
+            err.error(),
+            zenwebp::mux::MuxError::EncodeError(zenwebp::EncodeError::Cancelled(
+                zenwebp::StopReason::Cancelled
+            ))
+        ),
+        "expected cancelled encode error, got: {:?}",
+        err.error()
+    );
     // The previously accepted frame is still pending and finalizes.
     assert!(enc.finalize(40).is_ok());
 }

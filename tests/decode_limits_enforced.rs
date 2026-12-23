@@ -32,10 +32,14 @@ fn max_dimensions_rejects_oversized_image() {
     // A 100x100 cap must REJECT the 200x200 image — before the fix this
     // silently decoded because the cap arrived after the header check.
     let tight = DecodeConfig::default().limits(Limits::default().max_dimensions(100, 100));
-    let err = DecodeRequest::new(&tight, &webp).decode_rgba();
+    let err = DecodeRequest::new(&tight, &webp).decode_rgba().unwrap_err();
     assert!(
-        err.is_err(),
-        "max_dimensions(100,100) must reject a 200x200 image"
+        matches!(
+            err.error(),
+            zenwebp::DecodeError::InvalidParameter(msg) if msg.contains("width 200 exceeds limit 100")
+        ),
+        "expected width limit error, got: {:?}",
+        err.error()
     );
 }
 
@@ -44,10 +48,14 @@ fn max_total_pixels_rejects_oversized_image() {
     let webp = encode(200, 200); // 40_000 px
 
     let tight = DecodeConfig::default().limits(Limits::default().max_total_pixels(10_000));
-    let err = DecodeRequest::new(&tight, &webp).decode_rgba();
+    let err = DecodeRequest::new(&tight, &webp).decode_rgba().unwrap_err();
     assert!(
-        err.is_err(),
-        "max_total_pixels(10_000) must reject a 40_000-pixel image"
+        matches!(
+            err.error(),
+            zenwebp::DecodeError::InvalidParameter(msg) if msg.contains("total pixels 40000 exceeds limit 10000")
+        ),
+        "expected total-pixels limit error, got: {:?}",
+        err.error()
     );
 
     // Exactly at the limit still decodes.
@@ -114,8 +122,15 @@ fn max_frame_count_admits_exactly_the_limit() {
     assert_eq!(frames.len(), 3);
 
     let under = DecodeConfig::default().limits(Limits::default().max_frame_count(2));
+    let err = AnimationDecoder::new_with_config(&three, &under)
+        .err()
+        .expect("max_frame_count(2) must reject a 3-frame animation");
     assert!(
-        AnimationDecoder::new_with_config(&three, &under).is_err(),
-        "max_frame_count(2) must reject a 3-frame animation"
+        matches!(
+            err.error(),
+            zenwebp::DecodeError::InvalidParameter(msg) if msg.contains("frame count 3 exceeds limit 2")
+        ),
+        "expected frame-count limit error, got: {:?}",
+        err.error()
     );
 }

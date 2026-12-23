@@ -15,24 +15,21 @@ fn decode_rgba_flat(cfg: &DecodeConfig, webp: &[u8]) -> zenwebp::DecodeResult<(V
     Ok((buf.into_vec::<u8>().expect("contiguous U8"), w, h))
 }
 
-/// Compare two pixel buffers with tolerance.
-///
-/// The yuv crate uses true bilinear chroma upsampling and different coefficient
-/// precision than libwebp's "fancy" upsample, so exact match is not possible.
-/// We check mean absolute error instead.
+/// Compare two pixel buffers for exact parity with libwebp.
 fn assert_pixels_similar(zen: &[u8], lib: &[u8], context: &str) {
     assert_eq!(zen.len(), lib.len(), "{context}: buffer length mismatch");
-    let (total_diff, max_diff) =
+    let (diff_count, max_diff) =
         zen.iter()
             .zip(lib.iter())
-            .fold((0u64, 0u8), |(sum, max_d), (a, b)| {
+            .fold((0usize, 0u8), |(cnt, max_d), (a, b)| {
                 let d = a.abs_diff(*b);
-                (sum + d as u64, max_d.max(d))
+                (cnt + usize::from(d > 0), max_d.max(d))
             });
-    let mean_diff = total_diff as f64 / zen.len() as f64;
-    assert!(
-        mean_diff < 10.0,
-        "{context}: mean channel diff {mean_diff:.3} vs libwebp too high (max {max_diff})",
+    assert_eq!(
+        diff_count,
+        0,
+        "{context}: {diff_count}/{} channels differ from libwebp (max {max_diff})",
+        zen.len()
     );
 }
 
@@ -183,12 +180,19 @@ fn dithering_strength_zero_matches_no_dithering() {
     let config_0 = DecodeConfig::default().with_dithering_strength(0);
     let (pixels_0, _, _) = decode_rgba_flat(&config_0, &webp_data).expect("decode failed");
 
-    // Decode again with strength 0 — should be identical (deterministic)
-    let (pixels_0b, _, _) = decode_rgba_flat(&config_0, &webp_data).expect("decode failed");
+    // Compare against the default undithered config and libwebp with strength=0.
+    let config_default = DecodeConfig::default();
+    let (pixels_default, _, _) =
+        decode_rgba_flat(&config_default, &webp_data).expect("decode failed");
+    let lib_0 = decode_with_libwebp(&webp_data, 0);
 
     assert_eq!(
-        pixels_0, pixels_0b,
-        "undithered decodes should be identical"
+        pixels_0, pixels_default,
+        "strength=0 decode must match default undithered decode"
+    );
+    assert_eq!(
+        pixels_0, lib_0,
+        "strength=0 decode must match libwebp with dithering=0"
     );
 }
 
@@ -268,17 +272,11 @@ fn undithered_matches_libwebp() {
         }
     }
 
-    // Without dithering, the yuv crate's bilinear chroma upsampling differs
-    // from libwebp's (3*near+far+2)>>2 "fancy" upsample, so per-channel diffs
-    // can be much larger.
-    eprintln!(
-        "undithered comparison: {diff_count}/{} channels differ, max_diff={max_diff}",
+    assert_eq!(
+        max_diff,
+        0,
+        "undithered decode differs from libwebp ({diff_count}/{} channels, max {max_diff})",
         npixels * 4
-    );
-    let max_allowed = 200u8;
-    assert!(
-        max_diff <= max_allowed,
-        "undithered decode differs from libwebp by up to {max_diff} — expected <= {max_allowed}"
     );
 }
 
@@ -327,13 +325,11 @@ fn dithered_output_similar_to_libwebp() {
         npixels * 4
     );
 
-    // Our PRNG seed table, amplitude computation, and per-MB filtering all
-    // match libwebp exactly. The yuv crate's YUV->RGB differences dominate
-    // the observed diff.
-    let max_allowed = 200u8;
-    assert!(
-        max_diff <= max_allowed,
-        "dithered decode differs from libwebp by up to {max_diff} — expected <= {max_allowed}"
+    assert_eq!(
+        max_diff,
+        0,
+        "dithered decode differs from libwebp ({diff_count}/{} channels, max {max_diff}, avg {avg_diff:.2})",
+        npixels * 4
     );
 }
 
