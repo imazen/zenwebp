@@ -1119,6 +1119,21 @@ impl<'a> EncodeRequest<'a> {
             .saturating_add(self.xmp_metadata.map_or(0, |b| b.len() as u64))
     }
 
+    fn owned_metadata_bytes(
+        icc: Option<&alloc::borrow::Cow<'_, [u8]>>,
+        exif: Option<&alloc::borrow::Cow<'_, [u8]>>,
+    ) -> u64 {
+        let icc_owned = match icc {
+            Some(alloc::borrow::Cow::Owned(v)) => v.len() as u64,
+            _ => 0,
+        };
+        let exif_owned = match exif {
+            Some(alloc::borrow::Cow::Owned(v)) => v.len() as u64,
+            _ => 0,
+        };
+        icc_owned.saturating_add(exif_owned)
+    }
+
     /// Create an encoding request with a lossy configuration.
     ///
     /// # Example
@@ -1705,8 +1720,15 @@ impl<'a> EncodeRequest<'a> {
                     pre_meta_bytes,
                 )?;
                 let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
-                let meta_bytes =
-                    self.resolved_metadata_bytes(resolved_icc.as_deref(), resolved_exif.as_deref());
+                // Charge any owned rewritten EXIF or synthesized ICC twice here:
+                // `encode_pixels_with_metrics` copies the borrowed slice while the
+                // owned Cow remains live on the stack.
+                let meta_bytes = self
+                    .resolved_metadata_bytes(resolved_icc.as_deref(), resolved_exif.as_deref())
+                    .saturating_add(Self::owned_metadata_bytes(
+                        resolved_icc.as_ref(),
+                        resolved_exif.as_ref(),
+                    ));
                 self.config
                     .check_memory_budget(self.width, self.height, est_bpp, meta_bytes)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
@@ -1744,7 +1766,12 @@ impl<'a> EncodeRequest<'a> {
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
         let bpp = color_type.bytes_per_pixel();
-        let meta_bytes = self.resolved_metadata_bytes(view_icc.as_deref(), view_exif.as_deref());
+        let meta_bytes = self
+            .resolved_metadata_bytes(view_icc.as_deref(), view_exif.as_deref())
+            .saturating_add(Self::owned_metadata_bytes(
+                view_icc.as_ref(),
+                view_exif.as_ref(),
+            ));
         self.config
             .check_memory_budget(self.width, self.height, bpp as u8, meta_bytes)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
