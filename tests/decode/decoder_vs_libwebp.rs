@@ -91,7 +91,9 @@ fn zenwebp_decoder_matches_libwebp_on_rose_rgba() {
 
     // zenwebp's oneshot RGBA decode — this is what `WebpDecoderConfig::new().decode(...)`
     // collapses to for a single-frame RGBA output.
-    let (zen_px, zw, zh) = zenwebp::oneshot::decode_rgba(&data).expect("zenwebp decode");
+    let __zen_px_buf = zenwebp::decoder::decode_rgba(&data).expect("zenwebp decode");
+    let (zw, zh) = (__zen_px_buf.width(), __zen_px_buf.height());
+    let zen_px = __zen_px_buf.into_vec::<u8>().unwrap();
     // webpx wraps libwebp's WebPDecode().
     let (lib_px, lw, lh) = webpx::decode_rgba(&data).expect("libwebp decode");
 

@@ -110,7 +110,9 @@ pub(super) fn run(
         .encode_with_metrics()?;
     let loop_seconds = started.elapsed().as_secs_f64();
     let terminal_start = Instant::now();
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgb(&bytes)?;
+    let __decoded_buf = zenwebp::decoder::decode_rgb(&bytes)?;
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     if (dw, dh) != (width, height) || decoded.len() != pixels.len() {
         return Err("decoded packed RGB shape mismatch".into());
     }

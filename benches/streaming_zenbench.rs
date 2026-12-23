@@ -225,8 +225,8 @@ zenbench::main!(|suite| {
         let d6 = vp8_1024.clone();
         group.bench("decode_yuv420_aligned", move |b| {
             b.iter(|| {
-                let yuv = zenwebp::oneshot::decode_yuv420(black_box(&d6)).unwrap();
-                black_box(yuv.y[0]);
+                let yuv = zenwebp::decoder::decode_yuv420(black_box(&d6)).unwrap();
+                black_box(yuv.as_view().ycbcra_planes().unwrap().0.row(0)[0]);
             })
         });
     });

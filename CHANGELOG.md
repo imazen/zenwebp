@@ -7,9 +7,23 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 
 ## [Unreleased]
 
-### Breaking (queued for `0.6.0`)
+### QUEUED BREAKING CHANGES
 
-- **Dropped `zenyuv` dependency in favor of built-in `#[attune]` SIMD `VP8RGBToY`:**
+<!-- Not yet landed. Batch into a future 0.x minor once approved. -->
+- Decide default and semantics for `LossyConfig::exact` (lossy transparent-area cleanup opt-out, #78-A).
+
+## [0.6.0] - 2026-12-23
+
+`zenpixels`-native core API release: drops `zenyuv` in favor of built-in `#[attune]` SIMD
+`VP8RGBToY` and owned `SharpYuvConfig`, makes every `zenwebp` decode API return color- and
+orientation-tagged `zenpixels` buffers (`PixelBuf`, `PlanarBuf`, or `DecodedInfo`), removes
+metadata-dropping `oneshot`, `pixel::decode*`, and `YuvPlanes` APIs (plus `ARGB8`/`RGB565`/`RGBA4444`
+raw packed decoders), closes animation/resource-limit honesty gaps (#172), tightens legacy test
+contracts, and streamlines internal features and CI test binaries.
+
+### Breaking Changes & Migration
+
+- **Dropped `zenyuv` dependency in favor of built-in `#[attune]` SIMD `VP8RGBToY` (#170):**
   - Eliminates `zenyuv` (and duplicate `linear-srgb 0.6.x`) from `zenwebp`'s
     dependency tree while keeping `imgref` optional.
   - Adds exact 16-bit `VP8RGBToY` SIMD kernels via `#[attune]` / `attuned!`
@@ -19,36 +33,81 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
     used a scalar `rgb_to_y` loop) and working in `no_std`.
   - Upgraded `gamma_chroma` SIMD downsampling from `#[magetypes]` / `incant!`
     to `#[attune]` / `attuned!`.
-- **Owned `zenwebp::SharpYuvConfig` enum:** Replaced `pub use zenyuv::SharpYuvConfig`
+- **Owned `zenwebp::SharpYuvConfig` enum (#170):** Replaced `pub use zenyuv::SharpYuvConfig`
   with `zenwebp`'s own `#[non_exhaustive]` `SharpYuvConfig` enum (`Libwebp`
   default) backed by the exact libwebp SharpYUV port, and removed the unused
   `ValidationError::SharpYuvConvergenceThresholdInvalid` variant.
-- **`zenpixels`-native core decode & encode API (`oneshot` adapts to raw flat buffers):**
+- **`zenpixels`-native core decode & encode API (no silent color/ICC/orientation loss) (#171, #176):**
   - `DecodeRequest::{decode, decode_rgba, decode_rgb, decode_bgra, decode_bgr, decode_rgba_premultiplied, decode_bgra_premultiplied}`
-    and matching `decoder::*` free functions now return `DecodeResult<zenpixels::PixelBuf>`
-    tagged with the embedded `ICCP` color space (or `sRGB`), `ColorOrigin`, and
-    `AlphaMode` (`Straight`, `None`, or `Premultiplied`).
+    and matching `decoder::*` free functions return `DecodeResult<zenpixels::PixelBuf>`
+    tagged with the embedded `ICCP` profile (or `ColorSpace::SRGB` — `Primaries::Bt709`
+    + `Transfer::Srgb` — when untagged), `ColorOrigin`, `AlphaMode` (`Straight`,
+    `None`, or `Premultiplied`), and pending EXIF `Orientation`.
+  - `DecodeRequest::decode_yuv420` and `decoder::decode_yuv420` now return
+    `DecodeResult<zenpixels::PlanarBuf>` (replacing `YuvPlanes`) tagged with
+    `ChromaSiting::Center`, `MatrixCoefficients::BT601`, `SignalRange::Narrow`,
+    embedded `ICCP` (or `ColorSpace::SRGB`), `ColorOrigin`, and pending EXIF
+    `Orientation`.
   - `DecodeRequest::decode_into(&mut PixelViewMut<'_>)`, `decoder::decode_into`,
     and `StreamingDecoder::finish_into` accept `zenpixels::PixelViewMut<'_>`
     (single-slab strided and banded views, validating dimensions before writing)
-    and return the decoded image's authoritative `zenpixels::PixelFormat`.
-    Removed `DecodeRequest::{decode_rgba_into, decode_rgb_into, stride}`.
+    and return `DecodeResult<DecodedInfo>` (`format()`, `color_origin()`,
+    `orientation()`). Removed `DecodeRequest::{decode_rgba_into, decode_rgb_into, stride}`.
+  - **Removed `zenwebp::oneshot`**, `YuvPlanes`, and `pixel::{DecodePixel, decode, decode_into, decode_append, decode_to_img}`
+    so no public decode API silently discards color, ICC, `ColorOrigin`, or EXIF
+    orientation. This also removes the non-`zenpixels` raw packed decoders
+    (`decode_argb`, `decode_argb_premultiplied`, `decode_argb_into`,
+    `decode_rgb565`, `decode_rgba4444`).
   - Removed unused `MuxError::FrameOutOfBounds` (#78-C).
   - Added `WebPDecoder::new_with_config` to enforce `Limits` during header parsing.
   - `StreamingDecoder::{finish, finish_rgba, finish_rgb}` now return
     `DecodeResult<zenpixels::PixelBuf>`.
-  - `zenwebp::oneshot` is now the flat/raw-buffer adapter layer: `decode` returns
-    native `zenpixels::PixelBuf`; `decode_rgba`, `decode_rgb`, `decode_bgra`,
-    `decode_bgr`, `decode_rgba_premultiplied`, `decode_bgra_premultiplied`, and
-    `decode_*_into` adapt `decoder::*` zero-copy to `(Vec<u8>, u32, u32)` /
-    `&mut [u8]`; `decode_argb`, `decode_argb_premultiplied`, `decode_rgb565`,
-    and `decode_rgba4444` live exclusively in `oneshot`.
   - Added `EncodeRequest::{lossy_view, lossless_view, new_view}` accepting
     `zenpixels::PixelView<'_>` (supporting strided zero-copy U8 including `BGR8`,
     banded views, `AlphaMode::Opaque` clamping, pending EXIF orientation
     reconciliation, linear F32 quantized to sRGB8, and automatic ICC
     forwarding/synthesis from `PixelFormat`; explicit `.with_icc_profile(...)`
     overrides verbatim without validation or conversion).
+  - **Migration note:** Replace `oneshot::decode_rgba(bytes)` with
+    `zenwebp::decoder::decode_rgba(bytes)` (call `.into_vec::<u8>()?` explicitly
+    at your boundary if you want raw bytes after reading `.format()` /
+    `.orientation()`). Replace `finish_rgba_into` with
+    `finish_into(&mut PixelViewMut<'_>)` (returns `DecodedInfo`). Replace
+    `YuvPlanes` with `zenpixels::PlanarBuf`. Callers requiring C `MODE_Argb`,
+    `MODE_RGB_565`, or `MODE_RGBA_4444` output can use `webpx` or pack from
+    `decoder::decode_rgba`.
+- **Internal feature flags renamed & condensed (`8 → 6`, all `__`-prefixed) (#174):**
+  `_dev` + `_profiling` + `_wasm_profiling` → `__dev = ["std"]`;
+  `mode_debug` → `__mode_debug = ["std"]`;
+  `testable_dispatch` → `__testable_dispatch = []`;
+  `_benchmarks` → `__benchmarks = []`;
+  `_corpus_tests` → `__corpus_tests = []`;
+  `__expert` unchanged. Public features are unaffected (`fast-yuv` remains a
+  deprecated no-op for compatibility).
+
+### Fixed
+
+- **`zencodec` animation cumulative limits, typed `LimitExceeded`, and probe controls (#172, #175):**
+  - Un-gated `categorized_error` in `src/codec/mod.rs` and added shared
+    `wrap_limit_error` / `check_input_size_limit` helpers so all `zencodec` limit
+    refusals preserve typed `LimitExceeded` causes across still, push, pull, and
+    animation paths (no `InvalidParameter` downgrades).
+  - Tracked cumulative pixels and enforced `max_total_pixels` and
+    `max_animation_ms` on both `NativeAnimationFrameDecoder` and
+    `WebpAnimationFrameEncoder`; preserved typed `LimitExceeded::Frames` from
+    `AnimationDecoder::new_with_config`.
+  - Stored `ResourceLimits` on `WebpDecoderConfig::with_limits` and merged with
+    inner `DecodeConfig::limits` via `effective_limits()` so `config.with_limits()`
+    propagates into `decode()` and `probe_header()`.
+  - Enforced pre-cancellation and `max_input_bytes` on `probe()` / `probe_header()`,
+    while allowing header inspection over dimension, pixel, frame, and pixel-buffer
+    memory caps for inspect-then-decide callers (matching `zencodec::ResourceLimits`).
+  - Guarded `do_decode()` with typed `check_memory(min_out)` so lossy fast-path
+    decode cannot bypass `max_memory`.
+- **Encode resource estimate working-set margin (#168):** Added a 2 MiB streaming
+  working-set margin to `peak_memory_bytes_max` in `WebpEncoderConfig::estimate_resources`
+  to cover allocator and cold-run overhead beyond the live-allocation heuristic.
+- **Tighter memory limits, alpha inspection, and single-walk metadata parsing (#171):**
   - Tightened memory-limit checks across `decode()`, `finish()`,
     `decode_yuv420()`, `AnimationDecoder`, and `EncodeRequest`, including
     in-place `RGBA -> RGB` compaction for opaque VP8L, live-output + ICC
@@ -63,14 +122,21 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
   - Fixed single-walk ICC/EXIF parsing on decode (no second demuxer; ICC bytes
     budgeted and validated before mutating caller output buffers; SHORT + LONG
     EXIF orientation reader parity with `zencodec`).
-  - Migration note: tuple callers should switch to `zenwebp::oneshot::decode_rgba`;
-    `finish_rgba_into` is replaced by `finish_into(&mut PixelViewMut<'_>)`
-    (byte-strided `PixelViewMut`, vs pixel-strided `oneshot::decode_*_into`).
 
-### QUEUED BREAKING CHANGES
+### Changed
 
-<!-- Not yet landed. Batch into a future 0.x minor once approved. -->
-- Decide default and semantics for `LossyConfig::exact` (lossy transparent-area cleanup opt-out, #78-A).
+- **Greenfield test contracts & consolidated test binaries (#173, #174):**
+  - Tightened legacy test assertions across 8 test files (exact 0-diff parity vs
+    `libwebp` across all 16 `dither` tests; unconditional veto steps 2–4 in
+    `targeting_and_psy`; typed errors; source frame-0 oracle; explicit layout
+    match; exact Display P3 ICC byte equality).
+  - Consolidated 76 standalone `tests/*.rs` files into 5 multi-module binaries
+    (`tests/{decode,encode,lossless,animation,contracts}/main.rs`), reducing
+    top-level integration test binaries from 90 to 18 (−80%) and deduplicating
+    `tests/support/ssim2.rs` into `tests/encode/main.rs`.
+  - Set `[profile.dev]` and `[profile.test]` to `opt-level = 3` with
+    `debug-assertions = true` (was `opt-level = 2`), cutting `Test (macOS arm64)`
+    CI time from 23m3s to 10m39s (−54%).
 
 ## [0.5.2] - 2026-12-20
 

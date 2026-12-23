@@ -201,7 +201,9 @@ fn run_lossy(
                             .to_vec()
                     };
 
-                    let (dec, dw, dh) = zenwebp::oneshot::decode_rgb(&webp).expect("decode_rgb");
+                    let __dec_buf = zenwebp::decoder::decode_rgb(&webp).expect("decode_rgb");
+                    let (dw, dh) = (__dec_buf.width(), __dec_buf.height());
+                    let dec = __dec_buf.into_vec::<u8>().unwrap();
                     assert_eq!((dw, dh), (w, h));
                     let n = stride * hu;
                     let dec_rgb = &dec[..n];
@@ -347,8 +349,10 @@ fn run_lossless(
                     // 0-bit pixel-exact roundtrip check through BOTH decoders for zenwebp,
                     // and through zenwebp decoder for libwebp output.
                     if img.has_alpha {
-                        let (dec_zen, dw, dh) =
-                            zenwebp::oneshot::decode_rgba(&webp).expect("zen decode_rgba");
+                        let __dec_zen_buf =
+                            zenwebp::decoder::decode_rgba(&webp).expect("zen decode_rgba");
+                        let (dw, dh) = (__dec_zen_buf.width(), __dec_zen_buf.height());
+                        let dec_zen = __dec_zen_buf.into_vec::<u8>().unwrap();
                         assert_eq!((dw, dh), (w, h));
                         assert_eq!(
                             dec_zen, img.pixels,
@@ -366,8 +370,10 @@ fn run_lossless(
                             );
                         }
                     } else {
-                        let (dec_zen, dw, dh) =
-                            zenwebp::oneshot::decode_rgb(&webp).expect("zen decode_rgb");
+                        let __dec_zen_buf =
+                            zenwebp::decoder::decode_rgb(&webp).expect("zen decode_rgb");
+                        let (dw, dh) = (__dec_zen_buf.width(), __dec_zen_buf.height());
+                        let dec_zen = __dec_zen_buf.into_vec::<u8>().unwrap();
                         assert_eq!((dw, dh), (w, h));
                         assert_eq!(
                             dec_zen, img.pixels,

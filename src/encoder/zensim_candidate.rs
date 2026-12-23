@@ -123,7 +123,9 @@ impl<'a> Measurement<'a> {
         encode_seconds: f64,
     ) -> Result<(f32, SpatialMap)> {
         let start = std::time::Instant::now();
-        let (pixels, width, height) = crate::oneshot::decode_rgb(bytes).map_err(failure)?;
+        let buf = crate::decoder::decode_rgb(bytes).map_err(failure)?;
+        let (width, height) = (buf.width(), buf.height());
+        let pixels = buf.into_vec::<u8>().map_err(failure)?;
         let decode_seconds = start.elapsed().as_secs_f64();
         if (width as usize, height as usize) != (self.width, self.height) {
             return Err(failure("decoded dimensions changed"));

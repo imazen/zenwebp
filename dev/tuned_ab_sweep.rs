@@ -151,7 +151,9 @@ fn main() {
                     };
                     best_ms = best_ms.min(t.elapsed().as_secs_f64() * 1000.0);
                 }
-                let (dec, w2, h2) = zenwebp::oneshot::decode_rgb(&webp).expect("decode");
+                let __dec_buf = zenwebp::decoder::decode_rgb(&webp).expect("decode");
+                let (w2, h2) = (__dec_buf.width(), __dec_buf.height());
+                let dec = __dec_buf.into_vec::<u8>().unwrap();
                 assert_eq!((w2, h2), (w, h));
                 let n = (w as usize) * (h as usize) * 3;
                 let dec_chunks: &[[u8; 3]] = bytemuck::cast_slice(&dec[..n]);

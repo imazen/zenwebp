@@ -191,7 +191,10 @@ fn enc_lossy(pixels: &[u8], layout: PixelLayout, w: u32, h: u32, m: u8, q: f32) 
 }
 
 fn dec_rgba(webp: &[u8]) -> Vec<u8> {
-    zenwebp::oneshot::decode_rgba(webp).expect("decode_rgba").0
+    zenwebp::decoder::decode_rgba(webp)
+        .expect("decode_rgba")
+        .into_vec::<u8>()
+        .unwrap()
 }
 
 fn as_rgba_pixels(data: &[u8]) -> &[[u8; 4]] {

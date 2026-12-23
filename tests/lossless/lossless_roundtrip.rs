@@ -25,7 +25,9 @@ fn assert_lossless_roundtrip(rgb: &[u8], w: u32, h: u32, config: &Vp8lConfig) {
     let vp8l =
         encode_vp8l(rgb, w, h, false, config, &enough::Unstoppable).expect("VP8L encoding failed");
     let webp = wrap_vp8l_in_riff(&vp8l);
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode failed");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode failed");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!(dw, w);
     assert_eq!(dh, h);
     let total = (w * h) as usize;
@@ -47,7 +49,9 @@ fn assert_lossless_roundtrip_highlevel(rgb: &[u8], w: u32, h: u32) {
     let webp = zenwebp::EncodeRequest::new(&cfg, rgb, zenwebp::PixelLayout::Rgb8, w, h)
         .encode()
         .expect("high-level encode failed");
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode failed");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode failed");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!(dw, w);
     assert_eq!(dh, h);
     let total = (w * h) as usize;
@@ -591,7 +595,9 @@ fn assert_rgba_lossless_roundtrip(rgba: &[u8], w: u32, h: u32, config: &Vp8lConf
     let vp8l =
         encode_vp8l(rgba, w, h, true, &cfg, &enough::Unstoppable).expect("VP8L encoding failed");
     let webp = wrap_vp8l_in_riff(&vp8l);
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode failed");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode failed");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!(dw, w);
     assert_eq!(dh, h);
     let total = (w * h) as usize;
@@ -610,7 +616,9 @@ fn assert_rgba_highlevel_roundtrip(rgba: &[u8], w: u32, h: u32) {
     let webp = zenwebp::EncodeRequest::lossless(&cfg, rgba, zenwebp::PixelLayout::Rgba8, w, h)
         .encode()
         .expect("high-level RGBA encode failed");
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode failed");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode failed");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!(dw, w);
     assert_eq!(dh, h);
     let total = (w * h) as usize;
@@ -679,7 +687,9 @@ fn rgba_gallery_images_roundtrip() {
         let Ok(data) = std::fs::read(path) else {
             continue;
         };
-        let (rgba, w, h) = zenwebp::oneshot::decode_rgba(&data).expect("decode failed");
+        let __rgba_buf = zenwebp::decoder::decode_rgba(&data).expect("decode failed");
+        let (w, h) = (__rgba_buf.width(), __rgba_buf.height());
+        let rgba = __rgba_buf.into_vec::<u8>().unwrap();
         assert_rgba_highlevel_roundtrip(&rgba, w, h);
     }
 }
@@ -726,7 +736,9 @@ fn m5_m6_sampling_search_roundtrips_exactly() {
         let webp = zenwebp::EncodeRequest::new(&cfg, &rgb, zenwebp::PixelLayout::Rgb8, w, h)
             .encode()
             .unwrap_or_else(|e| panic!("m{method} encode failed: {e}"));
-        let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode failed");
+        let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode failed");
+        let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+        let decoded = __decoded_buf.into_vec::<u8>().unwrap();
         assert_eq!((dw, dh), (w, h), "m{method} dimensions");
         let mismatches = decoded
             .as_chunks::<4>()

@@ -124,8 +124,10 @@ fn assert_lossless_exact(name: &str, rgba: &[u8], w: u32, h: u32, method: u8, qu
         .encode()
         .unwrap_or_else(|e| panic!("{name} m{method} q{quality}: encode failed: {e:?}"));
 
-    let (zen, zw, zh) = zenwebp::oneshot::decode_rgba(&webp)
+    let zen_buf = zenwebp::decoder::decode_rgba(&webp)
         .unwrap_or_else(|e| panic!("{name} m{method} q{quality}: zenwebp decode failed: {e:?}"));
+    let (zw, zh) = (zen_buf.width(), zen_buf.height());
+    let zen = zen_buf.into_vec::<u8>().unwrap();
     assert_eq!((zw, zh), (w, h), "{name} m{method} q{quality}: dimensions");
     if zen != rgba {
         let bad = zen.iter().zip(rgba).filter(|(a, b)| a != b).count();

@@ -1,43 +1,29 @@
-//! Type-safe pixel format traits for decoding and encoding.
+//! Type-safe pixel format traits for encoding.
 //!
-//! When the `pixel-types` feature is enabled, you can use generic pixel types
+//! When the `pixel-types` feature is enabled, you can encode generic pixel types
 //! from the [`rgb`] crate instead of raw byte slices:
 //!
 //! ```rust,no_run
-//! use zenwebp::pixel;
-//! use rgb::{Rgba, Rgb};
+//! use rgb::Rgb;
+//! use zenwebp::EncoderConfig;
 //!
-//! // Decode to typed pixels
-//! let webp_data: &[u8] = &[]; // your WebP data
-//! let (pixels, w, h): (Vec<Rgba<u8>>, u32, u32) = pixel::decode(webp_data)?;
-//!
-//! // Encode from typed pixels
-//! use zenwebp::{EncoderConfig, EncodeRequest, PixelLayout};
 //! let pixels: Vec<Rgb<u8>> = vec![Rgb::new(255, 0, 0); 4 * 4];
 //! let config = EncoderConfig::new_lossy();
 //! let webp = config.encode_pixels(&pixels, 4, 4)?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! For decoding, use [`crate::decoder`] (returning color- and
+//! orientation-tagged [`zenpixels::PixelBuf`] / [`zenpixels::PlanarBuf`]).
 
 use alloc::vec::Vec;
 
-use rgb::{AsPixels, ComponentBytes, Rgb, Rgba};
+use rgb::{ComponentBytes, Rgb, Rgba};
 
-use crate::decoder::DecodeResult;
 use crate::encoder::{EncodeRequest, EncodeResult, EncoderConfig, PixelLayout};
 
 mod private {
     pub trait Sealed {}
-}
-
-/// Pixel type that can be decoded from WebP.
-pub trait DecodePixel: Copy + 'static + private::Sealed {
-    /// Number of color channels (3 for RGB/BGR, 4 for RGBA/BGRA).
-    const CHANNELS: usize;
-    /// Whether this pixel type includes alpha.
-    const HAS_ALPHA: bool;
-    /// Whether this pixel type uses BGR channel order.
-    const IS_BGR: bool;
 }
 
 /// Pixel type that can be encoded to WebP.
@@ -57,32 +43,6 @@ impl private::Sealed for rgb::Bgra<u8> {}
 impl private::Sealed for rgb::Argb<u8> {}
 impl private::Sealed for rgb::Gray<u8> {}
 impl private::Sealed for rgb::GrayAlpha<u8> {}
-
-// --- DecodePixel impls ---
-
-impl DecodePixel for Rgb<u8> {
-    const CHANNELS: usize = 3;
-    const HAS_ALPHA: bool = false;
-    const IS_BGR: bool = false;
-}
-
-impl DecodePixel for Rgba<u8> {
-    const CHANNELS: usize = 4;
-    const HAS_ALPHA: bool = true;
-    const IS_BGR: bool = false;
-}
-
-impl DecodePixel for rgb::Bgr<u8> {
-    const CHANNELS: usize = 3;
-    const HAS_ALPHA: bool = false;
-    const IS_BGR: bool = true;
-}
-
-impl DecodePixel for rgb::Bgra<u8> {
-    const CHANNELS: usize = 4;
-    const HAS_ALPHA: bool = true;
-    const IS_BGR: bool = true;
-}
 
 // --- EncodePixel impls ---
 
@@ -133,93 +93,6 @@ impl EncodePixel for rgb::GrayAlpha<u8> {
     fn color_type() -> PixelLayout {
         PixelLayout::La8
     }
-}
-
-/// Decode WebP data into a vector of typed pixels.
-///
-/// The pixel type determines the output format:
-/// - [`Rgb<u8>`] — RGB, no alpha
-/// - [`Rgba<u8>`] — RGBA with alpha
-/// - [`Bgr<u8>`](rgb::Bgr) — BGR, no alpha
-/// - [`Bgra<u8>`](rgb::Bgra) — BGRA with alpha
-///
-/// Returns `(pixels, width, height)`.
-pub fn decode<P: DecodePixel>(data: &[u8]) -> DecodeResult<(Vec<P>, u32, u32)>
-where
-    [u8]: AsPixels<P>,
-{
-    let (bytes, w, h) = match (P::IS_BGR, P::HAS_ALPHA) {
-        (false, false) => crate::oneshot::decode_rgb(data)?,
-        (false, true) => crate::oneshot::decode_rgba(data)?,
-        (true, false) => crate::oneshot::decode_bgr(data)?,
-        (true, true) => crate::oneshot::decode_bgra(data)?,
-    };
-    let pixels: &[P] = bytes.as_pixels();
-    Ok((pixels.to_vec(), w, h))
-}
-
-/// Decode WebP data into a pre-allocated pixel buffer.
-///
-/// The buffer must be at least `stride_pixels * height` pixels. Returns `(width, height)`.
-pub fn decode_into<P: DecodePixel>(
-    data: &[u8],
-    output: &mut [P],
-    stride_pixels: u32,
-) -> DecodeResult<(u32, u32)>
-where
-    [P]: ComponentBytes<u8>,
-{
-    let buf: &mut [u8] = output.as_bytes_mut();
-    match (P::IS_BGR, P::HAS_ALPHA) {
-        (false, false) => crate::oneshot::decode_rgb_into(data, buf, stride_pixels),
-        (false, true) => crate::oneshot::decode_rgba_into(data, buf, stride_pixels),
-        (true, false) => crate::oneshot::decode_bgr_into(data, buf, stride_pixels),
-        (true, true) => crate::oneshot::decode_bgra_into(data, buf, stride_pixels),
-    }
-}
-
-/// Decode WebP data, appending typed pixels to an existing [`Vec`].
-///
-/// Useful for reusing an existing buffer or decoding multiple images
-/// into the same Vec.
-///
-/// Returns `(width, height)` of the decoded image.
-pub fn decode_append<P: DecodePixel>(data: &[u8], output: &mut Vec<P>) -> DecodeResult<(u32, u32)>
-where
-    [u8]: AsPixels<P>,
-{
-    let (bytes, w, h) = match (P::IS_BGR, P::HAS_ALPHA) {
-        (false, false) => crate::oneshot::decode_rgb(data)?,
-        (false, true) => crate::oneshot::decode_rgba(data)?,
-        (true, false) => crate::oneshot::decode_bgr(data)?,
-        (true, true) => crate::oneshot::decode_bgra(data)?,
-    };
-    let pixels: &[P] = bytes.as_pixels();
-    output.extend_from_slice(pixels);
-    Ok((w, h))
-}
-
-/// Decode WebP data to an [`imgref::ImgVec`].
-///
-/// Returns a 2D image buffer with typed pixels and dimensions.
-///
-/// # Example
-///
-/// ```rust,no_run
-/// use rgb::Rgba;
-///
-/// let webp_data: &[u8] = &[]; // your WebP data
-/// let img: imgref::ImgVec<Rgba<u8>> = zenwebp::pixel::decode_to_img(webp_data)?;
-/// println!("{}x{}", img.width(), img.height());
-/// # Ok::<(), whereat::At<zenwebp::DecodeError>>(())
-/// ```
-#[cfg(feature = "imgref")]
-pub fn decode_to_img<P: DecodePixel>(data: &[u8]) -> DecodeResult<imgref::ImgVec<P>>
-where
-    [u8]: AsPixels<P>,
-{
-    let (pixels, w, h) = decode::<P>(data)?;
-    Ok(imgref::ImgVec::new(pixels, w as usize, h as usize))
 }
 
 /// Encode an [`imgref::ImgRef`] to WebP with default settings.

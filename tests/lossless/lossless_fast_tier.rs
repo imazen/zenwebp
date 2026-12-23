@@ -134,8 +134,10 @@ fn roundtrip_m0(name: &str, rgba: &[u8], w: u32, h: u32) {
         .unwrap_or_else(|e| panic!("{name}: m0 encode failed: {e:?}"));
 
     // zenwebp decode must be pixel-exact
-    let (zen, zw, zh) = zenwebp::oneshot::decode_rgba(&webp)
+    let zen_buf = zenwebp::decoder::decode_rgba(&webp)
         .unwrap_or_else(|e| panic!("{name}: zenwebp decode failed: {e:?}"));
+    let (zw, zh) = (zen_buf.width(), zen_buf.height());
+    let zen = zen_buf.into_vec::<u8>().unwrap();
     assert_eq!((zw, zh), (w, h), "{name}: dimensions");
     assert_eq!(zen, rgba, "{name}: zenwebp roundtrip not lossless at m0");
 

@@ -172,7 +172,9 @@ fn demuxer_unknown_chunks_in_order_and_bounded_to_riff_end() {
 fn mux_preserves_unknown_chunks_by_default_and_is_configurable() {
     let base_lossy = encode_lossy_rgb(24, 16, 7);
     let vp8 = find_chunk(&chunks_of(&base_lossy), b"VP8 ").to_vec();
-    let (want_px, want_w, want_h) = zenwebp::oneshot::decode_rgba(&base_lossy).unwrap();
+    let __want_px_buf = zenwebp::decoder::decode_rgba(&base_lossy).unwrap();
+    let (want_w, want_h) = (__want_px_buf.width(), __want_px_buf.height());
+    let want_px = __want_px_buf.into_vec::<u8>().unwrap();
 
     // Still image with two unknown chunks (odd and even payloads).
     let with_unknown = riff(&[
@@ -200,7 +202,9 @@ fn mux_preserves_unknown_chunks_by_default_and_is_configurable() {
             (*b"ZEN1", &b"custom-1"[..]),
         ]
     );
-    let (got_px, got_w, got_h) = zenwebp::oneshot::decode_rgba(&assembled).unwrap();
+    let __got_px_buf = zenwebp::decoder::decode_rgba(&assembled).unwrap();
+    let (got_w, got_h) = (__got_px_buf.width(), __got_px_buf.height());
+    let got_px = __got_px_buf.into_vec::<u8>().unwrap();
     assert_eq!((got_w, got_h), (want_w, want_h));
     assert_eq!(got_px, want_px);
 
@@ -212,7 +216,13 @@ fn mux_preserves_unknown_chunks_by_default_and_is_configurable() {
     assert_eq!(mux_strip.unknown_chunks().len(), 0);
     let stripped = mux_strip.assemble().unwrap();
     assert_eq!(&stripped[12..16], b"VP8 ", "reverts to simple container");
-    assert_eq!(zenwebp::oneshot::decode_rgba(&stripped).unwrap().0, want_px);
+    assert_eq!(
+        zenwebp::decoder::decode_rgba(&stripped)
+            .unwrap()
+            .into_vec::<u8>()
+            .unwrap(),
+        want_px
+    );
 
     // 3. Opt-out on load + explicitly adding a new unknown chunk promotes back to VP8X.
     mux_strip
@@ -290,7 +300,10 @@ fn mux_unknown_chunks_animated_and_reserved_fourcc_rejection() {
     // Adding an unknown chunk to a simple lossless file promotes it to VP8X and preserves pixels.
     let simple_ll = encode_lossless_rgb(16, 16, 3);
     assert_eq!(&simple_ll[12..16], b"VP8L");
-    let (want_ll_px, ..) = zenwebp::oneshot::decode_rgba(&simple_ll).unwrap();
+    let want_ll_px = zenwebp::decoder::decode_rgba(&simple_ll)
+        .unwrap()
+        .into_vec::<u8>()
+        .unwrap();
     let mut mux_ll = WebPMux::from_data(&simple_ll).unwrap();
     mux_ll
         .add_unknown_chunk(*b"C2PA", b"signed".to_vec())
@@ -305,7 +318,10 @@ fn mux_unknown_chunks_animated_and_reserved_fourcc_rejection() {
         vec![(*b"C2PA", &b"signed"[..])]
     );
     assert_eq!(
-        zenwebp::oneshot::decode_rgba(&out_ll).unwrap().0,
+        zenwebp::decoder::decode_rgba(&out_ll)
+            .unwrap()
+            .into_vec::<u8>()
+            .unwrap(),
         want_ll_px
     );
 
@@ -510,11 +526,20 @@ fn unified_walker_first_wins_across_all_readers_and_pipelines() {
     );
 
     // 2. Pixel parity: every decode pipeline must decode FIRST VP8 + FIRST ALPH (`a`).
-    let (want_a, ..) = zenwebp::oneshot::decode_rgba(&a).unwrap();
-    let (want_b, ..) = zenwebp::oneshot::decode_rgba(&b).unwrap();
+    let want_a = zenwebp::decoder::decode_rgba(&a)
+        .unwrap()
+        .into_vec::<u8>()
+        .unwrap();
+    let want_b = zenwebp::decoder::decode_rgba(&b)
+        .unwrap()
+        .into_vec::<u8>()
+        .unwrap();
     assert_ne!(want_a, want_b);
 
-    let (got_oneshot, ..) = zenwebp::oneshot::decode_rgba(&data).unwrap();
+    let got_oneshot = zenwebp::decoder::decode_rgba(&data)
+        .unwrap()
+        .into_vec::<u8>()
+        .unwrap();
     let got_zc = WebpDecoderConfig::new()
         .decode(&data)
         .unwrap()

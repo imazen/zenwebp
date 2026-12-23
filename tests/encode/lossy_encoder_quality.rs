@@ -394,7 +394,9 @@ fn roundtrip_avg_delta(
         .encode()
         .expect("encode failed");
 
-    let (dec, dec_w, dec_h) = zenwebp::oneshot::decode_bgra(&webp).expect("decode failed");
+    let __dec_buf = zenwebp::decoder::decode_bgra(&webp).expect("decode failed");
+    let (dec_w, dec_h) = (__dec_buf.width(), __dec_buf.height());
+    let dec = __dec_buf.into_vec::<u8>().unwrap();
     assert_eq!(dec_w, w);
     assert_eq!(dec_h, h);
 
@@ -1168,9 +1170,9 @@ mod corpus_tests {
                 let m6_time = start.elapsed();
 
                 // Verify all outputs decode correctly
-                zenwebp::oneshot::decode_rgba(&m4_output).expect("m4 should decode");
-                zenwebp::oneshot::decode_rgba(&m5_output).expect("m5 should decode");
-                zenwebp::oneshot::decode_rgba(&m6_output).expect("m6 should decode");
+                zenwebp::decoder::decode_rgba(&m4_output).expect("m4 should decode");
+                zenwebp::decoder::decode_rgba(&m5_output).expect("m5 should decode");
+                zenwebp::decoder::decode_rgba(&m6_output).expect("m6 should decode");
 
                 // Also compare to libwebp with multiple passes
                 use webpx::Unstoppable;
