@@ -17,6 +17,9 @@ features = ["inventory"]
 [dependencies.zencodec]
 version = ">=0.2.0, <0.4.0"
 
+[dependencies.zenpixels]
+version = "0.6.0"
+
 # Prevent this from interfering with workspaces
 [workspace]
 members = ["."]

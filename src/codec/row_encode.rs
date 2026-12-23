@@ -140,10 +140,11 @@ impl LossyYuvWriter {
         let y_size = luma_w * luma_h;
         let uv_size = chroma_w * chroma_h;
 
-        let has_real_alpha = matches!(
-            descriptor.layout(),
-            SampleLayout::RGBA8 | SampleLayout::BGRA8 | SampleLayout::GRAYA8
-        ) || descriptor == PixelFormat::RGBAF32_LINEAR;
+        let has_real_alpha = descriptor.color().alpha() != zenpixels::AlphaMode::Opaque
+            && (matches!(
+                descriptor.layout(),
+                SampleLayout::RGBA8 | SampleLayout::BGRA8 | SampleLayout::GRAYA8
+            ) || descriptor == PixelFormat::RGBAF32_LINEAR);
         let is_gray = matches!(
             descriptor.layout(),
             SampleLayout::GRAY8 | SampleLayout::GRAYA8

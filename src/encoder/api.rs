@@ -1140,10 +1140,10 @@ impl<'a> EncodeRequest<'a> {
 
     /// Create a lossy encoding request from a [`zenpixels::PixelView`].
     ///
-    /// Supports strided and banded U8 views (`RGB8`, `RGBA8`, `BGRA8`, `RGBX8`,
-    /// `BGRX8`, `GRAY8`, `GRAYA8`) zero-copy when strided, plus linear `F32`
-    /// (`RGBF32_LINEAR`, `RGBAF32_LINEAR`, `GRAYF32_LINEAR`). Color-space ICC
-    /// signaling from [`PixelView::format`](zenpixels::PixelView::format) is
+    /// Supports strided and banded U8 views (`RGB8`, `BGR8`, `RGBA8`, `BGRA8`,
+    /// `RGBX8`, `BGRX8`, `GRAY8`, `GRAYA8`) zero-copy when strided, plus linear
+    /// `F32` (`RGBF32_LINEAR`, `RGBAF32_LINEAR`, `GRAYF32_LINEAR`). Color-space
+    /// ICC signaling from [`PixelView::format`](zenpixels::PixelView::format) is
     /// forwarded automatically (preserving embedded RGB ICC profiles and
     /// synthesizing ICC for non-sRGB primaries such as Display P3) unless
     /// overridden via [`with_icc_profile`](Self::with_icc_profile) or
@@ -1657,6 +1657,9 @@ impl<'a> EncodeRequest<'a> {
                     .get_limits()
                     .check_dimensions(self.width, self.height)
                     .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+                let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
+                self.config
+                    .check_memory_budget(self.width, self.height, est_bpp)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
                     view,
                     alloc_pref,
@@ -1940,9 +1943,19 @@ impl<'a> EncodeRequest<'a> {
                 force_opaque,
             } => (pixels, color_type, stride, force_opaque, false),
             PixelSource::View(view) => {
-                // Reject non-sRGB / ICC / narrow-range / premultiplied / opaque-alpha-override
-                // views before scoring because `psy_target` scores `&formats::RGB8_SRGB` /
-                // `&formats::RGBA8_SRGB`.
+                // Reject non-strided / F32 / non-sRGB / ICC / narrow-range / premultiplied /
+                // opaque-alpha-override views *before* materializing any pixel buffer because
+                // `psy_target` borrows `&[u8]` and scores `&formats::{RGB8,RGBA8}_SRGB`.
+                if view.as_strided().is_none()
+                    || view.format().layout().sample() != zenpixels::SampleType::U8
+                {
+                    return Err(at!(EncodeError::UnsupportedOperation(
+                        zencodec::UnsupportedOperation::PixelFormat,
+                    )));
+                }
+                let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
+                self.config
+                    .check_memory_budget(self.width, self.height, est_bpp)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
                     &view,
                     params.alloc_pref,

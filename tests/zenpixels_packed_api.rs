@@ -548,7 +548,9 @@ fn memory_limits_enforced_on_decode_finish_yuv_and_encode() {
     let tight = DecodeConfig::default().max_memory(100_000);
     assert!(DecodeRequest::new(&tight, &webp).decode().is_err());
     assert!(DecodeRequest::new(&tight, &webp).decode_yuv420().is_err());
-    assert!(zenwebp::WebPDecoder::new_with_config(&webp, &tight).is_ok());
+    let dec = zenwebp::WebPDecoder::new_with_config(&webp, &tight).unwrap();
+    let out_len = dec.output_buffer_size().unwrap();
+    assert!(tight.limits.check_memory(out_len).is_err());
 
     let mut s = zenwebp::decoder::StreamingDecoder::with_config(tight);
     s.append(&webp).unwrap();
@@ -560,5 +562,64 @@ fn memory_limits_enforced_on_decode_finish_yuv_and_encode() {
         EncodeRequest::lossy(&enc_tight, &rgb, PixelLayout::Rgb8, w, h)
             .encode()
             .is_err()
+    );
+}
+
+#[test]
+fn vp8l_lying_alpha_hint_preserves_alpha_and_rejects_opaque_dest_and_tight_cap() {
+    let (w, h) = (32u32, 32u32);
+    let mut rgba = pattern_rgba(w, h);
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 17;
+    }
+    let mut webp = EncodeRequest::lossless(&LosslessConfig::new(), &rgba, PixelLayout::Rgba8, w, h)
+        .encode()
+        .unwrap();
+    // Flip VP8L header `alpha_is_used` bit (bit 28 of header word after 0x2f signature) to 0.
+    // Simple VP8L chunk layout: RIFF(12) + "VP8L"(4) + size(4) + 0x2f(1) + header_le(4).
+    assert_eq!(&webp[12..16], b"VP8L");
+    assert_eq!(webp[20], 0x2f);
+    let hdr = u32::from_le_bytes(webp[21..25].try_into().unwrap());
+    assert_ne!(
+        (hdr >> 28) & 1,
+        0,
+        "fixture must start with alpha_is_used=1"
+    );
+    webp[21..25].copy_from_slice(&(hdr & !(1 << 28)).to_le_bytes());
+
+    // Native decode must still return RGBA8 with A=17 intact.
+    let decoded = zenwebp::decoder::decode(&webp).unwrap();
+    assert_eq!(decoded.format().layout(), SampleLayout::RGBA8);
+    assert!(
+        decoded
+            .as_contiguous_bytes()
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 17)
+    );
+
+    // Cap between 3 B/px (3072) and 4 B/px (4096) must return MemoryLimitExceeded,
+    // NOT silently fall back to RGB8.
+    let tight = DecodeConfig::default().max_memory((w * h * 3 + 512) as u64);
+    let err = DecodeRequest::new(&tight, &webp).decode().unwrap_err();
+    assert!(
+        matches!(err.error(), zenwebp::DecodeError::MemoryLimitExceeded),
+        "expected MemoryLimitExceeded, got {:?}",
+        err.error()
+    );
+
+    // AlphaMode::Opaque destination must reject before touching sentinel bytes.
+    let mut opaque_buf = vec![0x77u8; (w * h * 4) as usize];
+    let opaque_fmt = PixelFormat::RGBA8_SRGB
+        .with_alpha(AlphaMode::Opaque)
+        .unwrap();
+    let mut opaque_view =
+        zenpixels::PixelViewMut::from_bytes(&mut opaque_buf, w, h, &opaque_fmt).unwrap();
+    assert!(zenwebp::decoder::decode_into(&webp, &mut opaque_view).is_err());
+    assert!(
+        opaque_buf.iter().all(|&b| b == 0x77),
+        "Opaque destination must remain untouched when VP8L contains live alpha"
     );
 }

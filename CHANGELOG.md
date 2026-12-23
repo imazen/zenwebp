@@ -49,12 +49,17 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
     reconciliation, linear F32 quantized to sRGB8, and automatic ICC
     forwarding/synthesis from `PixelFormat`; explicit `.with_icc_profile(...)`
     overrides verbatim without validation or conversion).
-  - Fixed memory-limit enforcement across `decode()`, `finish()`,
-    `decode_yuv420()`, `AnimationDecoder`, and `EncodeRequest`.
-  - Fixed `decoder::decode()` to retain real VP8L transparency even when the
-    header `alpha_is_used` hint is cleared.
+  - Fixed memory-limit checks across `decode()`, `finish()`,
+    `decode_yuv420()`, `AnimationDecoder`, and `EncodeRequest`, including
+    in-place `RGBA -> RGB` compaction for opaque VP8L and pre-conversion memory
+    checks on targeted encodes.
+  - Fixed `decoder::decode()` to inspect decoded VP8L alpha bytes even when
+    the header `alpha_is_used` hint is cleared (never silently drops real
+    transparency under tight caps), and staged `AlphaMode::Opaque` `decode_into`
+    destinations before writing.
   - Fixed single-walk ICC/EXIF parsing on decode (no second demuxer; ICC bytes
-    budgeted and validated before mutating caller output buffers).
+    budgeted and validated before mutating caller output buffers; SHORT + LONG
+    EXIF orientation reader parity with `zencodec`).
   - Migration note: tuple callers should switch to `zenwebp::oneshot::decode_rgba`;
     `finish_rgba_into` is replaced by `finish_into(&mut PixelViewMut<'_>)`
     (byte-strided `PixelViewMut`, vs pixel-strided `oneshot::decode_*_into`).

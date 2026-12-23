@@ -217,8 +217,10 @@ let config = DecodeConfig::default()
     .max_dimensions(8192, 8192)
     .max_memory(256 * 1024 * 1024);
 let mut decoder = WebPDecoder::new_with_config(webp_bytes, &config)?;
+let output_len = decoder.output_buffer_size().ok_or("image too large")?;
+config.limits.check_memory(output_len)?;
 
-let mut output = vec![0u8; decoder.output_buffer_size().unwrap()];
+let mut output = vec![0u8; output_len];
 decoder.read_image(&mut output)?;
 ```
 

@@ -224,8 +224,15 @@ impl<'a> AnimationDecoder<'a> {
             Some(info) => info,
             None => return Ok(None),
         };
+        let mut data = crate::decoder::alloc_util::alloc_zeroed(
+            crate::decoder::alloc_util::AllocPreference::CodecDefault,
+            true,
+            self.buf.len(),
+        )
+        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        data.copy_from_slice(&self.buf);
         Ok(Some(AnimFrame {
-            data: self.buf.clone(),
+            data,
             width: info.width,
             height: info.height,
             timestamp_ms: info.timestamp_ms,
@@ -340,6 +347,9 @@ impl<'a> AnimationDecoder<'a> {
                 break;
             };
             retained = next_retained;
+            frames
+                .try_reserve(1)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
             frames.push(frame);
         }
         Ok(frames)
