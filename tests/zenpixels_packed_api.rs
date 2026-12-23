@@ -644,6 +644,62 @@ fn encode_metadata_counts_against_memory_limit() {
         "expected LimitExceeded(Memory), got {:?}",
         err.error()
     );
+
+    // A 16x16 view carrying a 10 MiB RGB ICC must also fail under a 9 MiB cap
+    // before pixel conversion or metadata copying.
+    let mut icc = vec![0u8; 10 * 1024 * 1024];
+    let icc_len = icc.len() as u32;
+    icc[0..4].copy_from_slice(&icc_len.to_be_bytes());
+    icc[12..16].copy_from_slice(b"mntr");
+    icc[16..20].copy_from_slice(b"RGB ");
+    icc[36..40].copy_from_slice(b"acsp");
+    let icc_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(icc);
+    let icc_color = ColorSpace::icc(
+        icc_arc,
+        3,
+        AlphaMode::None,
+        zenpixels::RenderingIntent::RelativeColorimetric,
+    );
+    let icc_fmt = PixelFormat::new(SampleLayout::RGB8, icc_color).unwrap();
+    let icc_view = PixelView::from_bytes(&rgb, w, h, &icc_fmt).unwrap();
+    let err = EncodeRequest::lossy_view(&cfg, icc_view)
+        .encode()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.error(),
+            zenwebp::EncodeError::LimitExceeded(zencodec::errors::LimitKind::Memory, _)
+        ),
+        "expected LimitExceeded(Memory) for view ICC, got {:?}",
+        err.error()
+    );
+}
+
+#[test]
+fn vp8l_declared_alpha_deducts_output_from_workspace_budget() {
+    let (w, h) = (64u32, 64u32);
+    let mut rgba = pattern_rgba(w, h);
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[3] = 200;
+    }
+    let webp = EncodeRequest::lossless(&LosslessConfig::new(), &rgba, PixelLayout::Rgba8, w, h)
+        .encode()
+        .unwrap();
+    // Output alone is 16 KiB; full-width VP8L history adds another 16 KiB.
+    let out_bytes = (w * h * 4) as u64;
+    let tight = DecodeConfig::default().max_memory(out_bytes + out_bytes / 2);
+    let err = DecodeRequest::new(&tight, &webp).decode().unwrap_err();
+    assert!(
+        matches!(err.error(), zenwebp::DecodeError::MemoryLimitExceeded),
+        "expected MemoryLimitExceeded for native decode, got {:?}",
+        err.error()
+    );
+    let err = DecodeRequest::new(&tight, &webp).decode_rgba().unwrap_err();
+    assert!(
+        matches!(err.error(), zenwebp::DecodeError::MemoryLimitExceeded),
+        "expected MemoryLimitExceeded for decode_rgba, got {:?}",
+        err.error()
+    );
 }
 
 #[test]

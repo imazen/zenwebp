@@ -1106,6 +1106,19 @@ pub struct EncodeRequest<'a> {
 }
 
 impl<'a> EncodeRequest<'a> {
+    fn explicit_metadata_bytes(&self) -> u64 {
+        self.icc_profile
+            .map_or(0, |b| b.len() as u64)
+            .saturating_add(self.exif_metadata.map_or(0, |b| b.len() as u64))
+            .saturating_add(self.xmp_metadata.map_or(0, |b| b.len() as u64))
+    }
+
+    fn resolved_metadata_bytes(&self, icc: Option<&[u8]>, exif: Option<&[u8]>) -> u64 {
+        icc.map_or(0, |b| b.len() as u64)
+            .saturating_add(exif.map_or(0, |b| b.len() as u64))
+            .saturating_add(self.xmp_metadata.map_or(0, |b| b.len() as u64))
+    }
+
     /// Create an encoding request with a lossy configuration.
     ///
     /// # Example
@@ -1668,10 +1681,22 @@ impl<'a> EncodeRequest<'a> {
                     .check_dimensions(self.width, self.height)
                     .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
                 let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
-                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
-                    + self.exif_metadata.map_or(0, <[u8]>::len)
-                    + self.xmp_metadata.map_or(0, <[u8]>::len))
-                    as u64;
+                let view_alpha = view.format().has_alpha()
+                    && view.format().color().alpha() != zenpixels::AlphaMode::Opaque;
+                let resolved_icc = match self.icc_profile {
+                    Some(explicit) => Some(alloc::borrow::Cow::Borrowed(explicit)),
+                    None => crate::codec::color::resolve_webp_icc(
+                        view.format(),
+                        None,
+                        None,
+                        zencodec::ColorEmitPolicy::default(),
+                        view_alpha,
+                    )
+                    .at()?,
+                };
+                let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
+                let meta_bytes =
+                    self.resolved_metadata_bytes(resolved_icc.as_deref(), resolved_exif.as_deref());
                 self.config
                     .check_memory_budget(self.width, self.height, est_bpp, meta_bytes)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
@@ -1681,19 +1706,6 @@ impl<'a> EncodeRequest<'a> {
                     self.pulse,
                 )
                 .at()?;
-                let effective_alpha = input.layout.has_alpha() && !input.force_opaque;
-                let resolved_icc = match self.icc_profile {
-                    Some(explicit) => Some(alloc::borrow::Cow::Borrowed(explicit)),
-                    None => crate::codec::color::resolve_webp_icc(
-                        view.format(),
-                        None,
-                        None,
-                        zencodec::ColorEmitPolicy::default(),
-                        effective_alpha,
-                    )
-                    .at()?,
-                };
-                let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
                 (
                     input.bytes,
                     input.layout,
@@ -1722,9 +1734,7 @@ impl<'a> EncodeRequest<'a> {
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
         let bpp = color_type.bytes_per_pixel();
-        let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
-            + self.exif_metadata.map_or(0, <[u8]>::len)
-            + self.xmp_metadata.map_or(0, <[u8]>::len)) as u64;
+        let meta_bytes = self.resolved_metadata_bytes(view_icc.as_deref(), view_exif.as_deref());
         self.config
             .check_memory_budget(self.width, self.height, bpp as u8, meta_bytes)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
@@ -1952,6 +1962,7 @@ impl<'a> EncodeRequest<'a> {
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
 
+        let explicit_meta = self.explicit_metadata_bytes();
         let (pixels, color, stride_opt, force_opaque, view_has_icc) = match self.source {
             PixelSource::Packed {
                 pixels,
@@ -1971,12 +1982,8 @@ impl<'a> EncodeRequest<'a> {
                     )));
                 }
                 let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
-                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
-                    + self.exif_metadata.map_or(0, <[u8]>::len)
-                    + self.xmp_metadata.map_or(0, <[u8]>::len))
-                    as u64;
                 self.config
-                    .check_memory_budget(self.width, self.height, est_bpp, meta_bytes)?;
+                    .check_memory_budget(self.width, self.height, est_bpp, explicit_meta)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
                     &view,
                     params.alloc_pref,
@@ -2030,11 +2037,8 @@ impl<'a> EncodeRequest<'a> {
         }
 
         let bpp = color.bytes_per_pixel();
-        let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
-            + self.exif_metadata.map_or(0, <[u8]>::len)
-            + self.xmp_metadata.map_or(0, <[u8]>::len)) as u64;
         self.config
-            .check_memory_budget(self.width, self.height, bpp as u8, meta_bytes)?;
+            .check_memory_budget(self.width, self.height, bpp as u8, explicit_meta)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(pixels.len(), self.width, self.height, stride_bytes, bpp)?;
 
@@ -2167,6 +2171,8 @@ impl<'a> EncodeRequest<'a> {
             )?;
         }
 
+        let explicit_meta = self.explicit_metadata_bytes();
+        let xmp_bytes = self.xmp_metadata.map_or(0, |b| b.len() as u64);
         match self.source {
             PixelSource::Packed {
                 pixels,
@@ -2175,12 +2181,12 @@ impl<'a> EncodeRequest<'a> {
                 force_opaque,
             } => {
                 let bpp = color_type.bytes_per_pixel();
-                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
-                    + self.exif_metadata.map_or(0, <[u8]>::len)
-                    + self.xmp_metadata.map_or(0, <[u8]>::len))
-                    as u64;
-                self.config
-                    .check_memory_budget(self.width, self.height, bpp as u8, meta_bytes)?;
+                self.config.check_memory_budget(
+                    self.width,
+                    self.height,
+                    bpp as u8,
+                    explicit_meta,
+                )?;
                 let stride_bytes = resolve_stride_bytes(self.width, bpp, stride)?;
                 if color_type != PixelLayout::Yuv420 {
                     validate_buffer_size_bytes(
@@ -2222,10 +2228,25 @@ impl<'a> EncodeRequest<'a> {
             }
             PixelSource::View(view) => {
                 let est_bpp = view.format().layout().bytes_per_pixel().min(4) as u8;
-                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
-                    + self.exif_metadata.map_or(0, <[u8]>::len)
-                    + self.xmp_metadata.map_or(0, <[u8]>::len))
-                    as u64;
+                let view_alpha = view.format().has_alpha()
+                    && view.format().color().alpha() != zenpixels::AlphaMode::Opaque;
+                let resolved_icc: Option<alloc::borrow::Cow<'_, [u8]>> = match self.icc_profile {
+                    Some(explicit) => Some(alloc::borrow::Cow::Borrowed(explicit)),
+                    None => crate::codec::color::resolve_webp_icc(
+                        view.format(),
+                        None,
+                        None,
+                        zencodec::ColorEmitPolicy::default(),
+                        view_alpha,
+                    )
+                    .at()?,
+                };
+                let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
+                let meta_bytes = resolved_icc
+                    .as_deref()
+                    .map_or(0, |b| b.len() as u64)
+                    .saturating_add(resolved_exif.as_deref().map_or(0, |b| b.len() as u64))
+                    .saturating_add(xmp_bytes);
                 self.config
                     .check_memory_budget(self.width, self.height, est_bpp, meta_bytes)?;
                 let input = crate::codec::encode::pixels_to_webp_input_with_controls(
@@ -2235,19 +2256,6 @@ impl<'a> EncodeRequest<'a> {
                     self.pulse,
                 )
                 .at()?;
-                let effective_alpha = input.layout.has_alpha() && !input.force_opaque;
-                let resolved_icc: Option<alloc::borrow::Cow<'_, [u8]>> = match self.icc_profile {
-                    Some(explicit) => Some(alloc::borrow::Cow::Borrowed(explicit)),
-                    None => crate::codec::color::resolve_webp_icc(
-                        view.format(),
-                        None,
-                        None,
-                        zencodec::ColorEmitPolicy::default(),
-                        effective_alpha,
-                    )
-                    .at()?,
-                };
-                let resolved_exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
                 crate::pulse::encode_with_pulse(
                     self.pulse,
                     self.stop,
@@ -2283,12 +2291,8 @@ impl<'a> EncodeRequest<'a> {
                         "YUV 4:2:0 planar input only supports lossy encoding".into(),
                     )));
                 }
-                let meta_bytes = (self.icc_profile.map_or(0, <[u8]>::len)
-                    + self.exif_metadata.map_or(0, <[u8]>::len)
-                    + self.xmp_metadata.map_or(0, <[u8]>::len))
-                    as u64;
                 self.config
-                    .check_memory_budget(self.width, self.height, 3, meta_bytes)?;
+                    .check_memory_budget(self.width, self.height, 3, explicit_meta)?;
                 let (y_bytes, u_bytes, v_bytes, alpha_plane) =
                     crate::decoder::yuv::import_yuv420_planar_view(&planes, params.alloc_pref)
                         .at()?;

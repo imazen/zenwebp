@@ -570,16 +570,9 @@ impl<'a> DecodeRequest<'a> {
             limits.check_memory(live_bytes)?;
             let mut rgba = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, rgba_bytes)
                 .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            // Deduct live output + ICC from the VP8L workspace budget so history
-            // + live buffers never exceed `Limits::max_memory`.
-            let saved_max = decoder.limits.max_memory;
-            if let Some(max) = saved_max {
-                decoder.limits.max_memory = Some(max.saturating_sub(live_bytes as u64));
-            }
-            let decode_res =
-                decoder.read_lossless_into(&mut rgba, (w as usize) * 4, emit_rgba_rows);
-            decoder.limits.max_memory = saved_max;
-            decode_res.at()?;
+            decoder
+                .read_lossless_into(&mut rgba, (w as usize) * 4, emit_rgba_rows)
+                .at()?;
             let mut any_transparent = false;
             for (y, row) in rgba.chunks_exact((w as usize) * 4).enumerate() {
                 if y % 64 == 0 {
@@ -1390,6 +1383,7 @@ pub struct WebPDecoder<'a> {
     r: SliceReader<'a>,
     memory_limit: usize,
     limits: super::limits::Limits,
+    live_icc_bytes: usize,
 
     width: u32,
     height: u32,
@@ -1472,7 +1466,7 @@ impl<'a> WebPDecoder<'a> {
     /// Budgets `output_bytes + icc.len()` against `self.limits` before copying
     /// the ICC profile into an `Arc<[u8]>`, and polls `stop`/`pulse`.
     fn decoded_color_and_orientation(
-        &self,
+        &mut self,
         layout: zenpixels::SampleLayout,
         premultiplied: bool,
         output_bytes: usize,
@@ -1488,11 +1482,13 @@ impl<'a> WebPDecoder<'a> {
             pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
         }
         let mut source_color = zencodec::SourceColor::default().with_channel_count(3);
+        self.live_icc_bytes = 0;
         if let Some(range) = self.chunks.get(&WebPRiffChunk::ICCP) {
             let icc_slice = self.chunk_slice(range)?;
             let total = output_bytes.saturating_add(icc_slice.len());
             self.limits.check_memory(total)?;
             let icc_arc: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(icc_slice);
+            self.live_icc_bytes = icc_arc.len();
             source_color = source_color
                 .with_icc_profile(icc_arc)
                 .with_color_authority(zencodec::color::ColorAuthority::Icc);
@@ -1607,6 +1603,7 @@ impl<'a> WebPDecoder<'a> {
             animation: Default::default(),
             memory_limit: usize::MAX,
             limits,
+            live_icc_bytes: 0,
             is_lossy: false,
             has_alpha: false,
             loop_count: LoopCount::Times(NonZeroU16::new(1).unwrap()),
@@ -2081,10 +2078,11 @@ impl<'a> WebPDecoder<'a> {
             }
         } else if let Some(range) = self.chunks.get(&WebPRiffChunk::VP8L) {
             let data_slice = self.chunk_slice(range)?;
+            let ll_limits = self.lossless_limits(buf.len());
             let mut decoder = LosslessDecoder::new(data_slice);
             decoder.set_stop(stop);
             decoder.set_report(report);
-            decoder.set_limits(Some(&self.limits));
+            decoder.set_limits(Some(&ll_limits));
 
             let (emit_rows, bpp): (EmitRowsFn, usize) = if self.has_alpha {
                 (emit_rgba_rows, 4)
@@ -2587,6 +2585,17 @@ impl<'a> WebPDecoder<'a> {
 
     /// Decode a static VP8L image directly into `output` using `emit_rows` and
     /// `stride_bytes`, honoring `self.limits`, `self.stop`, and `self.pulse`.
+    /// Clone decoder limits with live output and retained ICC bytes deducted
+    /// so VP8L workspace allocations (e.g. history buffer) share `max_memory`.
+    fn lossless_limits(&self, output_bytes: usize) -> super::limits::Limits {
+        let mut limits = self.limits.clone();
+        if let Some(max) = limits.max_memory {
+            let live = (output_bytes as u64).saturating_add(self.live_icc_bytes as u64);
+            limits.max_memory = Some(max.saturating_sub(live));
+        }
+        limits
+    }
+
     fn read_lossless_into(
         &mut self,
         output: &mut [u8],
@@ -2601,7 +2610,7 @@ impl<'a> WebPDecoder<'a> {
         let data_slice = self.chunk_slice(&range)?;
         let width = self.width;
         let height = self.height;
-        let limits = &self.limits;
+        let ll_limits = self.lossless_limits(output.len());
         crate::pulse::with_pulse_opt(self.pulse, self.stop, |stop, pulse| {
             if let Some(pulse) = pulse {
                 crate::pulse::declare_total(pulse, u64::from(height));
@@ -2610,7 +2619,7 @@ impl<'a> WebPDecoder<'a> {
             let mut decoder = LosslessDecoder::new(data_slice);
             decoder.set_stop(stop);
             decoder.set_report(report);
-            decoder.set_limits(Some(limits));
+            decoder.set_limits(Some(&ll_limits));
             decoder
                 .decode_frame_into(width, height, false, output, stride_bytes, emit_rows)
                 .at_named("decode VP8L image")?;
@@ -3555,7 +3564,7 @@ fn decode_yuv420_with_config(
         .saturating_mul(mb_h_est * 16)
         .saturating_add(
             (mb_w_est * 8)
-                .saturating_mul((mb_h_est * 8).saturating_add(1))
+                .saturating_mul(mb_h_est * 8)
                 .saturating_mul(2),
         );
     config
@@ -3576,20 +3585,16 @@ fn decode_yuv420_with_config(
         req = req.pulse(p);
     }
     let (rgb, w, h) = req.decode_format(OutputFormat::Rgb)?;
-    if let Some(stop) = stop {
-        stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-    }
-    if let Some(pulse) = pulse {
-        pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-    }
-    let (mut y_bytes, mut u_bytes, mut v_bytes) = super::yuv::convert_image_yuv_fast(
+    let (mut y_bytes, mut u_bytes, mut v_bytes) = super::yuv::convert_image_yuv_fast_with_controls(
         &rgb,
         crate::encoder::PixelLayout::Rgb8,
         w as u16,
         h as u16,
         w as usize,
         super::yuv::ChromaPrec::LibwebpExact,
-    );
+        stop,
+        pulse,
+    )?;
     drop(rgb);
 
     let uv_w = w.div_ceil(2);

@@ -665,6 +665,34 @@ pub(crate) fn convert_image_yuv_fast_strided_bytes(
     )
 }
 
+type YuvPlanes = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Cancellation-aware variant of [`convert_image_yuv_fast`], polling `stop`
+/// and `pulse` at the start of every 16-row band.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn convert_image_yuv_fast_with_controls(
+    image_data: &[u8],
+    color: crate::encoder::PixelLayout,
+    width: u16,
+    height: u16,
+    stride: usize,
+    prec: ChromaPrec,
+    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<YuvPlanes, whereat::At<crate::decoder::DecodeError>> {
+    encode_yuv_planes_with_controls(
+        image_data,
+        color,
+        width,
+        height,
+        stride * color.bytes_per_pixel(),
+        false,
+        prec,
+        stop,
+        pulse,
+    )
+}
+
 /// Pack `h` strided rows of `Rgb8`/`Bgr8`/`Rgba8`/`Bgra8` into a tightly-packed
 /// `w * h * 3` RGB slice using SIMD kernels.
 pub(crate) fn pack_layout_rows_to_rgb(
@@ -789,6 +817,32 @@ fn encode_yuv_planes(
     force_opaque: bool,
     prec: ChromaPrec,
 ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    encode_yuv_planes_with_controls(
+        image_data,
+        color,
+        width,
+        height,
+        src_stride_bytes,
+        force_opaque,
+        prec,
+        None,
+        None,
+    )
+    .expect("infallible without cancellation controls")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_yuv_planes_with_controls(
+    image_data: &[u8],
+    color: crate::encoder::PixelLayout,
+    width: u16,
+    height: u16,
+    src_stride_bytes: usize,
+    force_opaque: bool,
+    prec: ChromaPrec,
+    stop: Option<&dyn enough::Stop>,
+    pulse: Option<&dyn how_far::Pulse>,
+) -> Result<YuvPlanes, whereat::At<crate::decoder::DecodeError>> {
     use crate::encoder::PixelLayout;
 
     let w = usize::from(width);
@@ -831,6 +885,15 @@ fn encode_yuv_planes(
 
     let mut y_off = 0usize;
     while y_off < h {
+        if let Some(stop) = stop {
+            stop.check()
+                .map_err(|r| whereat::at!(crate::decoder::DecodeError::Cancelled(r)))?;
+        }
+        if let Some(pulse) = pulse {
+            pulse
+                .check()
+                .map_err(|r| whereat::at!(crate::decoder::DecodeError::Cancelled(r)))?;
+        }
         let band_h = (h - y_off).min(BAND_H);
         let src_start = y_off * src_stride_bytes;
         let src_slice = &image_data[src_start..];
@@ -870,7 +933,7 @@ fn encode_yuv_planes(
         y_off += band_h;
     }
     pad_yuv_mb_edges(&mut y_bytes, &mut u_bytes, &mut v_bytes, w, h);
-    (y_bytes, u_bytes, v_bytes)
+    Ok((y_bytes, u_bytes, v_bytes))
 }
 
 /// Exact 16-bit `VP8RGBToY` (`((16839*R + 33059*G + 6420*B + (16<<16) + 32768) >> 16)`)

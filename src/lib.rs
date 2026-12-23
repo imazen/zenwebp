@@ -45,9 +45,10 @@
 //!
 //! # Decoding
 //!
-//! Use [`decoder::decode`] for color-managed decoding into a [`zenpixels::PixelBuf`]
-//! (preserving native `RGB8`/`RGBA8`, tagging embedded `ICCP` profiles or
-//! implicit sRGB via `ColorOrigin`, and attaching pending EXIF orientation):
+//! Use [`decoder::decode`] for color-tagged decoding into a [`zenpixels::PixelBuf`]
+//! (samples are unchanged; no color management is applied; preserves native
+//! `RGB8`/`RGBA8`, tags embedded `ICCP` profiles or implicit sRGB via
+//! `ColorOrigin`, and attaches pending EXIF orientation):
 //!
 //! ```rust,no_run
 //! let webp_data: &[u8] = &[]; // your WebP data
