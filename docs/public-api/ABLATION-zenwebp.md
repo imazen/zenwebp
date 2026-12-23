@@ -1,5 +1,8 @@
 # zenwebp Public-API Ablation Report
 
+> **Historical snapshot (2026-06-11):** Superseded by the live snapshot in
+> `docs/public-api/zenwebp.txt`.
+
 **Date:** 2026-06-11  
 **Snapshot commit:** `8502a70a7a3e` (refactor(api-doc): exclude underscore-prefixed features from all-features snapshot)  
 **Snapshot:** `docs/public-api/zenwebp.txt` — 1,583 default / 1,831 all-except-`_*` items  

@@ -32,8 +32,8 @@ fn chunked_delivery_matches_one_shot() {
 
     // One-shot reference decode.
     let config = DecodeConfig::default();
-    let (reference, rw, rh) = DecodeRequest::new(&config, &webp).decode_rgba().unwrap();
-    assert_eq!((rw, rh), (w, h));
+    let reference = DecodeRequest::new(&config, &webp).decode_rgba().unwrap();
+    assert_eq!((reference.width(), reference.height()), (w, h));
 
     // Feed in awkward 7-byte chunks; statuses must progress monotonically
     // NeedMoreData -> HeaderReady -> Complete.
@@ -62,10 +62,11 @@ fn chunked_delivery_matches_one_shot() {
     assert_eq!(dec.bytes_buffered(), webp.len());
     assert_eq!(dec.total_size(), Some(webp.len()));
 
-    let (pixels, fw, fh) = dec.finish_rgba().unwrap();
-    assert_eq!((fw, fh), (w, h));
+    let pixels = dec.finish_rgba().unwrap();
+    assert_eq!((pixels.width(), pixels.height()), (w, h));
     assert_eq!(
-        pixels, reference,
+        pixels.as_contiguous_bytes().unwrap(),
+        reference.as_contiguous_bytes().unwrap(),
         "chunked decode must match one-shot decode exactly"
     );
 }
@@ -77,10 +78,13 @@ fn single_append_completes_and_decodes() {
     assert_eq!(dec.append(&webp).unwrap(), StreamStatus::Complete);
 
     let config = DecodeConfig::default();
-    let (reference, ..) = DecodeRequest::new(&config, &webp).decode_rgb().unwrap();
-    let (pixels, fw, fh) = dec.finish_rgb().unwrap();
-    assert_eq!((fw, fh), (w, h));
-    assert_eq!(pixels, reference);
+    let reference = DecodeRequest::new(&config, &webp).decode_rgb().unwrap();
+    let pixels = dec.finish_rgb().unwrap();
+    assert_eq!((pixels.width(), pixels.height()), (w, h));
+    assert_eq!(
+        pixels.as_contiguous_bytes().unwrap(),
+        reference.as_contiguous_bytes().unwrap()
+    );
 }
 
 #[test]
@@ -90,12 +94,14 @@ fn finish_rgba_into_matches() {
     dec.append(&webp).unwrap();
 
     let config = DecodeConfig::default();
-    let (reference, ..) = DecodeRequest::new(&config, &webp).decode_rgba().unwrap();
+    let reference = DecodeRequest::new(&config, &webp).decode_rgba().unwrap();
 
     let mut out = vec![0u8; (w * h * 4) as usize];
-    let (fw, fh) = dec.finish_rgba_into(&mut out).unwrap();
-    assert_eq!((fw, fh), (w, h));
-    assert_eq!(out, reference);
+    let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
+    let mut dst = zenpixels::PixelViewMut::from_bytes(&mut out, w, h, &fmt_rgba).unwrap();
+    let fmt = dec.finish_into(&mut dst).unwrap();
+    assert_eq!(fmt, *reference.format());
+    assert_eq!(out.as_slice(), reference.as_contiguous_bytes().unwrap());
 }
 
 #[test]
@@ -160,4 +166,43 @@ fn into_inner_returns_exact_buffer() {
         dec.append(chunk).unwrap();
     }
     assert_eq!(dec.into_inner(), webp);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn finish_rgb_and_finish_into_require_the_complete_declared_payload() {
+    let (webp, _, w, h) = test_webp();
+    let mut partial = StreamingDecoder::new();
+    partial.append(&webp[..webp.len() - 1]).unwrap();
+    let mut dst = zenpixels::PixelBuf::new(w, h, zenpixels::PixelFormat::RGB8_SRGB).unwrap();
+    let err = partial.finish_into(&mut dst.as_view_mut()).unwrap_err();
+    assert!(matches!(
+        err.error(),
+        zenwebp::DecodeError::InvalidParameter(_)
+    ));
+    assert!(dst.rows().flatten().all(|&b| b == 0));
+
+    let mut complete = StreamingDecoder::new();
+    for chunk in webp.chunks(11) {
+        complete.append(chunk).unwrap();
+    }
+    let rgb = complete.finish_rgb().unwrap();
+    assert_eq!(rgb.format(), &zenpixels::PixelFormat::RGB8_SRGB);
+    assert_eq!(
+        rgb.as_contiguous_bytes().unwrap(),
+        webpx::decode_rgb(&webp).unwrap().0
+    );
+}
+
+#[test]
+fn riff_payload_plus_header_exceeds_u32() {
+    let mut dec = StreamingDecoder::new();
+    let status = dec.append(b"RIFF\xfc\xff\xff\xffWEBP").unwrap();
+    assert_ne!(status, StreamStatus::Complete);
+    assert!(!dec.is_complete());
+    assert_eq!(dec.total_size(), usize::try_from(0x1_0000_0004_u64).ok());
+    assert!(matches!(
+        dec.finish_rgb().unwrap_err().error(),
+        zenwebp::DecodeError::InvalidParameter(_)
+    ));
 }

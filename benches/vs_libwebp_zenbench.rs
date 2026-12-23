@@ -291,9 +291,12 @@ fn bench_lossy_decode(suite: &mut zenbench::Suite) {
         let mut lib_buf = vec![0u8; (w as usize) * (h as usize) * 4];
         let stride = (w as usize) * 4;
         let dcfg = zenwebp::DecodeConfig::default();
+        let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
+        let mut zen_view =
+            zenpixels::PixelViewMut::from_bytes(&mut zen_buf, w, h, &fmt_rgba).unwrap();
         zenwebp::DecodeRequest::new(&dcfg, &webp)
-            .decode_rgba_into(&mut zen_buf)
-            .expect("zen decode_rgba_into");
+            .decode_into(&mut zen_view)
+            .expect("zen decode_into");
         webpx::decode_rgba_into(&webp, &mut lib_buf, stride as u32)
             .expect("libwebp decode_rgba_into");
         assert_eq!(zen_buf, lib_buf, "0-bit lossy decode diff on {}", f.name);
@@ -318,9 +321,12 @@ fn bench_lossy_decode(suite: &mut zenbench::Suite) {
             group.bench("zenwebp", move |b| {
                 let mut out = vec![0u8; stride * (h as usize)];
                 let cfg = zenwebp::DecodeConfig::default();
+                let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
+                let mut view =
+                    zenpixels::PixelViewMut::from_bytes(&mut out, w, h, &fmt_rgba).unwrap();
                 b.iter(|| {
                     zenwebp::DecodeRequest::new(&cfg, black_box(&d1))
-                        .decode_rgba_into(black_box(&mut out))
+                        .decode_into(black_box(&mut view))
                         .unwrap();
                 });
             });
@@ -388,9 +394,12 @@ fn bench_lossless_decode(suite: &mut zenbench::Suite) {
         let mut zen_buf = vec![0u8; stride * (h as usize)];
         let mut lib_buf = vec![0u8; stride * (h as usize)];
         let dcfg = zenwebp::DecodeConfig::default();
+        let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
+        let mut zen_view =
+            zenpixels::PixelViewMut::from_bytes(&mut zen_buf, w, h, &fmt_rgba).unwrap();
         zenwebp::DecodeRequest::new(&dcfg, &webp)
-            .decode_rgba_into(&mut zen_buf)
-            .expect("zen decode_rgba_into");
+            .decode_into(&mut zen_view)
+            .expect("zen decode_into");
         webpx::decode_rgba_into(&webp, &mut lib_buf, stride as u32)
             .expect("libwebp decode_rgba_into");
         assert_eq!(zen_buf, rgba, "lossless roundtrip diff on {}", f.name);
@@ -415,9 +424,12 @@ fn bench_lossless_decode(suite: &mut zenbench::Suite) {
             group.bench("zenwebp", move |b| {
                 let mut out = vec![0u8; stride * (h as usize)];
                 let cfg = zenwebp::DecodeConfig::default();
+                let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
+                let mut view =
+                    zenpixels::PixelViewMut::from_bytes(&mut out, w, h, &fmt_rgba).unwrap();
                 b.iter(|| {
                     zenwebp::DecodeRequest::new(&cfg, black_box(&d1))
-                        .decode_rgba_into(black_box(&mut out))
+                        .decode_into(black_box(&mut view))
                         .unwrap();
                 });
             });

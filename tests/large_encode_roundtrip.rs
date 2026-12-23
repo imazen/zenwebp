@@ -64,9 +64,9 @@ fn roundtrip_rgb(pixels: &[u8], width: u32, height: u32, quality: f32) {
     let dc = zenwebp::DecodeConfig::default();
     let result = DecodeRequest::new(&dc, &encoded).decode();
     match result {
-        Ok((_, dw, dh, _)) => {
-            assert_eq!(dw, width, "width mismatch");
-            assert_eq!(dh, height, "height mismatch");
+        Ok(buf) => {
+            assert_eq!(buf.width(), width, "width mismatch");
+            assert_eq!(buf.height(), height, "height mismatch");
         }
         Err(e) => {
             panic!(
@@ -125,9 +125,9 @@ fn roundtrip_rgb_with_partition_limit(
     let dc = zenwebp::DecodeConfig::default();
     let result = DecodeRequest::new(&dc, &encoded).decode();
     match result {
-        Ok((_, dw, dh, _)) => {
-            assert_eq!(dw, width, "width mismatch");
-            assert_eq!(dh, height, "height mismatch");
+        Ok(buf) => {
+            assert_eq!(buf.width(), width, "width mismatch");
+            assert_eq!(buf.height(), height, "height mismatch");
         }
         Err(e) => {
             panic!(

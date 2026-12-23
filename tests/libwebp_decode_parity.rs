@@ -92,14 +92,22 @@ fn nofancy_matches_libwebp() {
                 let label = format!("{w}x{h} filter{filter} alpha{with_alpha}");
 
                 let lib = lib_nofancy_rgba(&webp);
-                let (zen, ..) = DecodeRequest::new(&simple, &webp).decode_rgba().unwrap();
+                let zen = DecodeRequest::new(&simple, &webp)
+                    .decode_rgba()
+                    .unwrap()
+                    .into_vec::<u8>()
+                    .unwrap();
                 assert!(
                     zen == lib,
                     "DecodeRequest rgba nofancy {label}: {}",
                     first_diff(&zen, &lib)
                 );
 
-                let (zen_rgb, ..) = DecodeRequest::new(&simple, &webp).decode_rgb().unwrap();
+                let zen_rgb = DecodeRequest::new(&simple, &webp)
+                    .decode_rgb()
+                    .unwrap()
+                    .into_vec::<u8>()
+                    .unwrap();
                 assert_eq!(zen_rgb, rgb(&lib), "DecodeRequest rgb nofancy {label}");
 
                 let mut dec = WebPDecoder::new(&webp).unwrap();
@@ -118,8 +126,10 @@ fn nofancy_matches_libwebp() {
                 );
 
                 // Liveness: the option must change the output somewhere.
-                let (fancy, ..) = DecodeRequest::new(&DecodeConfig::default(), &webp)
+                let fancy = DecodeRequest::new(&DecodeConfig::default(), &webp)
                     .decode_rgba()
+                    .unwrap()
+                    .into_vec::<u8>()
                     .unwrap();
                 changed_something |= fancy != zen;
             }

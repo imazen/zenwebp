@@ -21,9 +21,9 @@
 
 mod animation_decode;
 mod animation_encode;
-mod color;
+pub(crate) mod color;
 mod decode;
-mod encode;
+pub(crate) mod encode;
 mod operating_point;
 mod orientation;
 mod row_encode;

@@ -200,24 +200,17 @@ pub struct InternalParams {
     /// color transitions in graphics). Override cases: (a) photos
     /// with saturated detail where the default produces visible
     /// chroma bleed, and (b) calibration grids that compare baseline
-    /// vs sharp-yuv to measure the perceptual win. `Custom(_)` is
-    /// for sweeping non-default chroma matrices in the picker
-    /// training pipeline.
+    /// vs sharp-yuv to measure the perceptual win.
     ///
     /// **Mechanism:** sharp-YUV iteratively refines the downsampled
     /// chroma planes by minimizing the error between the upsampled
-    /// reconstruction and the source's true chroma. `Off` uses the
-    /// LossyConfig default (no sharp-yuv). `On` enables iterative
-    /// refinement with `zenyuv::SharpYuvConfig::default()` (BT.709
-    /// matrix, default iteration count). `Custom(cfg)` substitutes a
-    /// caller-supplied config — for example, a non-default
-    /// chroma-downsample kernel or different colorimetry.
+    /// reconstruction and the source's true chroma. `Off` disables sharp YUV.
+    /// `On` and `Custom(cfg)` configure [`SharpYuvConfig`] (currently
+    /// [`SharpYuvConfig::Libwebp`], matching libwebp's BT.601 SharpYUV port).
     ///
     /// **Default-derivation:** `None` on `InternalParams::sharp_yuv`
-    /// leaves `LossyConfig::sharp_yuv` unchanged. The
-    /// `LossyConfig::new()` default is `None` (standard chroma
-    /// downsampling). `Preset::Photo` does **not** auto-enable sharp
-    /// YUV in `LossyConfig::to_params` — it must be set explicitly.
+    /// leaves `LossyConfig::sharp_yuv` unchanged. `LossyConfig::new()` keeps
+    /// sharp YUV **disabled** by default (`None`, matching libwebp).
     pub sharp_yuv: Option<SharpYuvSetting>,
     /// **Pipeline stage:** mode selection rate-distortion costs and
     /// (at m5+) trellis quantization (`encoder/psy.rs:152–206`,
@@ -291,15 +284,11 @@ pub struct LossyConfig {
     /// Target PSNR in dB (0.0 = disabled). Default: 0.0.
     pub target_psnr: f32,
     /// Target perceptual zensim score. `None` = disabled (default).
-    /// `Some(t)` enables a closed-loop encode → decode → measure → adjust
-    /// iteration that converges on `t`. See [`super::ZensimTarget`] for
-    /// the full knob set and [`Self::with_target_zensim`] for the
-    /// builder method (it accepts either a bare `f32` or a fully-built
-    /// [`ZensimTarget`](super::ZensimTarget) via `Into`).
     ///
-    /// Requires the `target-zensim` crate feature to actually iterate;
-    /// otherwise the encoder falls back to the calibrated starting-q
-    /// estimate for the bucket and ships that single pass.
+    /// Note: this crate does not currently expose a `target-zensim` Cargo
+    /// feature; when set, `EncodeRequest` performs a single calibrated
+    /// starting-q pass. For measured closed-loop perceptual targeting, use
+    /// [`EncodeRequest::encode_to_metric`](super::api::EncodeRequest::encode_to_metric).
     pub target_zensim: Option<super::zensim_target::ZensimTarget>,
     /// Content-aware preset (affects SNS, filter, sharpness). Default: None.
     pub preset: Option<Preset>,
@@ -433,35 +422,21 @@ impl LossyConfig {
         self
     }
 
-    /// Target a perceptual zensim score (closed-loop adaptive encode).
+    /// Target a perceptual zensim score (single-pass calibrated fallback).
     ///
     /// Accepts either a bare `f32` (uses
     /// [`ZensimTarget::new`](super::zensim_target::ZensimTarget::new)
-    /// defaults — overshoot=1.5, undershoot=None, max_passes=2) or a
-    /// fully-built [`ZensimTarget`](super::zensim_target::ZensimTarget)
-    /// via `Into`:
+    /// defaults) or a fully-built [`ZensimTarget`](super::zensim_target::ZensimTarget)
+    /// via `Into`.
     ///
-    /// ```ignore
-    /// use zenwebp::{LossyConfig, ZensimTarget};
-    /// // Bare f32 — default tolerances / passes:
-    /// let c = LossyConfig::new().with_target_zensim(80.0);
-    /// // Full struct — custom max_passes:
-    /// let c = LossyConfig::new()
-    ///     .with_target_zensim(ZensimTarget::new(80.0).with_max_passes(3));
-    /// ```
-    ///
-    /// Requires the `target-zensim` crate feature for the iteration to
-    /// actually run; without it, the encoder ships the calibrated
-    /// starting-q estimate as a single pass.
+    /// Note: this crate does not currently expose a `target-zensim` Cargo
+    /// feature; when set, `EncodeRequest` performs a single calibrated
+    /// starting-q pass. For measured closed-loop perceptual targeting, use
+    /// [`EncodeRequest::encode_to_metric`](super::api::EncodeRequest::encode_to_metric).
     ///
     /// **Supported pixel layouts:** `PixelLayout::Rgb8` and
-    /// `PixelLayout::Rgba8`. RGBA inputs are encoded as alpha-bearing
-    /// WebP and measured against the source via zensim's
-    /// deterministic-noise compositing — the same composite is applied
-    /// to source and reconstruction, so alpha quality is well-defined.
-    /// Other layouts (BGR, BGRA, ARGB, L8, LA8, YUV420) with
-    /// `target_zensim` set return
-    /// [`EncodeError::TargetZensimUnsupportedLayout`](super::api::EncodeError::TargetZensimUnsupportedLayout).
+    /// `PixelLayout::Rgba8` (other layouts return
+    /// [`EncodeError::TargetZensimUnsupportedLayout`](super::api::EncodeError::TargetZensimUnsupportedLayout)).
     #[must_use]
     pub fn with_target_zensim<T: Into<super::zensim_target::ZensimTarget>>(
         mut self,
@@ -481,9 +456,8 @@ impl LossyConfig {
     /// Enable or disable sharp YUV conversion. Expert-only.
     /// `true` enables [`SharpYuvConfig::Libwebp`], `false` disables.
     ///
-    /// **Gated behind the `expert` cargo feature** — this setter is for
-    /// codec calibration sweeps + the picker training pipeline (no preset
-    /// enables sharp YUV; it is always an explicit opt-in). See
+    /// **Gated behind the `__expert` cargo feature** — this setter is for
+    /// codec calibration sweeps + the picker training pipeline. See
     /// [`LossyConfig::with_internal_params`].
     #[cfg(feature = "__expert")]
     #[must_use]

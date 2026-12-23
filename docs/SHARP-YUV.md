@@ -1,5 +1,13 @@
 # Sharp YUV in zenwebp
 
+> **Historical note (updated for `0.6.0`):** `zenwebp` dropped the external
+> `zenyuv` crate in PR #170. `zenwebp::SharpYuvConfig` is now an owned
+> `#[non_exhaustive]` enum (`SharpYuvConfig::Libwebp` default) backed by the
+> built-in libwebp SharpYUV port, and YUV luma conversion uses built-in
+> `#[attune]` SIMD across `v3`, `neon`, `wasm128`, and scalar. The three-mode
+> `refine_y` / `max_iterations` / `convergence_threshold` struct API below
+> describes the pre-`0.6.0` design.
+
 Sharp YUV improves chroma edge quality during 4:2:0 downsampling. Standard
 box-filter chroma averaging blurs color transitions; sharp YUV iteratively
 refines the chroma planes to minimize RGB reconstruction error.

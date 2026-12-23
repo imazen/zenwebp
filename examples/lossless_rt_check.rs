@@ -41,12 +41,11 @@ fn encode_libwebp(rgba: &[u8], w: u32, h: u32, method: u8) -> Vec<u8> {
 
 fn decode_zenwebp_rgba(webp: &[u8]) -> Vec<u8> {
     let config = zenwebp::DecodeConfig::default();
-    {
-        let (pixels, _w, _h) = zenwebp::DecodeRequest::new(&config, webp)
-            .decode_rgba()
-            .unwrap();
-        pixels
-    }
+    zenwebp::DecodeRequest::new(&config, webp)
+        .decode_rgba()
+        .unwrap()
+        .into_vec::<u8>()
+        .unwrap()
 }
 
 fn main() {

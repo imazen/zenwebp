@@ -41,9 +41,13 @@ fn encode(cfg: &LossyConfig, rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
 
 fn decoded_alpha(webp: &[u8]) -> Vec<u8> {
     let config = DecodeConfig::default();
-    let (pixels, _, _, layout) = DecodeRequest::new(&config, webp).decode().unwrap();
-    assert_eq!(layout, PixelLayout::Rgba8);
-    pixels.chunks(4).map(|p| p[3]).collect()
+    let buf = DecodeRequest::new(&config, webp).decode().unwrap();
+    assert_eq!(buf.format().layout(), zenpixels::SampleLayout::RGBA8);
+    buf.as_contiguous_bytes()
+        .unwrap()
+        .chunks(4)
+        .map(|p| p[3])
+        .collect()
 }
 
 #[test]

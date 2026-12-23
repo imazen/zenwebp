@@ -37,10 +37,10 @@ fn representable_boundaries_decode_at_original_dimensions() {
                 EncodeRequest::lossy(&config, &pixels, PixelLayout::Rgb8, w, h).encode()
             }
             .unwrap();
-            let (_, dw, dh) = DecodeRequest::new(&DecodeConfig::default(), &bytes)
+            let buf = DecodeRequest::new(&DecodeConfig::default(), &bytes)
                 .decode_rgb()
                 .unwrap();
-            assert_eq!((dw, dh), (w, h));
+            assert_eq!((buf.width(), buf.height()), (w, h));
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let limits = webpx::Limits::default()

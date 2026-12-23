@@ -13,6 +13,8 @@
 //!     .encode()?;
 //! # Ok::<(), whereat::At<zenwebp::EncodeError>>(())
 //! ```
+use crate::codec::encode::{EncodedPixels, pixels_to_webp_input_with_controls};
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -985,6 +987,138 @@ impl<'a> ConfigKind<'a> {
             Self::Enum(cfg) => cfg.get_limits(),
         }
     }
+
+    /// Materialize an [`config::EncoderConfig`] for heuristic peak-memory estimation.
+    fn to_encoder_config(&self) -> config::EncoderConfig {
+        match self {
+            Self::Lossy(cfg) => config::EncoderConfig::Lossy((*cfg).clone()),
+            Self::Lossless(cfg) => config::EncoderConfig::Lossless((*cfg).clone()),
+            Self::Enum(cfg) => (*cfg).clone(),
+        }
+    }
+
+    /// Check estimated peak working set + input bytes + copied metadata bytes
+    /// against `Limits::max_memory` without truncating on 32-bit targets.
+    fn check_memory_budget(
+        &self,
+        width: u32,
+        height: u32,
+        bpp: u8,
+        metadata_bytes: u64,
+    ) -> EncodeResult<()> {
+        let input_bytes = u64::from(width) * u64::from(height) * u64::from(bpp);
+        let est = crate::heuristics::estimate_encode(width, height, bpp, &self.to_encoder_config());
+        let total = est
+            .peak_memory_bytes
+            .saturating_add(input_bytes)
+            .saturating_add(metadata_bytes);
+        if let Some(max) = self.get_limits().max_memory
+            && total > max
+        {
+            return Err(at!(EncodeError::LimitExceeded(
+                zencodec::errors::LimitKind::Memory,
+                format!("estimated memory {total} bytes exceeds limit {max} bytes"),
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Reconcile a [`zenpixels::PixelView`]'s pending orientation against optional
+/// caller-supplied EXIF bytes.
+///
+/// - `Identity`: keep `explicit_exif` verbatim.
+/// - Non-`Identity` with no EXIF orientation tag: serialize it via
+///   `zenmeta::exif::upsert_orientation` (same path as `zencodec`).
+/// - Non-`Identity` matching EXIF orientation tag: keep `explicit_exif` verbatim.
+/// - Non-`Identity` conflicting with an explicit EXIF orientation tag: return a
+///   typed error rather than silently rotating or clobbering user metadata.
+fn reconcile_view_exif<'a>(
+    explicit_exif: Option<&'a [u8]>,
+    orientation: zenpixels::Orientation,
+) -> EncodeResult<Option<Cow<'a, [u8]>>> {
+    if orientation == zenpixels::Orientation::Identity {
+        return Ok(explicit_exif.map(Cow::Borrowed));
+    }
+    let tagged = explicit_exif.and_then(zencodec::helpers::parse_exif_orientation);
+    if let Some(existing) = tagged {
+        if existing == orientation {
+            return Ok(explicit_exif.map(Cow::Borrowed));
+        }
+        return Err(at!(EncodeError::InvalidBufferSize(format!(
+            "PixelView orientation {orientation:?} conflicts with explicit EXIF orientation {existing:?}"
+        ))));
+    }
+    match zenmeta::exif::upsert_orientation(explicit_exif, orientation) {
+        Ok(Some(cow)) => Ok(Some(cow)),
+        Ok(None) => Ok(None),
+        Err(e) => Err(at!(EncodeError::InvalidBufferSize(format!(
+            "cannot serialize EXIF orientation {orientation:?}: {e}"
+        )))),
+    }
+}
+
+/// Direct encoding takes ownership. Targeted encoding borrows the resolved
+/// metadata while the packed encoder makes its own copy for each probe.
+#[derive(Clone, Copy)]
+enum MetadataUse {
+    Direct,
+    Targeted,
+}
+
+struct PreparedMetadata<'a> {
+    icc: Option<Cow<'a, [u8]>>,
+    exif: Option<Cow<'a, [u8]>>,
+    xmp: Option<&'a [u8]>,
+}
+
+impl PreparedMetadata<'_> {
+    fn as_borrowed(&self) -> ImageMetadata<'_> {
+        ImageMetadata {
+            icc_profile: self.icc.as_deref(),
+            exif: self.exif.as_deref(),
+            xmp: self.xmp,
+        }
+    }
+
+    fn bytes(&self, usage: MetadataUse) -> u64 {
+        let copy_bytes = |bytes: &Cow<'_, [u8]>| {
+            let len = bytes.len() as u64;
+            match (usage, bytes) {
+                (MetadataUse::Targeted, Cow::Owned(_)) => len.saturating_mul(2),
+                _ => len,
+            }
+        };
+        self.icc
+            .as_ref()
+            .map_or(0, copy_bytes)
+            .saturating_add(self.exif.as_ref().map_or(0, copy_bytes))
+            .saturating_add(self.xmp.map_or(0, |b| b.len() as u64))
+    }
+
+    fn apply(self, encoder: &mut WebPEncoder<'_>) {
+        if let Some(icc) = self.icc {
+            encoder.set_icc_profile(icc.into_owned());
+        }
+        if let Some(exif) = self.exif {
+            encoder.set_exif_metadata(exif.into_owned());
+        }
+        if let Some(xmp) = self.xmp {
+            encoder.set_xmp_metadata(xmp.to_vec());
+        }
+    }
+}
+
+fn view_icc(format: &zenpixels::PixelFormat) -> EncodeResult<Option<Cow<'_, [u8]>>> {
+    let has_alpha = format.has_alpha() && format.color().alpha() != zenpixels::AlphaMode::Opaque;
+    crate::codec::color::resolve_webp_icc(
+        format,
+        None,
+        None,
+        zencodec::ColorEmitPolicy::default(),
+        has_alpha,
+    )
+    .at()
 }
 
 /// Stride specification for packed pixel buffers.
@@ -1003,6 +1137,7 @@ enum PixelSource<'a> {
         /// When true, ignore the alpha channel of 4-bpp inputs (`RGBX8`/`BGRX8`).
         force_opaque: bool,
     },
+    View(alloc::boxed::Box<zenpixels::PixelView<'a>>),
     Planar(alloc::boxed::Box<zenpixels::PlanarView<'a>>),
 }
 
@@ -1036,6 +1171,63 @@ pub struct EncodeRequest<'a> {
 }
 
 impl<'a> EncodeRequest<'a> {
+    fn explicit_metadata(&self) -> PreparedMetadata<'a> {
+        PreparedMetadata {
+            icc: self.icc_profile.map(Cow::Borrowed),
+            exif: self.exif_metadata.map(Cow::Borrowed),
+            xmp: self.xmp_metadata,
+        }
+    }
+
+    fn check_dimensions(&self, lossy: bool) -> EncodeResult<()> {
+        validate_frame_dimensions(self.width, self.height, lossy).at()?;
+        self.config
+            .get_limits()
+            .check_dimensions(self.width, self.height)
+            .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))
+    }
+
+    fn check_memory(
+        &self,
+        bpp: usize,
+        metadata: &PreparedMetadata<'_>,
+        usage: MetadataUse,
+    ) -> EncodeResult<()> {
+        self.config
+            .check_memory_budget(self.width, self.height, bpp as u8, metadata.bytes(usage))
+    }
+
+    fn view_input(
+        &self,
+        view: &zenpixels::PixelView<'a>,
+        params: &EncoderParams,
+    ) -> EncodeResult<EncodedPixels<'a>> {
+        pixels_to_webp_input_with_controls(view, params.alloc_pref, Some(self.stop), self.pulse)
+            .at()
+    }
+
+    fn prepare_view<'v>(
+        &self,
+        view: &'v zenpixels::PixelView<'a>,
+        params: &EncoderParams,
+        usage: MetadataUse,
+    ) -> EncodeResult<(EncodedPixels<'a>, PreparedMetadata<'v>)>
+    where
+        'a: 'v,
+    {
+        let mut metadata = self.explicit_metadata();
+        if metadata.icc.is_none() {
+            metadata.icc = view_icc(view.format())?;
+        }
+        // A pending orientation can rewrite all of EXIF. Admit the source
+        // first, then the resolved bytes before materializing any pixels.
+        let bpp = view.format().layout().bytes_per_pixel().min(4);
+        self.check_memory(bpp, &metadata, MetadataUse::Direct)?;
+        metadata.exif = reconcile_view_exif(self.exif_metadata, view.orientation())?;
+        self.check_memory(bpp, &metadata, usage)?;
+        Ok((self.view_input(view, params)?, metadata))
+    }
+
     /// Create an encoding request with a lossy configuration.
     ///
     /// # Example
@@ -1065,6 +1257,35 @@ impl<'a> EncodeRequest<'a> {
                 stride: None,
                 force_opaque: false,
             },
+            width,
+            height,
+            icc_profile: None,
+            exif_metadata: None,
+            xmp_metadata: None,
+            stop: &enough::Unstoppable,
+            progress: &NO_PROGRESS,
+            pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
+        }
+    }
+
+    /// Create a lossy encoding request from a [`zenpixels::PixelView`].
+    ///
+    /// Supports strided and banded U8 views (`RGB8`, `BGR8`, `RGBA8`, `BGRA8`,
+    /// `RGBX8`, `BGRX8`, `GRAY8`, `GRAYA8`) zero-copy when strided, plus linear
+    /// `F32` (`RGBF32_LINEAR`, `RGBAF32_LINEAR`, `GRAYF32_LINEAR`). Color-space
+    /// ICC signaling from [`PixelView::format`](zenpixels::PixelView::format) is
+    /// forwarded automatically (preserving embedded RGB ICC profiles and
+    /// synthesizing ICC for non-sRGB primaries such as Display P3) unless
+    /// overridden via [`with_icc_profile`](Self::with_icc_profile) or
+    /// [`with_metadata`](Self::with_metadata).
+    #[must_use]
+    pub fn lossy_view(config: &'a config::LossyConfig, pixels: zenpixels::PixelView<'a>) -> Self {
+        let (width, height) = (pixels.width(), pixels.height());
+        Self {
+            config: ConfigKind::Lossy(config),
+            source: PixelSource::View(alloc::boxed::Box::new(pixels)),
             width,
             height,
             icc_profile: None,
@@ -1137,6 +1358,59 @@ impl<'a> EncodeRequest<'a> {
                 stride: None,
                 force_opaque: false,
             },
+            width,
+            height,
+            icc_profile: None,
+            exif_metadata: None,
+            xmp_metadata: None,
+            stop: &enough::Unstoppable,
+            progress: &NO_PROGRESS,
+            pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
+        }
+    }
+
+    /// Create a lossless encoding request from a [`zenpixels::PixelView`].
+    ///
+    /// Accepts the same formats and applies the same automatic color-space ICC
+    /// forwarding and pending-orientation handling as [`Self::lossy_view`].
+    ///
+    /// Note: linear `F32` views (`RGBF32_LINEAR`, `RGBAF32_LINEAR`,
+    /// `GRAYF32_LINEAR`) are converted to quantized 8-bit sRGB before VP8L
+    /// encoding because WebP stores 8-bit integer samples.
+    #[must_use]
+    pub fn lossless_view(
+        config: &'a config::LosslessConfig,
+        pixels: zenpixels::PixelView<'a>,
+    ) -> Self {
+        let (width, height) = (pixels.width(), pixels.height());
+        Self {
+            config: ConfigKind::Lossless(config),
+            source: PixelSource::View(alloc::boxed::Box::new(pixels)),
+            width,
+            height,
+            icc_profile: None,
+            exif_metadata: None,
+            xmp_metadata: None,
+            stop: &enough::Unstoppable,
+            progress: &NO_PROGRESS,
+            pulse: None,
+            spatial_cues: None,
+            spatial_cue_strength: 0.5,
+        }
+    }
+
+    /// Create an encoding request with an enum configuration from a [`zenpixels::PixelView`].
+    ///
+    /// Accepts the same formats and applies the same automatic color-space ICC
+    /// forwarding as [`Self::lossy_view`].
+    #[must_use]
+    pub fn new_view(config: &'a config::EncoderConfig, pixels: zenpixels::PixelView<'a>) -> Self {
+        let (width, height) = (pixels.width(), pixels.height());
+        Self {
+            config: ConfigKind::Enum(config),
+            source: PixelSource::View(alloc::boxed::Box::new(pixels)),
             width,
             height,
             icc_profile: None,
@@ -1251,7 +1525,12 @@ impl<'a> EncodeRequest<'a> {
         self
     }
 
-    /// Set row stride in pixels. Must be >= `width`.
+    /// Set row stride in pixels for packed slice inputs (`lossy`, `lossless`,
+    /// `new`). Must be >= `width`.
+    ///
+    /// Ignored for [`PixelView`](zenpixels::PixelView) and
+    /// [`PlanarView`](zenpixels::PlanarView) requests, which carry their own
+    /// row strides.
     #[must_use]
     pub fn with_stride(mut self, stride_pixels: usize) -> Self {
         if let PixelSource::Packed { stride, .. } = &mut self.source {
@@ -1260,10 +1539,14 @@ impl<'a> EncodeRequest<'a> {
         self
     }
 
-    /// Set row stride in bytes. Must be >= `width * bytes_per_pixel`.
+    /// Set row stride in bytes for packed slice inputs (`lossy`, `lossless`,
+    /// `new`). Must be >= `width * bytes_per_pixel`.
     ///
     /// Unlike [`with_stride`](Self::with_stride), accepts strides that are not a
     /// whole multiple of bytes-per-pixel (for example, 64-byte aligned `Rgb8` rows).
+    /// Ignored for [`PixelView`](zenpixels::PixelView) and
+    /// [`PlanarView`](zenpixels::PlanarView) requests, which carry their own
+    /// row strides.
     #[must_use]
     pub fn with_byte_stride(mut self, stride_bytes: usize) -> Self {
         if let PixelSource::Packed { stride, .. } = &mut self.source {
@@ -1482,19 +1765,39 @@ impl<'a> EncodeRequest<'a> {
         if lossy.target_zensim.is_none() {
             return Ok(None);
         }
-        let (pixels_slice, color_type, stride_opt, force_opaque) = match &self.source {
+        let params = self.config.to_params();
+        let alloc_pref = params.alloc_pref;
+        let (pixels_owned, color_type, stride_opt, force_opaque, metadata) = match &self.source {
             PixelSource::Packed {
                 pixels,
                 color_type,
                 stride,
                 force_opaque,
-            } => (*pixels, *color_type, *stride, *force_opaque),
+            } => (
+                Cow::Borrowed(*pixels),
+                *color_type,
+                *stride,
+                *force_opaque,
+                self.explicit_metadata(),
+            ),
+            PixelSource::View(view) => {
+                self.check_dimensions(true)?;
+                let (input, metadata) = self.prepare_view(view, &params, MetadataUse::Targeted)?;
+                (
+                    input.bytes,
+                    input.layout,
+                    Some(EncodeStride::Bytes(input.stride_bytes)),
+                    input.force_opaque,
+                    metadata,
+                )
+            }
             PixelSource::Planar(_) => {
                 return Err(at!(EncodeError::TargetZensimUnsupportedLayout(
                     PixelLayout::Yuv420
                 )));
             }
         };
+        let pixels_slice = pixels_owned.as_ref();
         validate_frame_dimensions(self.width, self.height, true).at()?;
         match color_type {
             PixelLayout::Rgb8 | PixelLayout::Rgba8 if !force_opaque => {}
@@ -1507,6 +1810,7 @@ impl<'a> EncodeRequest<'a> {
             .check_dimensions(self.width, self.height)
             .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
         let bpp = color_type.bytes_per_pixel();
+        self.check_memory(bpp, &metadata, MetadataUse::Targeted)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(
             pixels_slice.len(),
@@ -1526,7 +1830,7 @@ impl<'a> EncodeRequest<'a> {
                 self.height,
                 stride_bytes,
                 bpp,
-                self.config.to_params().alloc_pref,
+                alloc_pref,
             )?;
             &packed
         };
@@ -1534,16 +1838,12 @@ impl<'a> EncodeRequest<'a> {
         // request rather than score an unknown color space as sRGB or silently
         // disable its target. EXIF and XMP do not change the sample color space.
         #[cfg(feature = "target-zensim")]
-        if self.icc_profile.is_some() {
+        if metadata.icc.is_some() {
             return Err(at!(EncodeError::UnsupportedOperation(
                 zencodec::UnsupportedOperation::PixelFormat,
             )));
         }
-        let metadata = ImageMetadata {
-            icc_profile: self.icc_profile,
-            exif: self.exif_metadata,
-            xmp: self.xmp_metadata,
-        };
+        let metadata = metadata.as_borrowed();
         let triple = crate::pulse::encode_with_pulse(
             self.pulse,
             self.stop,
@@ -1726,32 +2026,57 @@ impl<'a> EncodeRequest<'a> {
     /// Validate and unpack this request into [`super::psy_target::PsyEncodeInput`].
     fn into_psy_input(self) -> EncodeResult<super::psy_target::PsyEncodeInput<'a>> {
         let params = self.config.to_params();
-        validate_frame_dimensions(self.width, self.height, params.use_lossy).at()?;
-        self.config
-            .get_limits()
-            .check_dimensions(self.width, self.height)
-            .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
-
-        let (pixels, color, stride_opt, force_opaque) = match self.source {
+        self.check_dimensions(params.use_lossy)?;
+        let metadata = self.explicit_metadata();
+        let unsupported = || {
+            at!(EncodeError::UnsupportedOperation(
+                zencodec::UnsupportedOperation::PixelFormat
+            ))
+        };
+        let (pixels, color, stride_opt, force_opaque) = match &self.source {
             PixelSource::Packed {
                 pixels,
                 color_type,
                 stride,
                 force_opaque,
-            } => (pixels, color_type, stride, force_opaque),
-            PixelSource::Planar(_) => {
-                return Err(at!(EncodeError::UnsupportedOperation(
-                    zencodec::UnsupportedOperation::PixelFormat,
-                )));
+            } => (*pixels, *color_type, *stride, *force_opaque),
+            PixelSource::View(view) => {
+                // Metrics borrow strided sRGB bytes. Reject views requiring
+                // materialization before asking the shared adapter for pixels.
+                if view.as_strided().is_none()
+                    || view.format().layout().sample() != zenpixels::SampleType::U8
+                {
+                    return Err(unsupported());
+                }
+                self.check_memory(
+                    view.format().layout().bytes_per_pixel().min(4),
+                    &metadata,
+                    MetadataUse::Direct,
+                )?;
+                let input = self.view_input(view, &params)?;
+                if view_icc(view.format())?.is_some()
+                    || view.orientation() != zenpixels::Orientation::Identity
+                {
+                    return Err(unsupported());
+                }
+                let Cow::Borrowed(bytes) = input.bytes else {
+                    return Err(unsupported());
+                };
+                (
+                    bytes,
+                    input.layout,
+                    Some(EncodeStride::Bytes(input.stride_bytes)),
+                    input.force_opaque,
+                )
             }
+            PixelSource::Planar(_) => return Err(unsupported()),
         };
-        if color == PixelLayout::Yuv420 {
-            return Err(at!(EncodeError::UnsupportedOperation(
-                zencodec::UnsupportedOperation::PixelFormat,
-            )));
+        if color == PixelLayout::Yuv420 || self.icc_profile.is_some() || force_opaque {
+            return Err(unsupported());
         }
 
         let bpp = color.bytes_per_pixel();
+        self.check_memory(bpp, &metadata, MetadataUse::Direct)?;
         let stride_bytes = resolve_stride_bytes(self.width, bpp, stride_opt)?;
         validate_buffer_size_bytes(pixels.len(), self.width, self.height, stride_bytes, bpp)?;
 
@@ -1865,12 +2190,7 @@ impl<'a> EncodeRequest<'a> {
 
     pub(crate) fn encode_inner_into(self, output: &mut Vec<u8>) -> EncodeResult<EncodeStats> {
         let mut params = self.config.to_params();
-        validate_frame_dimensions(self.width, self.height, params.use_lossy).at()?;
-        // Validate dimensions against limits
-        self.config
-            .get_limits()
-            .check_dimensions(self.width, self.height)
-            .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{}", e))))?;
+        self.check_dimensions(params.use_lossy)?;
 
         if params.use_lossy
             && let Some(cues) = self.spatial_cues
@@ -1884,16 +2204,18 @@ impl<'a> EncodeRequest<'a> {
             )?;
         }
 
-        match self.source {
+        let (input, metadata) = match &self.source {
             PixelSource::Packed {
                 pixels,
                 color_type,
                 stride,
                 force_opaque,
             } => {
+                let metadata = self.explicit_metadata();
                 let bpp = color_type.bytes_per_pixel();
-                let stride_bytes = resolve_stride_bytes(self.width, bpp, stride)?;
-                if color_type != PixelLayout::Yuv420 {
+                self.check_memory(bpp, &metadata, MetadataUse::Direct)?;
+                let stride_bytes = resolve_stride_bytes(self.width, bpp, *stride)?;
+                if *color_type != PixelLayout::Yuv420 {
                     validate_buffer_size_bytes(
                         pixels.len(),
                         self.width,
@@ -1902,74 +2224,62 @@ impl<'a> EncodeRequest<'a> {
                         bpp,
                     )?;
                 }
-                crate::pulse::encode_with_pulse(
-                    self.pulse,
-                    self.stop,
-                    self.progress,
-                    |stop, progress| {
-                        let mut encoder = WebPEncoder::new(output);
-                        encoder.set_params(params);
-                        encoder.set_stop(stop);
-                        encoder.set_progress(progress);
-                        if let Some(icc) = self.icc_profile {
-                            encoder.set_icc_profile(icc.to_vec());
-                        }
-                        if let Some(exif) = self.exif_metadata {
-                            encoder.set_exif_metadata(exif.to_vec());
-                        }
-                        if let Some(xmp) = self.xmp_metadata {
-                            encoder.set_xmp_metadata(xmp.to_vec());
-                        }
-                        encoder.encode_with_opaque(
-                            pixels,
-                            self.width,
-                            self.height,
-                            stride_bytes,
-                            color_type,
-                            force_opaque,
-                        )
+                (
+                    EncodedPixels {
+                        bytes: Cow::Borrowed(*pixels),
+                        layout: *color_type,
+                        width: self.width,
+                        height: self.height,
+                        stride_bytes,
+                        force_opaque: *force_opaque,
                     },
+                    metadata,
                 )
             }
+            PixelSource::View(view) => self.prepare_view(view, &params, MetadataUse::Direct)?,
             PixelSource::Planar(planes) => {
                 if !params.use_lossy {
                     return Err(at!(EncodeError::InvalidBufferSize(
                         "YUV 4:2:0 planar input only supports lossy encoding".into(),
                     )));
                 }
-                let (y_bytes, u_bytes, v_bytes, alpha_plane) =
-                    crate::decoder::yuv::import_yuv420_planar_view(&planes, params.alloc_pref)
+                let metadata = self.explicit_metadata();
+                self.check_memory(3, &metadata, MetadataUse::Direct)?;
+                let (y, u, v, alpha) =
+                    crate::decoder::yuv::import_yuv420_planar_view(planes, params.alloc_pref)
                         .at()?;
-                crate::pulse::encode_with_pulse(
-                    self.pulse,
-                    self.stop,
-                    self.progress,
-                    |stop, progress| {
-                        let mut encoder = WebPEncoder::new(output);
-                        encoder.set_params(params);
-                        encoder.set_stop(stop);
-                        encoder.set_progress(progress);
-                        if let Some(icc) = self.icc_profile {
-                            encoder.set_icc_profile(icc.to_vec());
-                        }
-                        if let Some(exif) = self.exif_metadata {
-                            encoder.set_exif_metadata(exif.to_vec());
-                        }
-                        if let Some(xmp) = self.xmp_metadata {
-                            encoder.set_xmp_metadata(xmp.to_vec());
-                        }
-                        encoder.encode_prepared_yuv(
-                            y_bytes,
-                            u_bytes,
-                            v_bytes,
-                            alpha_plane,
-                            self.width,
-                            self.height,
-                        )
-                    },
-                )
+                return self.with_encoder(output, params, metadata, |encoder| {
+                    encoder.encode_prepared_yuv(y, u, v, alpha, self.width, self.height)
+                });
             }
-        }
+        };
+        self.with_encoder(output, params, metadata, |encoder| {
+            encoder.encode_with_opaque(
+                &input.bytes,
+                input.width,
+                input.height,
+                input.stride_bytes,
+                input.layout,
+                input.force_opaque,
+            )
+        })
+    }
+
+    fn with_encoder(
+        &self,
+        output: &mut Vec<u8>,
+        params: EncoderParams,
+        metadata: PreparedMetadata<'_>,
+        encode: impl FnOnce(WebPEncoder<'_>) -> EncodeResult<EncodeStats>,
+    ) -> EncodeResult<EncodeStats> {
+        crate::pulse::encode_with_pulse(self.pulse, self.stop, self.progress, |stop, progress| {
+            let mut encoder = WebPEncoder::new(output);
+            encoder.set_params(params);
+            encoder.set_stop(stop);
+            encoder.set_progress(progress);
+            metadata.apply(&mut encoder);
+            encode(encoder)
+        })
     }
 }
 

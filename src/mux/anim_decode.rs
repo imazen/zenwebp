@@ -77,7 +77,8 @@ pub struct AnimationInfo {
 /// High-level animated WebP decoder.
 ///
 /// Wraps [`WebPDecoder`] and provides an iterator-like interface over frames,
-/// returning owned RGBA snapshots of the composited canvas at each frame.
+/// returning owned RGBA (or RGB when `has_alpha` is `false`) snapshots of the
+/// composited canvas at each frame.
 pub struct AnimationDecoder<'a> {
     decoder: WebPDecoder<'a>,
     buf: Vec<u8>,
@@ -126,6 +127,7 @@ impl<'a> AnimationDecoder<'a> {
         let buf_size = decoder
             .output_buffer_size()
             .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
+        config.limits.check_memory(buf_size)?;
         // Canvas-sized animation frame buffer (from the decoded header
         // dimensions) → fallible by default (graceful OOM on a malicious
         // header).
@@ -222,8 +224,15 @@ impl<'a> AnimationDecoder<'a> {
             Some(info) => info,
             None => return Ok(None),
         };
+        let mut data = crate::decoder::alloc_util::alloc_zeroed(
+            crate::decoder::alloc_util::AllocPreference::CodecDefault,
+            true,
+            self.buf.len(),
+        )
+        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
+        data.copy_from_slice(&self.buf);
         Ok(Some(AnimFrame {
-            data: self.buf.clone(),
+            data,
             width: info.width,
             height: info.height,
             timestamp_ms: info.timestamp_ms,
@@ -314,26 +323,33 @@ impl<'a> AnimationDecoder<'a> {
         Ok(())
     }
 
-    /// Decode all remaining frames at once.
+    /// Reset to frame 0 and decode all frames at once.
     ///
     /// Every frame is a full canvas copy, so the retained total is
-    /// `frames × canvas`. That aggregate is checked against
-    /// `Limits::max_memory` (counting the working canvas too) and fails with
-    /// [`DecodeError::MemoryLimitExceeded`] before the next copy is made —
-    /// the per-frame check inside `read_frame` cannot see the accumulation
-    /// (#78). Use [`Self::next_frame`] / [`Self::decode_next`] to stream
-    /// frames under a tighter budget.
+    /// `working canvas + frames × canvas`. That aggregate is checked against
+    /// `Limits::max_memory` **before** each frame is cloned into the output
+    /// vector and fails with [`DecodeError::MemoryLimitExceeded`] when the next
+    /// frame would exceed the budget (#78). Use [`Self::next_frame`] /
+    /// [`Self::decode_next`] to stream frames under a tighter budget.
     pub fn decode_all(&mut self) -> Result<Vec<AnimFrame>, whereat::At<DecodeError>> {
         self.reset()?;
-        let mut frames = Vec::with_capacity(self.total_frames as usize);
-        let mut retained = self.buf.len() as u64;
-        while let Some(frame) = self.next_frame()? {
-            retained = retained.saturating_add(frame.data.len() as u64);
+        let frame_bytes = self.buf.len() as u64;
+        let mut retained = frame_bytes;
+        let mut frames = Vec::new();
+        for _ in 0..self.total_frames {
+            let next_retained = retained.saturating_add(frame_bytes);
             if let Some(max) = self.max_memory
-                && retained > max
+                && next_retained > max
             {
                 return Err(at!(DecodeError::MemoryLimitExceeded));
             }
+            let Some(frame) = self.next_frame()? else {
+                break;
+            };
+            retained = next_retained;
+            frames
+                .try_reserve(1)
+                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
             frames.push(frame);
         }
         Ok(frames)

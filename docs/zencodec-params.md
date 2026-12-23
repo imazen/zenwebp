@@ -132,7 +132,7 @@ fall back to single-frame (`frame_count = 1`) effort resolution.
 | `with_target_size(u32)` | VP8 & VP8L | Target output size in bytes (`0` disables rate control) |
 | `with_target_psnr(f32)` | VP8 | Target PSNR in dB (`0.0` disables; finite and `>= 0.0` required; canonicalized for `Eq`) |
 | `with_alpha_effort(u8)` | VP8 | Alpha plane compression effort (`0..=6`) |
-| `with_sharp_yuv(bool)` / `with_sharp_yuv_setting(SharpYuvSetting)` | VP8 | Requires `--features __expert`; preserves custom `zenyuv::SharpYuvConfig` across `OperatingPoint` replay |
+| `with_sharp_yuv(bool)` / `with_sharp_yuv_setting(SharpYuvSetting)` | VP8 | Requires `--features __expert`; preserves [`SharpYuvConfig`](../src/encoder/config.rs) across `OperatingPoint` replay |
 | `with_near_lossless(u8)` | VP8L | `0..=100` (`100` = off); conflicts with `Fidelity::Lossless` when `< 100` |
 | `with_exact(bool)` | VP8L | Preserve RGB channels under fully transparent pixels |
 

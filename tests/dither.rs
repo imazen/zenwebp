@@ -9,6 +9,12 @@
 
 use zenwebp::{DecodeConfig, DecodeRequest, EncodeRequest, LossyConfig, PixelLayout};
 
+fn decode_rgba_flat(cfg: &DecodeConfig, webp: &[u8]) -> zenwebp::DecodeResult<(Vec<u8>, u32, u32)> {
+    let buf = DecodeRequest::new(cfg, webp).decode_rgba()?;
+    let (w, h) = (buf.width(), buf.height());
+    Ok((buf.into_vec::<u8>().expect("contiguous U8"), w, h))
+}
+
 /// Compare two pixel buffers with tolerance.
 ///
 /// The yuv crate uses true bilinear chroma upsampling and different coefficient
@@ -107,15 +113,12 @@ fn dithering_modifies_chroma_at_high_quality() {
     // Decode with dithering enabled (strength=50)
     let config_dithered = DecodeConfig::default().with_dithering_strength(50);
     assert_eq!(config_dithered.dithering_strength, 50);
-    let (pixels_dithered, w, h) = DecodeRequest::new(&config_dithered, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_dithered, w, h) =
+        decode_rgba_flat(&config_dithered, &webp_data).expect("decode failed");
 
     // Decode with default (dithering off)
     let config_none = DecodeConfig::default();
-    let (pixels_none, w2, h2) = DecodeRequest::new(&config_none, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_none, w2, h2) = decode_rgba_flat(&config_none, &webp_data).expect("decode failed");
 
     assert_eq!((w, h), (w2, h2));
     assert_eq!(pixels_dithered.len(), pixels_none.len());
@@ -178,14 +181,10 @@ fn dithering_strength_zero_matches_no_dithering() {
     let webp_data = encode_high_quality_webp();
 
     let config_0 = DecodeConfig::default().with_dithering_strength(0);
-    let (pixels_0, _, _) = DecodeRequest::new(&config_0, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_0, _, _) = decode_rgba_flat(&config_0, &webp_data).expect("decode failed");
 
     // Decode again with strength 0 — should be identical (deterministic)
-    let (pixels_0b, _, _) = DecodeRequest::new(&config_0, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_0b, _, _) = decode_rgba_flat(&config_0, &webp_data).expect("decode failed");
 
     assert_eq!(
         pixels_0, pixels_0b,
@@ -198,13 +197,9 @@ fn dithering_is_deterministic() {
     let webp_data = encode_high_quality_webp();
 
     let config = DecodeConfig::default().with_dithering_strength(50);
-    let (pixels_a, _, _) = DecodeRequest::new(&config, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_a, _, _) = decode_rgba_flat(&config, &webp_data).expect("decode failed");
 
-    let (pixels_b, _, _) = DecodeRequest::new(&config, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_b, _, _) = decode_rgba_flat(&config, &webp_data).expect("decode failed");
 
     assert_eq!(
         pixels_a, pixels_b,
@@ -217,19 +212,13 @@ fn higher_strength_produces_more_dithering() {
     let webp_data = encode_high_quality_webp();
 
     let config_none = DecodeConfig::default().with_dithering_strength(0);
-    let (pixels_none, _, _) = DecodeRequest::new(&config_none, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_none, _, _) = decode_rgba_flat(&config_none, &webp_data).expect("decode failed");
 
     let config_low = DecodeConfig::default().with_dithering_strength(25);
-    let (pixels_low, _, _) = DecodeRequest::new(&config_low, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_low, _, _) = decode_rgba_flat(&config_low, &webp_data).expect("decode failed");
 
     let config_high = DecodeConfig::default().with_dithering_strength(100);
-    let (pixels_high, _, _) = DecodeRequest::new(&config_high, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_high, _, _) = decode_rgba_flat(&config_high, &webp_data).expect("decode failed");
 
     // Count total absolute difference vs undithered
     let diff_sum = |a: &[u8], b: &[u8]| -> u64 {
@@ -256,9 +245,7 @@ fn undithered_matches_libwebp() {
 
     // zenwebp with no dithering
     let config = DecodeConfig::default().with_dithering_strength(0);
-    let (zen_pixels, w, h) = DecodeRequest::new(&config, &webp_data)
-        .decode_rgba()
-        .expect("zenwebp decode failed");
+    let (zen_pixels, w, h) = decode_rgba_flat(&config, &webp_data).expect("zenwebp decode failed");
 
     // libwebp with no dithering (default is 0)
     let lib_pixels = decode_with_libwebp(&webp_data, 0);
@@ -304,9 +291,7 @@ fn dithered_output_similar_to_libwebp() {
 
     // zenwebp with dithering=50
     let config = DecodeConfig::default().with_dithering_strength(50);
-    let (zen_pixels, w, h) = DecodeRequest::new(&config, &webp_data)
-        .decode_rgba()
-        .expect("zenwebp decode failed");
+    let (zen_pixels, w, h) = decode_rgba_flat(&config, &webp_data).expect("zenwebp decode failed");
 
     // libwebp with dithering=50
     let lib_pixels = decode_with_libwebp(&webp_data, 50);
@@ -366,9 +351,8 @@ fn dithered_matches_libwebp_gallery_images() {
 
         for strength in [0, 25, 50, 75, 100] {
             let config = DecodeConfig::default().with_dithering_strength(strength);
-            let (zen_pixels, _, _) = DecodeRequest::new(&config, &webp_data)
-                .decode_rgba()
-                .expect("zenwebp decode failed");
+            let (zen_pixels, _, _) =
+                decode_rgba_flat(&config, &webp_data).expect("zenwebp decode failed");
 
             let lib_pixels = decode_with_libwebp(&webp_data, i32::from(strength));
 
@@ -402,8 +386,7 @@ fn dithered_matches_libwebp_across_quality_levels() {
 
         for strength in [0u8, 50, 100] {
             let dc = DecodeConfig::default().with_dithering_strength(strength);
-            let (zen_pixels, _, _) = DecodeRequest::new(&dc, &webp_data)
-                .decode_rgba()
+            let (zen_pixels, _, _) = decode_rgba_flat(&dc, &webp_data)
                 .unwrap_or_else(|e| panic!("zenwebp Q{quality} s{strength} failed: {e}"));
 
             let lib_pixels = decode_with_libwebp(&webp_data, i32::from(strength));
@@ -433,9 +416,7 @@ fn dithered_matches_libwebp_with_segments() {
 
     for strength in [0u8, 50, 100] {
         let dc = DecodeConfig::default().with_dithering_strength(strength);
-        let (zen_pixels, _, _) = DecodeRequest::new(&dc, &webp_data)
-            .decode_rgba()
-            .expect("zenwebp decode failed");
+        let (zen_pixels, _, _) = decode_rgba_flat(&dc, &webp_data).expect("zenwebp decode failed");
 
         let lib_pixels = decode_with_libwebp(&webp_data, i32::from(strength));
 
@@ -462,9 +443,7 @@ fn dithered_matches_libwebp_simple_filter() {
 
     for strength in [0u8, 50, 100] {
         let dc = DecodeConfig::default().with_dithering_strength(strength);
-        let (zen_pixels, _, _) = DecodeRequest::new(&dc, &webp_data)
-            .decode_rgba()
-            .expect("zenwebp decode failed");
+        let (zen_pixels, _, _) = decode_rgba_flat(&dc, &webp_data).expect("zenwebp decode failed");
 
         let lib_pixels = decode_with_libwebp(&webp_data, i32::from(strength));
 
@@ -491,8 +470,7 @@ fn dithered_matches_libwebp_odd_dimensions() {
 
         for strength in [0u8, 50, 100] {
             let dc = DecodeConfig::default().with_dithering_strength(strength);
-            let (zen_pixels, _, _) = DecodeRequest::new(&dc, &webp_data)
-                .decode_rgba()
+            let (zen_pixels, _, _) = decode_rgba_flat(&dc, &webp_data)
                 .unwrap_or_else(|e| panic!("decode {width}x{height} Q{quality} s{strength}: {e}"));
 
             let lib_pixels = decode_with_libwebp(&webp_data, i32::from(strength));
@@ -518,15 +496,12 @@ fn dithering_modifies_chroma_at_high_quality_additional() {
 
     // Decode with dithering enabled (strength=50)
     let config_dithered = DecodeConfig::default().with_dithering_strength(50);
-    let (pixels_dithered, w, h) = DecodeRequest::new(&config_dithered, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_dithered, w, h) =
+        decode_rgba_flat(&config_dithered, &webp_data).expect("decode failed");
 
     // Decode with default (dithering off)
     let config_none = DecodeConfig::default();
-    let (pixels_none, w2, h2) = DecodeRequest::new(&config_none, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_none, w2, h2) = decode_rgba_flat(&config_none, &webp_data).expect("decode failed");
 
     assert_eq!((w, h), (w2, h2));
     assert_eq!(pixels_dithered.len(), pixels_none.len());
@@ -581,13 +556,9 @@ fn dithering_is_deterministic_additional() {
     let webp_data = encode_high_quality_webp();
 
     let config = DecodeConfig::default().with_dithering_strength(50);
-    let (pixels_a, _, _) = DecodeRequest::new(&config, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_a, _, _) = decode_rgba_flat(&config, &webp_data).expect("decode failed");
 
-    let (pixels_b, _, _) = DecodeRequest::new(&config, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_b, _, _) = decode_rgba_flat(&config, &webp_data).expect("decode failed");
 
     assert_eq!(
         pixels_a, pixels_b,
@@ -601,19 +572,13 @@ fn higher_strength_produces_more_dithering_additional() {
     let webp_data = encode_high_quality_webp();
 
     let config_none = DecodeConfig::default().with_dithering_strength(0);
-    let (pixels_none, _, _) = DecodeRequest::new(&config_none, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_none, _, _) = decode_rgba_flat(&config_none, &webp_data).expect("decode failed");
 
     let config_low = DecodeConfig::default().with_dithering_strength(25);
-    let (pixels_low, _, _) = DecodeRequest::new(&config_low, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_low, _, _) = decode_rgba_flat(&config_low, &webp_data).expect("decode failed");
 
     let config_high = DecodeConfig::default().with_dithering_strength(100);
-    let (pixels_high, _, _) = DecodeRequest::new(&config_high, &webp_data)
-        .decode_rgba()
-        .expect("decode failed");
+    let (pixels_high, _, _) = decode_rgba_flat(&config_high, &webp_data).expect("decode failed");
 
     let diff_sum = |a: &[u8], b: &[u8]| -> u64 {
         a.iter()
@@ -646,8 +611,7 @@ fn dithered_matches_libwebp_across_quality_levels_additional() {
 
         for strength in [0u8, 50, 100] {
             let dc = DecodeConfig::default().with_dithering_strength(strength);
-            let (zen_pixels, _, _) = DecodeRequest::new(&dc, &webp_data)
-                .decode_rgba()
+            let (zen_pixels, _, _) = decode_rgba_flat(&dc, &webp_data)
                 .unwrap_or_else(|e| panic!("decode Q{quality} s{strength} failed: {e}"));
 
             let lib_pixels = decode_with_libwebp(&webp_data, i32::from(strength));
@@ -682,8 +646,7 @@ fn dithered_matches_libwebp_odd_dimensions_additional() {
 
         for strength in [0u8, 50, 100] {
             let dc = DecodeConfig::default().with_dithering_strength(strength);
-            let (zen_pixels, _, _) = DecodeRequest::new(&dc, &webp_data)
-                .decode_rgba()
+            let (zen_pixels, _, _) = decode_rgba_flat(&dc, &webp_data)
                 .unwrap_or_else(|e| panic!("decode {width}x{height} Q{quality} s{strength}: {e}"));
 
             let lib_pixels = decode_with_libwebp(&webp_data, i32::from(strength));

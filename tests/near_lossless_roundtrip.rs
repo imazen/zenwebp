@@ -124,9 +124,11 @@ fn encode(img: &Img, method: u8, near_lossless: u8) -> Vec<u8> {
 }
 
 fn decode_rgba(webp: &[u8]) -> (Vec<u8>, u32, u32) {
-    DecodeRequest::new(&DecodeConfig::default(), webp)
+    let buf = DecodeRequest::new(&DecodeConfig::default(), webp)
         .decode_rgba()
-        .expect("decode failed")
+        .expect("decode failed");
+    let (w, h) = (buf.width(), buf.height());
+    (buf.into_vec::<u8>().expect("contiguous U8"), w, h)
 }
 
 /// Per-channel max |decoded − source|, and whether ANY sample changed.

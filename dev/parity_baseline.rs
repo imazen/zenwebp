@@ -368,7 +368,7 @@ fn main() {
                         };
 
                     let zen_dec = match decode_rgb(&zen_bytes) {
-                        Ok((d, _, _)) => d,
+                        Ok(b) => b.into_vec::<u8>().expect("contiguous U8"),
                         Err(_) => {
                             eprintln!("skip zen-decode {} {} q{} m{}", img.corpus, img.name, q, m);
                             cell_skipped += 1;
@@ -377,7 +377,7 @@ fn main() {
                         }
                     };
                     let lib_dec = match decode_rgb(&lib_bytes) {
-                        Ok((d, _, _)) => d,
+                        Ok(b) => b.into_vec::<u8>().expect("contiguous U8"),
                         Err(_) => {
                             eprintln!("skip lib-decode {} {} q{} m{}", img.corpus, img.name, q, m);
                             cell_skipped += 1;

@@ -251,15 +251,19 @@ pub fn run_encode_lossless_roundtrip(input: &[u8]) {
         return;
     };
 
-    let (pixels, ow, oh, layout) = DecodeRequest::new(&DecodeConfig::default(), &webp)
+    let decoded = DecodeRequest::new(&DecodeConfig::default(), &webp)
         .decode()
         .expect("lossless encoder produced an undecodable stream");
+    let (ow, oh) = (decoded.width(), decoded.height());
+    let pixels = decoded
+        .as_contiguous_bytes()
+        .expect("decoded PixelBuf must be contiguous");
     assert_eq!((ow as usize, oh as usize), (w, h), "dimension mismatch");
-    match layout {
-        PixelLayout::Rgba8 => {
-            assert_eq!(pixels, rgba, "lossless roundtrip corrupted pixels");
+    match decoded.format().layout() {
+        zenpixels::SampleLayout::RGBA8 => {
+            assert_eq!(pixels, rgba.as_slice(), "lossless roundtrip corrupted pixels");
         }
-        PixelLayout::Rgb8 => {
+        zenpixels::SampleLayout::RGB8 => {
             // Encoder may drop an all-opaque alpha channel; the oracle is
             // then RGB equality + the source really being opaque.
             assert!(
@@ -267,10 +271,16 @@ pub fn run_encode_lossless_roundtrip(input: &[u8]) {
                 "alpha dropped from a non-opaque image"
             );
             let rgb: Vec<u8> = rgba
-                .as_chunks::<4>().0.iter()
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| [p[0], p[1], p[2]])
                 .collect();
-            assert_eq!(pixels, rgb, "lossless roundtrip corrupted pixels (rgb)");
+            assert_eq!(
+                pixels,
+                rgb.as_slice(),
+                "lossless roundtrip corrupted pixels (rgb)"
+            );
         }
         other => panic!("unexpected decode layout {other:?}"),
     }
@@ -313,22 +323,32 @@ pub fn run_encode_lossy_roundtrip(input: &[u8]) {
         return;
     };
 
-    let (pixels, ow, oh, layout) = DecodeRequest::new(&DecodeConfig::default(), &webp)
+    let decoded = DecodeRequest::new(&DecodeConfig::default(), &webp)
         .decode()
         .expect("lossy encoder produced an undecodable stream");
+    let (ow, oh) = (decoded.width(), decoded.height());
+    let pixels = decoded
+        .as_contiguous_bytes()
+        .expect("decoded PixelBuf must be contiguous");
     assert_eq!((ow as usize, oh as usize), (w, h), "dimension mismatch");
-    match layout {
-        PixelLayout::Rgba8 => {
+    match decoded.format().layout() {
+        zenpixels::SampleLayout::RGBA8 => {
             // alpha_quality defaults to 100 (lossless alpha): decoded alpha
             // must be bit-exact.
-            for (i, (px, src)) in pixels.as_chunks::<4>().0.iter().zip(rgba.as_chunks::<4>().0.iter()).enumerate() {
+            for (i, (px, src)) in pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
                 assert_eq!(
                     px[3], src[3],
                     "alpha_quality=100 alpha mismatch at pixel {i}"
                 );
             }
         }
-        PixelLayout::Rgb8 => {
+        zenpixels::SampleLayout::RGB8 => {
             assert!(
                 rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
                 "alpha dropped from a non-opaque image"

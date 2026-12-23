@@ -79,11 +79,59 @@ impl DecoderContext {
         data: &[u8],
         stop: Option<&dyn enough::Stop>,
     ) -> Result<Frame, At<DecodeError>> {
+        self.decode_to_frame_checked(data, None, None, stop, None)
+    }
+
+    /// Parse the VP8 keyframe header first, validate `expected_dims` and
+    /// padded YUV plane memory against `limits` **before** allocating planes,
+    /// and decode with combined `stop` / `pulse` cancellation.
+    pub(crate) fn decode_to_frame_checked(
+        &mut self,
+        data: &[u8],
+        expected_dims: Option<(u32, u32)>,
+        limits: Option<&super::limits::Limits>,
+        stop: Option<&dyn enough::Stop>,
+        pulse: Option<&dyn how_far::Pulse>,
+    ) -> Result<Frame, At<DecodeError>> {
         let (mut hdr, mut parts) = self
             .parse_header_borrowed(data)
             .at_named("parse VP8 keyframe header")?;
-        self.decode_to_frame_internal(&mut hdr, &mut parts, stop, None)
-            .map_err_at(DecodeError::from)
+        let w = u32::from(self.tables.width);
+        let h = u32::from(self.tables.height);
+        if let Some((exp_w, exp_h)) = expected_dims
+            && (w, h) != (exp_w, exp_h)
+        {
+            return Err(whereat::at!(DecodeError::InvalidParameter(alloc::format!(
+                "VP8 frame dimensions {w}x{h} do not match container dimensions {exp_w}x{exp_h}"
+            ))));
+        }
+        if let Some(lim) = limits {
+            lim.check_dimensions(w, h)?;
+            let mb_w = (w as usize).div_ceil(16);
+            let mb_h = (h as usize).div_ceil(16);
+            let padded_luma = (mb_w * 16).saturating_mul(mb_h * 16);
+            // VP8 frame decoding allocates `mb_h * 8 + 1` chroma rows.
+            let padded_chroma = (mb_w * 8).saturating_mul((mb_h * 8).saturating_add(1));
+            let padded_total = padded_luma.saturating_add(padded_chroma.saturating_mul(2));
+            let tight_total = if (w as usize) != mb_w * 16 {
+                let uv_w = (w as usize).div_ceil(2);
+                let uv_h = (h as usize).div_ceil(2);
+                (w as usize)
+                    .saturating_mul(h as usize)
+                    .saturating_add(uv_w.saturating_mul(uv_h).saturating_mul(2))
+            } else {
+                0
+            };
+            lim.check_memory(padded_total.saturating_add(tight_total))?;
+        }
+        crate::pulse::with_pulse_opt(pulse, stop, |stop, pulse| {
+            let report = pulse.map(|p| p as &dyn how_far::Report);
+            if let Some(p) = pulse {
+                crate::pulse::declare_total(p, u64::from(h));
+            }
+            self.decode_to_frame_internal(&mut hdr, &mut parts, stop, report)
+                .map_err_at(DecodeError::from)
+        })
     }
 
     /// Internal: decode MB rows to full-frame Y/U/V and build a Frame.

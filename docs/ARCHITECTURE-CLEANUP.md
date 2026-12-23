@@ -1,5 +1,8 @@
 # Architecture Cleanup Plan
 
+> **Historical note:** Pre-`#[attune]` cleanup snapshot; SIMD modules have since
+> been migrated to `#[attune]` / `attuned!` in PR #170.
+
 ## Problem: Optimization is hard because the code is scattered
 
 ### 1. Per-platform SIMD files (15 files, ~8000 lines of near-duplicates)

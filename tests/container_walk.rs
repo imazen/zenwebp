@@ -313,10 +313,10 @@ fn trailing_data_after_vp8x_file_is_ignored() {
     ] {
         let mut data = still.clone();
         data.extend(&trailer);
-        let (px, ..) = zenwebp::decoder::decode_rgba(&data)
+        let px = zenwebp::decoder::decode_rgba(&data)
             .unwrap_or_else(|e| panic!("still + {} trailing bytes: {e:?}", trailer.len()));
         assert!(
-            px == want_px,
+            px.as_contiguous_bytes().unwrap() == want_px.as_slice(),
             "still + {} trailing bytes: pixels",
             trailer.len()
         );
@@ -356,9 +356,9 @@ fn chunk_after_riff_end_is_not_read() {
     let mut dec = WebPDecoder::new(&data).unwrap();
     assert_eq!(dec.exif_metadata().unwrap(), None);
     assert_eq!(dec.icc_profile().unwrap(), None);
-    let (px, ..) = zenwebp::decoder::decode_rgba(&data).unwrap();
-    let (want, ..) = zenwebp::decoder::decode_rgba(&data[..riff_len]).unwrap();
-    assert!(px == want);
+    let px = zenwebp::decoder::decode_rgba(&data).unwrap();
+    let want = zenwebp::decoder::decode_rgba(&data[..riff_len]).unwrap();
+    assert!(px.as_contiguous_bytes().unwrap() == want.as_contiguous_bytes().unwrap());
 
     // A RIFF size that ends mid-file: the chunks after it are not counted
     // as frames either.

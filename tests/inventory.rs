@@ -707,11 +707,11 @@ Gap None 182..186 trailing
 #[test]
 fn trailing_data_after_a_vp8x_file_is_ignored() {
     let (data, ..) = everything_still_no_junk();
-    let (want, ..) = zenwebp::decoder::decode_rgba(&data).expect("fixture decodes as built");
+    let want = zenwebp::decoder::decode_rgba(&data).expect("fixture decodes as built");
     let mut data = data;
     data.extend(b"trailing junk, longer than a chunk header");
-    let (got, ..) = zenwebp::decoder::decode_rgba(&data).expect("trailing data is ignored");
-    assert!(got == want);
+    let got = zenwebp::decoder::decode_rgba(&data).expect("trailing data is ignored");
+    assert!(got.as_contiguous_bytes().unwrap() == want.as_contiguous_bytes().unwrap());
     let inv = inventory_of(&data);
     let last = inv.get(inv.children(None).pop().unwrap()).unwrap();
     assert_eq!(last.disposition(), Disposition::Trailing);

@@ -26,15 +26,6 @@ pub enum MuxError {
         height: u32,
     },
 
-    /// A frame index is out of bounds.
-    #[error("Frame {index} out of bounds (total: {total})")]
-    FrameOutOfBounds {
-        /// The requested frame index.
-        index: u32,
-        /// The total number of frames.
-        total: u32,
-    },
-
     /// An error occurred during encoding.
     #[error("Encoding error: {0}")]
     EncodeError(#[from] EncodeError),
@@ -117,9 +108,7 @@ impl zencodec::errors::CategorizedError for MuxError {
             | MuxError::OddFrameOffset { .. }
             | MuxError::FrameOutsideCanvas { .. }
             | MuxError::FrameDurationTooLarge { .. }
-            | MuxError::NonmonotonicTimestamp { .. }
-            // Caller asked for a frame index past the end of the sequence.
-            | MuxError::FrameOutOfBounds { .. } => C::Request(RE::Invalid(IK::Parameters)),
+            | MuxError::NonmonotonicTimestamp { .. } => C::Request(RE::Invalid(IK::Parameters)),
 
             // API-protocol violation: assembly requested before any frame added.
             MuxError::NoFrames => C::Request(RE::Invalid(IK::State)),
@@ -177,8 +166,8 @@ mod mux_category_tests {
             C::Request(RE::Invalid(IK::Parameters))
         );
         assert_eq!(
-            MuxError::FrameOutOfBounds { index: 9, total: 2 }.category(),
-            C::Request(RE::Invalid(IK::Parameters))
+            MuxError::NoFrames.category(),
+            C::Request(RE::Invalid(IK::State))
         );
         assert_eq!(
             MuxError::FrameDurationTooLarge {

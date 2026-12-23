@@ -834,19 +834,18 @@ where
         Option<SpatialMapRequest<'_>>,
     ) -> EncodeResult<MeasuredScore>,
 {
-    let dec_cfg = DecodeConfig::default().limits(Limits::none());
-    let req = DecodeRequest::new(&dec_cfg, webp).stop(stop);
-    if has_alpha {
-        req.decode_rgba_into(decode_buf).map_err(map_decode_error)?;
-    } else {
-        req.decode_rgb_into(decode_buf).map_err(map_decode_error)?;
-    }
-
     let format = if has_alpha {
         &formats::RGBA8_SRGB
     } else {
         &formats::RGB8_SRGB
     };
+    let mut dst = zenpixels::PixelViewMut::from_bytes(decode_buf, width, height, format)
+        .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+    let dec_cfg = DecodeConfig::default().limits(Limits::none());
+    DecodeRequest::new(&dec_cfg, webp)
+        .stop(stop)
+        .decode_into(&mut dst)
+        .map_err(map_decode_error)?;
     let view = PixelView::from_bytes(decode_buf, width, height, format)
         .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
     let candidate = FrameView::from(view);
@@ -1027,18 +1026,18 @@ fn decode_and_score_veto(
     veto_fn: VetoScorer<'_>,
 ) -> EncodeResult<(f64, Direction)> {
     stop.check().map_err(|e| at!(EncodeError::from(e)))?;
-    let dec_cfg = DecodeConfig::default().limits(Limits::none());
-    let req = DecodeRequest::new(&dec_cfg, webp).stop(stop);
-    if has_alpha {
-        req.decode_rgba_into(decode_buf).map_err(map_decode_error)?;
-    } else {
-        req.decode_rgb_into(decode_buf).map_err(map_decode_error)?;
-    }
     let fmt = if has_alpha {
         &formats::RGBA8_SRGB
     } else {
         &formats::RGB8_SRGB
     };
+    let mut dst = zenpixels::PixelViewMut::from_bytes(decode_buf, width, height, fmt)
+        .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+    let dec_cfg = DecodeConfig::default().limits(Limits::none());
+    DecodeRequest::new(&dec_cfg, webp)
+        .stop(stop)
+        .decode_into(&mut dst)
+        .map_err(map_decode_error)?;
     let view = PixelView::from_bytes(decode_buf, width, height, fmt)
         .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
     let frame = FrameView::from(view);
