@@ -363,17 +363,17 @@ fn reverse_bits_16(num_bits: u32, bits: u32) -> u32 {
 
 /// #38 BITDBG: which nested VP8L image the next TREE stores belong to
 /// (pairs with libwebp's `g_lbit_img`). Indexes [`ZBIT_IMG_NAMES`].
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 pub(crate) static ZBIT_IMG: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 pub(crate) const ZBIT_IMG_NAMES: [&str; 5] =
     ["main", "palette", "entropy", "predictor", "crosscolor"];
 
 /// Write a Huffman tree to the bitstream.
 pub fn write_huffman_tree(w: &mut BitWriter, lengths: &[u8]) {
     // #38 bit-level parity trace marker (pairs with LBIT TREE in libwebp).
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     if std::env::var("BITDBG").is_ok() {
         use core::fmt::Write as _;
         let mut line = alloc::string::String::new();

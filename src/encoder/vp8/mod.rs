@@ -337,7 +337,7 @@ struct MacroblockInfo {
 }
 
 /// Space-joined level list for the LEVFINAL debug dump (#38).
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 fn fmt_levels(levels: &[i16; 16]) -> alloc::string::String {
     use core::fmt::Write as _;
     let mut s = alloc::string::String::new();
@@ -787,7 +787,7 @@ impl<'a> Vp8Encoder<'a> {
         // Full stats+proba dump per finalize, format-matched to the
         // instrumented libwebp's REFRESHDBG2 block in `FinalizeTokenProbas`
         // (libwebp--zen38trace) so the two can be diffed line-by-line. (#38)
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if std::env::var("REFRESHDBG2").is_ok() {
             use core::fmt::Write as _;
             for t in 0..4 {
@@ -975,7 +975,7 @@ impl<'a> Vp8Encoder<'a> {
         let mut max_level = 0i32;
         for s in 0..MAX_SEGMENTS {
             let max_edge = self.max_edge_per_segment[s];
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if std::env::var("FSDBG").is_ok() {
                 eprintln!(
                     "ZENADJ seg{s} max_edge={max_edge} y2q1={} fstrength_before={}",
@@ -1370,7 +1370,7 @@ impl<'a> Vp8Encoder<'a> {
         // ZYUVDUMP=<path>: dump the tight Y/U/V region of the encoder input
         // planes (mb-aligned strides trimmed) for input-conversion parity
         // diffing against libwebp's `dump_encoder_yuv` (#38 SharpYUV).
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if let Ok(path) = std::env::var("ZYUVDUMP") {
             let w = usize::from(width);
             let h = usize::from(height);
@@ -2203,7 +2203,7 @@ impl<'a> Vp8Encoder<'a> {
             row_state.refresh_countdown -= 1;
             if row_state.refresh_countdown < 0 {
                 let _changed = self.compute_updated_probabilities();
-                #[cfg(feature = "mode_debug")]
+                #[cfg(feature = "__mode_debug")]
                 if std::env::var("REFRESHDBG").is_ok() {
                     let s = self.proba_stats.stats[3][1][2];
                     let split = |v: u32| (v & 0xffff, (v >> 16) & 0xffff); // (nb, total)
@@ -2394,7 +2394,7 @@ impl<'a> Vp8Encoder<'a> {
             // the end of PickBestIntra16, before the skip decision, so a
             // finally-skipped MB still feeds max_edge (see the non-trellis
             // branch below for the same ordering).
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if std::env::var("SMDBG").is_ok() {
                 eprintln!(
                     "ZENSM mb({mbx},{mby}) seg={mb_segment_id} blocky={} cand_d={} min_disto={} y2_124={},{},{}",
@@ -2424,7 +2424,7 @@ impl<'a> Vp8Encoder<'a> {
             // Final recorded levels for one MB, format-matched to the
             // LEVFINAL dump in the instrumented libwebp's VP8Decimate
             // (libwebp--zen38trace). TARGX/TARGY select the MB. (#38)
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             if std::env::var("LEVFINAL").is_ok()
                 && std::env::var("TARGX").is_ok_and(|v| v == mbx.to_string())
                 && std::env::var("TARGY").is_ok_and(|v| v == mby.to_string())

@@ -64,9 +64,9 @@ jobs:
       - name: Run tests (no_std)
         run: cargo test --no-default-features
       - name: Test (--features imgref)
-        run: cargo test --features imgref
-      - name: Test (--features mode_debug)
-        run: cargo test --features mode_debug
+        run: cargo test --features imgref --lib
+      - name: Test (--features __mode_debug)
+        run: cargo test --features __mode_debug --lib
       # `tests/libwebp_byte_parity.rs` is the gate behind the bit-exact-libwebp
       # encode claim (#38). It needs `__expert` for `with_cost_model`, so
       # without this step it would never run in CI and a parity regression
@@ -230,14 +230,14 @@ jobs:
             os: windows-11-arm
     # IMPORTANT: do NOT set RUSTFLAGS=-Ctarget-cpu=native here — that bakes
     # SIMD features in at compile time and defeats runtime token disabling,
-    # which is the entire point of this test. The `testable_dispatch` feature
+    # which is the entire point of this test. The `__testable_dispatch` feature
     # makes any compile-time-guaranteed token panic the test loudly.
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run SIMD tier parity tests
-        run: cargo test --release --test simd_tier_parity --features testable_dispatch -- --nocapture --test-threads=1
+        run: cargo test --release --test simd_tier_parity --features __testable_dispatch -- --nocapture --test-threads=1
 
   simd-tier-parity-avx512:
     if: github.repository_owner == 'imazen'
@@ -250,7 +250,7 @@ jobs:
       - name: Run SIMD tier parity tests with AVX-512 dispatch enabled
         # If the runner CPU doesn't expose AVX-512, archmage skips those
         # permutations with a stderr warning — it does NOT silently pass.
-        run: cargo test --release --test simd_tier_parity --features "avx512,testable_dispatch" -- --nocapture --test-threads=1
+        run: cargo test --release --test simd_tier_parity --features "avx512,__testable_dispatch" -- --nocapture --test-threads=1
 
   clippy:
     if: github.repository_owner == 'imazen'

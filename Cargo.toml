@@ -124,8 +124,6 @@ zensim-regress = "0.3.0"
 # Optional structural walker; baseline metadata is always available.
 inventory = []
 default = ["std", "fast-yuv", "pixel-types"]
-# Dev-only: exposes internal SIMD kernels for per-tier benchmarking. Not API.
-_dev = []
 # Enable std library. Required only for Encoder.encode_to_writer().
 # Without std, use slice-based decoder and Vec-based encoder APIs.
 std = ["thiserror/std", "whereat/std", "byteorder-lite/std", "linear-srgb/std"]
@@ -140,18 +138,16 @@ avx512 = ["archmage/avx512", "linear-srgb/avx512"]
 # Used in CI to ensure full tier coverage. Do NOT combine with
 # `-Ctarget-cpu=native` — that bakes features in at compile time and
 # defeats runtime disabling, which is exactly what this feature catches.
-testable_dispatch = []
-# --- Internal features (not for public use, underscore prefix = private) ---
+__testable_dispatch = []
+# --- Internal features (not for public use, `__` prefix = private) ---
+# Internal SIMD kernel benches and profiling examples (needs std).
+__dev = ["std"]
 # Nightly-only: enables #[bench] micro-benchmarks. Requires `cargo +nightly test`.
-_benchmarks = []
+__benchmarks = []
 # Run corpus-based integration tests (requires codec-corpus data).
-_corpus_tests = []
+__corpus_tests = []
 # Debug mode selection for encoder (set MB_DEBUG=x,y env var to debug specific macroblock).
-mode_debug = ["std"]
-# Profiling examples (`png`/`webp` come from dev-dependencies).
-_profiling = ["std"]
-# WASM profiling - minimal deps for wasm32 benchmarking.
-_wasm_profiling = ["std"]
+__mode_debug = ["std"]
 # Deprecated no-op: YUV conversion now always uses built-in SIMD.
 # Kept for backwards compatibility so existing Cargo.toml entries
 # with `features = ["fast-yuv"]` don't break.
@@ -206,12 +202,12 @@ required-features = ["__expert"]
 [[example]]
 name = "callgrind_encode"
 path = "dev/callgrind_encode.rs"
-required-features = ["_profiling"]
+required-features = ["__dev"]
 
 [[example]]
 name = "callgrind_libwebp"
 path = "dev/callgrind_libwebp.rs"
-required-features = ["_profiling"]
+required-features = ["__dev"]
 
 [[example]]
 name = "output_hash"
@@ -221,7 +217,7 @@ required-features = ["__expert"]
 [[example]]
 name = "issue71_probe"
 path = "dev/issue71_probe.rs"
-required-features = ["mode_debug"]
+required-features = ["__mode_debug"]
 
 [[example]]
 name = "corpus_test"
@@ -348,32 +344,32 @@ required-features = ["std"]
 [[example]]
 name = "arm_profile"
 path = "dev/arm_profile.rs"
-required-features = ["_profiling"]
+required-features = ["__dev"]
 
 [[example]]
 name = "zenwebp-encode"
 path = "dev/zenwebp_encode.rs"
-required-features = ["_profiling"]
+required-features = ["__dev"]
 
 [[example]]
 name = "profile_encode"
 path = "benches/profile_encode.rs"
-required-features = ["_profiling"]
+required-features = ["__dev"]
 
 [[example]]
 name = "profile_libwebp"
 path = "benches/profile_libwebp.rs"
-required-features = ["_profiling"]
+required-features = ["__dev"]
 
 [[example]]
 name = "profile_decode"
 path = "benches/profile_decode.rs"
-required-features = ["_profiling"]
+required-features = ["__dev"]
 
 [[example]]
 name = "profile_wasm"
 path = "benches/profile_wasm.rs"
-required-features = ["_wasm_profiling"]
+required-features = ["__dev"]
 
 [lints.rust]
 # archmage::autoversion(cfg(simd)) uses "simd" as an archmage config name, not a Cargo feature
@@ -423,20 +419,22 @@ harness = false
 [[bench]]
 name = "predictor_coalesce"
 harness = false
-required-features = ["_benchmarks"]
+required-features = ["__benchmarks"]
 
-# Codec code is unusably slow in debug mode (10-50x). Always optimize,
-# even for `cargo test`. This matches libwebp which is always -O2.
+# Codec code is unusably slow without -O3 (especially on macOS arm64 CI).
+# Keep debug assertions on so invariants still fire in tests.
 [profile.dev]
-opt-level = 2
+opt-level = 3
+debug-assertions = true
 
 [profile.test]
-opt-level = 2
+opt-level = 3
+debug-assertions = true
 
 [[bench]]
 name = "kernel_tiers"
 harness = false
-required-features = ["_dev"]
+required-features = ["__dev"]
 
 # Wide-corpus decoder parity sweep vs libwebp (rgba/rgb/nofancy/yuv/anim,
 # tolerance 0) over existing .webp files plus libwebp- and zenwebp-encoded

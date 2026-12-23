@@ -838,7 +838,7 @@ mod tests {
 }
 
 /// Micro-benchmark comparing ArithmeticDecoder vs ActivePartitionReader
-#[cfg(all(test, feature = "_benchmarks"))]
+#[cfg(all(test, feature = "__benchmarks"))]
 mod benchmarks {
     use super::*;
     use crate::decoder::arithmetic::ArithmeticDecoder;

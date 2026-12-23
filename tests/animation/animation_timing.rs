@@ -104,7 +104,7 @@ fn cumulative_timestamp_overflow_rejects_before_acceptance() {
     assert!(decoder.render_next_frame_owned(None).unwrap().is_none());
 }
 
-#[path = "support/icc.rs"]
+#[path = "../support/icc.rs"]
 mod icc;
 
 // Native timing, metadata and admission cases from PR105.

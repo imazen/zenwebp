@@ -19,9 +19,9 @@ mod meta_huffman;
 mod near_lossless;
 /// Public under `_dev` so `benches/kernel_tiers.rs` can measure the VP8L
 /// transforms per-tier. Not public API, not semver-covered.
-#[cfg(feature = "_dev")]
+#[cfg(feature = "__dev")]
 pub mod transforms;
-#[cfg(not(feature = "_dev"))]
+#[cfg(not(feature = "__dev"))]
 mod transforms;
 mod types;
 

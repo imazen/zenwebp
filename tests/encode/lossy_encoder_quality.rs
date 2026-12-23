@@ -15,9 +15,8 @@
 //! The encoder implements RD-based mode selection with VP8Matrix biased
 //! quantization and skip detection for zero macroblocks.
 
+use crate::ssim2_metric;
 use dssim_core::Dssim;
-#[path = "support/ssim2.rs"]
-mod ssim2_metric;
 use imgref::ImgVec;
 use rgb::RGBA;
 use zenwebp::{EncodeRequest, EncoderConfig, PixelLayout};
@@ -880,7 +879,7 @@ fn auto_detects_icon() {
 // Corpus tests (behind _corpus_tests feature flag)
 // ============================================================================
 
-#[cfg(feature = "_corpus_tests")]
+#[cfg(feature = "__corpus_tests")]
 mod corpus_tests {
     #[allow(unused_imports)]
     use super::*;

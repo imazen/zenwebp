@@ -1120,7 +1120,7 @@ fn expand_bundled_flat(
 // =============================================================================
 
 /// Dev-only per-kernel access for `benches/kernel_tiers.rs`. NOT public API.
-#[cfg(feature = "_dev")]
+#[cfg(feature = "__dev")]
 #[doc(hidden)]
 pub mod __bench_kernels {
     /// Inverse subtract-green transform (decode side), dispatched.

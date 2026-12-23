@@ -5,8 +5,7 @@
 //!
 //! Run with: cargo test --release clic_benchmark -- --nocapture --ignored
 
-#[path = "support/ssim2.rs"]
-mod ssim2_metric;
+use crate::ssim2_metric;
 use std::fs;
 use std::path::Path;
 use std::time::Instant;

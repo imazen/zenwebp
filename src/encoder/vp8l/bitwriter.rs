@@ -49,7 +49,7 @@ impl BitWriter {
 
         // #38 bit-level parity trace, diffable against the instrumented
         // libwebp's LBIT dump (BITDBG in bit_writer_utils.h).
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if n_bits > 0 && std::env::var("BITDBG").is_ok() {
             std::eprintln!("ZBIT {n_bits} {value}");
         }

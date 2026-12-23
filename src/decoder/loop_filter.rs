@@ -316,7 +316,7 @@ pub(crate) fn macroblock_filter_horizontal(
     }
 }
 
-#[cfg(all(test, feature = "_benchmarks"))]
+#[cfg(all(test, feature = "__benchmarks"))]
 mod benches {
     use super::*;
     use test::{Bencher, black_box};

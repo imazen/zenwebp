@@ -259,7 +259,7 @@ fn incremental_calls_keep_retained_cancellation_with_optional_control() {
     use zencodec::decode::StepError;
     use zencodec_io::{CollectSink, DriveError, drive_from_slice};
 
-    let data = include_bytes!("images/regression/tiny.webp");
+    let data = include_bytes!("../images/regression/tiny.webp");
     for reports in [false, true] {
         for (job_on, call_on, reason) in CASES {
             let job = Switch::new(StopReason::TimedOut, reports);

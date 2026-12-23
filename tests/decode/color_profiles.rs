@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-#[path = "support/icc.rs"]
+#[path = "../support/icc.rs"]
 mod icc;
 
 use zencodec::Metadata;

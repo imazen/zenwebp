@@ -307,9 +307,9 @@ const NUM_TRANSFORM_TYPES: usize = 4;
 /// Decodes lossless WebP images (VP8L).
 pub(crate) struct LosslessDecoder<'a> {
     bit_reader: BitReader<'a>,
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     tf_dump: Vec<TransformDump>,
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     main_dump: MainImageDump,
     transforms: [Option<TransformType>; NUM_TRANSFORM_TYPES],
     transform_order: Vec<u8>,
@@ -325,9 +325,9 @@ impl<'a> LosslessDecoder<'a> {
     pub(crate) fn new(data: &'a [u8]) -> Self {
         Self {
             bit_reader: BitReader::new(data),
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             tf_dump: Vec::new(),
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             main_dump: MainImageDump::default(),
             transforms: [None, None, None, None],
             transform_order: Vec::new(),
@@ -467,7 +467,7 @@ impl<'a> LosslessDecoder<'a> {
     }
 
     /// Diagnostic (`mode_debug`): parse header + transforms + main image token stats.
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     pub(crate) fn debug_transforms(
         data: &'a [u8],
         width: u32,
@@ -558,7 +558,7 @@ impl<'a> LosslessDecoder<'a> {
             Some(bits) => Some(ColorCache::new(bits)?),
             None => None,
         };
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if is_argb_img {
             self.main_dump.cache_bits = color_cache_bits;
         }
@@ -566,7 +566,7 @@ impl<'a> LosslessDecoder<'a> {
         let huffman_info = self
             .read_huffman_codes(is_argb_img, xsize, ysize, color_cache)
             .at_named("read VP8L Huffman tables")?;
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if is_argb_img {
             self.main_dump.pixel_data_start = self.bit_reader.bits_consumed();
         }
@@ -590,7 +590,7 @@ impl<'a> LosslessDecoder<'a> {
             }
 
             self.transform_order.push(transform_type_val);
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             let bits_before = self.bit_reader.bits_consumed();
 
             let transform_type = match transform_type_val {
@@ -655,7 +655,7 @@ impl<'a> LosslessDecoder<'a> {
                 _ => unreachable!(),
             };
 
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             self.tf_dump.push(TransformDump {
                 kind: transform_type_val,
                 size_bits: match &transform_type {
@@ -703,9 +703,9 @@ impl<'a> LosslessDecoder<'a> {
         let mut huffman_xsize = 1;
         let mut entropy_image = Vec::new();
 
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         let meta_start = self.bit_reader.bits_consumed();
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if read_meta {
             self.main_dump.num_groups = 1;
             self.main_dump.histo_bits = 0;
@@ -730,7 +730,7 @@ impl<'a> LosslessDecoder<'a> {
                 }
                 *dst = meta_huff_code;
             }
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             {
                 self.main_dump.histo_bits = huffman_bits;
                 self.main_dump.num_groups = num_huff_groups;
@@ -1420,7 +1420,7 @@ impl RowProcessor<'_, '_> {
     }
 }
 
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 fn argb_slice_to_rgba_bytes(src: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() * 4);
     for &px in src {
@@ -1533,7 +1533,7 @@ fn decode_non_literal_fast(
     if code < len_code_limit {
         let length_symbol = code - 256;
         let length = LosslessDecoder::get_copy_distance_unchecked(bit_reader, length_symbol);
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         {
             token_stats::COPIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             token_stats::COPIED_PIXELS
@@ -1568,7 +1568,7 @@ fn decode_non_literal_fast(
     } else if code < color_cache_limit
         && let Some(cc) = color_cache.as_mut()
     {
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         token_stats::CACHE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let key = usize::from(code - len_code_limit);
         let px = cc.lookup_u32(key);
@@ -1619,7 +1619,7 @@ fn decode_segment_packed<const HAS_CACHE: bool>(
             if HAS_CACHE {
                 color_cache.as_mut().unwrap().insert_u32(entry_val);
             }
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             token_stats::LITERALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             index += 1;
         } else {
@@ -1686,7 +1686,7 @@ fn decode_segment_trivial_lit<const HAS_CACHE: bool>(
         fill_local_bits(data, &mut pos, &mut buf, &mut nbits);
         let code = read_table_bits(g_pri, g_sec, &mut buf, &mut nbits);
         if code < 256 {
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             token_stats::LITERALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let px = literal_arb | (u32::from(code) << 8);
             pixels[index] = px;
@@ -1762,7 +1762,7 @@ fn decode_segment_const_alpha_rgb_body<const HAS_CACHE: bool>(
         fill_local_bits(data, &mut pos, &mut buf, &mut nbits);
         let code = read_table_bits(g_pri, g_sec, &mut buf, &mut nbits);
         if code < 256 {
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             token_stats::LITERALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let r = read_table_bits(r_pri, r_sec, &mut buf, &mut nbits);
             let b = read_table_bits(b_pri, b_sec, &mut buf, &mut nbits);
@@ -1918,7 +1918,7 @@ fn decode_segment_general<const HAS_CACHE: bool>(
         fill_local_bits(data, &mut pos, &mut buf, &mut nbits);
         let code = tree[GREEN].read_symbol_bits(&mut buf, &mut nbits);
         if code < 256 {
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             token_stats::LITERALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let px = if meta.is_trivial_literal {
                 meta.literal_arb | (u32::from(code) << 8)
@@ -1994,7 +1994,7 @@ fn decode_one_checked(
             if let Some(cc) = color_cache.as_mut() {
                 cc.insert_u32(entry_val);
             }
-            #[cfg(feature = "mode_debug")]
+            #[cfg(feature = "__mode_debug")]
             token_stats::LITERALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return Ok(index + 1);
         }
@@ -2005,7 +2005,7 @@ fn decode_one_checked(
     };
 
     if code < 256 {
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         token_stats::LITERALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let px = if meta.is_trivial_literal {
             meta.literal_arb | (u32::from(code) << 8)
@@ -2026,7 +2026,7 @@ fn decode_one_checked(
     } else if code < len_code_limit {
         let length_symbol = code - 256;
         let length = LosslessDecoder::get_copy_distance_checked(br, length_symbol)?;
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         {
             token_stats::COPIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             token_stats::COPIED_PIXELS
@@ -2054,7 +2054,7 @@ fn decode_one_checked(
     } else if code < color_cache_limit
         && let Some(cc) = color_cache.as_mut()
     {
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         token_stats::CACHE_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let key = usize::from(code - len_code_limit);
         let px = cc.lookup_u32(key);
@@ -2255,7 +2255,7 @@ pub(crate) struct BitReader<'a> {
     pub(crate) nbits: u8,
 }
 
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 pub(crate) mod token_stats {
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     pub static LITERALS: AtomicU64 = AtomicU64::new(0);
@@ -2277,7 +2277,7 @@ pub(crate) mod token_stats {
     }
 }
 
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MainImageDump {
     pub cache_bits: Option<u8>,
@@ -2288,7 +2288,7 @@ pub(crate) struct MainImageDump {
     pub tokens: [u64; 4],
 }
 
-#[cfg(feature = "mode_debug")]
+#[cfg(feature = "__mode_debug")]
 #[derive(Debug, Clone)]
 pub(crate) struct TransformDump {
     pub kind: u8,
@@ -2298,7 +2298,7 @@ pub(crate) struct TransformDump {
 }
 
 impl<'a> BitReader<'a> {
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     pub(crate) fn bits_consumed(&self) -> u64 {
         (self.pos as u64) * 8 - u64::from(self.nbits)
     }

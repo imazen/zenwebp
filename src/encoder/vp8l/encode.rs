@@ -72,7 +72,7 @@ pub(crate) fn encode_vp8l_with_alloc(
 
     // #38 BITDBG: stream boundary marker (pairs with LBIT STREAM) so
     // per-trial TREE stores can be tallied per VP8L stream.
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     if std::env::var("BITDBG").is_ok() {
         std::eprintln!("ZBIT STREAM w={width} h={height}");
     }
@@ -160,7 +160,7 @@ pub(crate) fn encode_vp8l_argb_with_progress(
         ))));
     }
 
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     if std::env::var("BITDBG").is_ok() {
         std::eprintln!("ZBIT STREAM w={width} h={height}");
     }
@@ -849,7 +849,7 @@ pub(crate) fn encode_argb(
         );
         // #38 alpha-parity diagnostics, format-comparable to the VP8LDBG dump
         // in the instrumented libwebp tree (EncoderAnalyze).
-        #[cfg(feature = "mode_debug")]
+        #[cfg(feature = "__mode_debug")]
         if std::env::var("ZVP8LDBG").is_ok() {
             std::eprintln!(
                 "ZVP8LDBG analyze {width}x{height} q={} m={} palette_size={palette_size_est} use_palette={} histo_bits={histo_bits_est} transform_bits={transform_bits_clamped} mode={:?} rb_zero={} n_configs={}",
@@ -1491,7 +1491,7 @@ fn encode_image_data(
     let stop = stop.may_stop().then_some(stop);
     // #38 REFDBG: dump the final backward-ref stream (pairs with LREF in
     // libwebp's StoreImageToBitMask) for bit-level LZ77 comparison.
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     if std::env::var("REFDBG").is_ok() {
         std::eprintln!("ZREF IMG w={enc_width}");
         for token in refs.iter() {
@@ -2121,7 +2121,7 @@ fn can_use_palette(argb: &[u32]) -> bool {
 /// mode_debug. 0=main 1=palette 2=entropy 3=predictor 4=crosscolor.
 #[inline]
 fn zbit_img(_idx: usize) {
-    #[cfg(feature = "mode_debug")]
+    #[cfg(feature = "__mode_debug")]
     crate::encoder::vp8l::huffman::ZBIT_IMG.store(_idx, core::sync::atomic::Ordering::Relaxed);
 }
 

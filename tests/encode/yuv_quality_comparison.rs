@@ -8,8 +8,7 @@
 //!
 //! Measures: PSNR, SSIMULACRA2, file size, and per-pixel YUV plane differences.
 
-#[path = "support/ssim2.rs"]
-mod ssim2_metric;
+use crate::ssim2_metric;
 use std::time::Instant;
 
 /// Generate a photographic-style test image with gradients, texture, and color variety.
