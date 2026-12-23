@@ -23,6 +23,7 @@ macro_rules! swizzles {
 swizzles!(
     (buf: &mut [u8]);
     fill_alpha_bgra,
+    rgb_to_bgr_inplace,
     rgba_to_argb_inplace,
     rgba_to_bgra_inplace,
 );
@@ -35,7 +36,6 @@ swizzles!(
     gray_to_rgba,
     rgb_to_bgra,
     rgb_to_rgba,
-    rgba_to_bgr,
     rgba_to_bgra,
     rgba_to_rgb,
 );
@@ -50,6 +50,7 @@ swizzles!(
     bgra_to_rgba_strided,
     gray_alpha_to_bgra_strided,
     gray_to_bgra_strided,
+    rgb_to_argb_strided,
     rgb_to_bgra_strided,
     rgb_to_rgba_strided,
     rgba_to_argb_strided,

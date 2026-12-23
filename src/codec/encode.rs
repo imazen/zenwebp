@@ -1381,12 +1381,16 @@ pub(crate) fn pixels_to_webp_input_with_controls<'a>(
     let w = pixels.width();
     let h = pixels.height();
 
-    if let Some(stop) = stop {
-        stop.check().map_err(|r| at!(EncodeError::from(r)))?;
-    }
-    if let Some(pulse) = pulse {
-        pulse.check().map_err(|r| at!(EncodeError::from(r)))?;
-    }
+    let check_cancel = || -> Result<(), At<EncodeError>> {
+        if let Some(stop) = stop {
+            stop.check().map_err(|r| at!(EncodeError::from(r)))?;
+        }
+        if let Some(pulse) = pulse {
+            pulse.check().map_err(|r| at!(EncodeError::from(r)))?;
+        }
+        Ok(())
+    };
+    check_cancel()?;
 
     if !supports_still_input(desc) {
         return Err(at!(EncodeError::from(UnsupportedOperation::PixelFormat)));
@@ -1419,12 +1423,7 @@ pub(crate) fn pixels_to_webp_input_with_controls<'a>(
                 ))
             })?;
         for (y, src_row) in pixels.rows().enumerate() {
-            if let Some(stop) = stop {
-                stop.check().map_err(|r| at!(EncodeError::from(r)))?;
-            }
-            if let Some(pulse) = pulse {
-                pulse.check().map_err(|r| at!(EncodeError::from(r)))?;
-            }
+            check_cancel()?;
             flat[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
         }
         return Ok(EncodedPixels {
@@ -1467,12 +1466,7 @@ pub(crate) fn pixels_to_webp_input_with_controls<'a>(
             ))
         })?;
     for y in 0..hh {
-        if let Some(stop) = stop {
-            stop.check().map_err(|r| at!(EncodeError::from(r)))?;
-        }
-        if let Some(pulse) = pulse {
-            pulse.check().map_err(|r| at!(EncodeError::from(r)))?;
-        }
+        check_cancel()?;
         let floats = as_f32_slice(pixels.row(y as u32));
         let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
         if is_rgba {

@@ -526,118 +526,18 @@ impl<'a> DecodeRequest<'a> {
     ///
     /// For flat raw byte tuples `(Vec<u8>, u32, u32)`, use [`crate::oneshot`].
     pub fn decode(self) -> DecodeResult<zenpixels::PixelBuf> {
-        let options = self.config.to_options();
-        let limits = &self.config.limits;
-        let mut decoder = WebPDecoder::new_with_options_and_limits(
+        self.decode_format_buf(None, false)
+    }
+
+    // Pass controls and limits to the constructor so they cover the header walk.
+    fn open(&self) -> DecodeResult<WebPDecoder<'a>> {
+        WebPDecoder::new_with_options_and_limits(
             self.data,
-            options,
-            limits.clone(),
+            self.config.to_options(),
+            self.config.limits.clone(),
             self.stop,
             self.pulse,
-        )?;
-        let (w, h) = decoder.dimensions();
-        let has_alpha = decoder.has_alpha();
-        let output_size = decoder
-            .output_buffer_size()
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        let layout = if has_alpha {
-            zenpixels::SampleLayout::RGBA8
-        } else {
-            zenpixels::SampleLayout::RGB8
-        };
-        // Validate memory budget and ICC color profile *before* allocating or
-        // decoding pixels — single container walk, no second demuxer.
-        limits.check_memory(output_size)?;
-        let (mut spec, origin, orientation) =
-            decoder.decoded_color_and_orientation(layout, false, output_size)?;
-
-        // On static VP8L streams whose header clears `alpha_is_used`, decode into
-        // RGBA (`4 B/px`, strictly budgeted) and check the actual alpha bytes
-        // before stripping so real transparency is never silently dropped — and a
-        // tight cap between 3 and 4 B/px returns `MemoryLimitExceeded` instead of
-        // changing output transparency. When all pixels are opaque, compact
-        // `RGBA -> RGB` **in place** (no second full-frame allocation).
-        let pixels = if decoder.is_static_lossless() && !has_alpha {
-            let rgba_bytes = (w as usize)
-                .checked_mul(h as usize)
-                .and_then(|n| n.checked_mul(4))
-                .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-            let icc_len = decoder
-                .chunks
-                .get(&WebPRiffChunk::ICCP)
-                .map_or(0, |r| (r.end - r.start) as usize);
-            let live_bytes = rgba_bytes.saturating_add(icc_len);
-            limits.check_memory(live_bytes)?;
-            let mut rgba = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, rgba_bytes)
-                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            decoder
-                .read_lossless_into(&mut rgba, (w as usize) * 4, emit_rgba_rows)
-                .at()?;
-            let mut any_transparent = false;
-            for (y, row) in rgba.chunks_exact((w as usize) * 4).enumerate() {
-                if y % 64 == 0 {
-                    if let Some(stop) = self.stop {
-                        stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
-                    if let Some(pulse) = self.pulse {
-                        pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
-                }
-                if row.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
-                    any_transparent = true;
-                    break;
-                }
-            }
-            if any_transparent {
-                // Swap layout to RGBA8 while reusing the already-allocated ICC `Arc<[u8]>`.
-                let color = spec
-                    .color()
-                    .clone()
-                    .with_alpha(zenpixels::AlphaMode::Straight);
-                spec = zenpixels::PixelFormat::new(zenpixels::SampleLayout::RGBA8, color).map_err(
-                    |e| {
-                        e.at()
-                            .at_crate(crate::at_crate_info())
-                            .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
-                    },
-                )?;
-                rgba
-            } else {
-                // Compact RGBA -> RGB strictly in place (peak stays 4 B/px, never 7 B/px).
-                let px_count = (w as usize) * (h as usize);
-                for i in 0..px_count {
-                    if i & 0xFFFF == 0 {
-                        if let Some(stop) = self.stop {
-                            stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                        }
-                        if let Some(pulse) = self.pulse {
-                            pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                        }
-                    }
-                    let src = i * 4;
-                    let dst = i * 3;
-                    rgba[dst] = rgba[src];
-                    rgba[dst + 1] = rgba[src + 1];
-                    rgba[dst + 2] = rgba[src + 2];
-                }
-                rgba.truncate(output_size);
-                rgba
-            }
-        } else {
-            let mut out = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
-                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            decoder.read_image(&mut out).at()?;
-            out
-        };
-        let buf = zenpixels::PixelBuf::from_bytes(pixels, w, h, spec)
-            .map_err(|e| {
-                e.at()
-                    .at_crate(crate::at_crate_info())
-                    .map_error(|_| DecodeError::InvalidParameter("pixel count mismatch".into()))
-            })?
-            .with_origin(origin)
-            .with_orientation(orientation);
-        Ok(buf)
+        )
     }
 
     /// Decode to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8).
@@ -657,7 +557,7 @@ impl<'a> DecodeRequest<'a> {
     /// contains. See issue #46 for the test gate that enforces this against
     /// libwebp on lossless and VP8X+ALPH inputs.
     pub fn decode_rgba(self) -> DecodeResult<zenpixels::PixelBuf> {
-        self.decode_format_buf(OutputFormat::Rgba, false)
+        self.decode_format_buf(Some(OutputFormat::Rgba), false)
     }
 
     /// Decode to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGB8`](zenpixels::SampleLayout::RGB8)
@@ -666,7 +566,7 @@ impl<'a> DecodeRequest<'a> {
     /// Attaches the embedded ICC profile (`ICCP` chunk) when present, or tags
     /// the buffer as sRGB.
     pub fn decode_rgb(self) -> DecodeResult<zenpixels::PixelBuf> {
-        self.decode_format_buf(OutputFormat::Rgb, false)
+        self.decode_format_buf(Some(OutputFormat::Rgb), false)
     }
 
     /// Decode to a [`zenpixels::PixelBuf`] in [`SampleLayout::BGRA8`](zenpixels::SampleLayout::BGRA8).
@@ -674,7 +574,7 @@ impl<'a> DecodeRequest<'a> {
     /// Attaches the embedded ICC profile (`ICCP` chunk) when present, or tags
     /// the buffer as sRGB.
     pub fn decode_bgra(self) -> DecodeResult<zenpixels::PixelBuf> {
-        self.decode_format_buf(OutputFormat::Bgra, false)
+        self.decode_format_buf(Some(OutputFormat::Bgra), false)
     }
 
     /// Decode to a [`zenpixels::PixelBuf`] in [`SampleLayout::BGR8`](zenpixels::SampleLayout::BGR8)
@@ -683,7 +583,7 @@ impl<'a> DecodeRequest<'a> {
     /// Attaches the embedded ICC profile (`ICCP` chunk) when present, or tags
     /// the buffer as sRGB.
     pub fn decode_bgr(self) -> DecodeResult<zenpixels::PixelBuf> {
-        self.decode_format_buf(OutputFormat::Bgr, false)
+        self.decode_format_buf(Some(OutputFormat::Bgr), false)
     }
 
     /// Decode to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8)
@@ -694,7 +594,7 @@ impl<'a> DecodeRequest<'a> {
     /// Attaches the embedded ICC profile (`ICCP` chunk) when present, or tags
     /// the buffer as sRGB.
     pub fn decode_rgba_premultiplied(self) -> DecodeResult<zenpixels::PixelBuf> {
-        self.decode_format_buf(OutputFormat::Rgba, true)
+        self.decode_format_buf(Some(OutputFormat::Rgba), true)
     }
 
     /// Decode to a [`zenpixels::PixelBuf`] in [`SampleLayout::BGRA8`](zenpixels::SampleLayout::BGRA8)
@@ -704,7 +604,7 @@ impl<'a> DecodeRequest<'a> {
     /// Attaches the embedded ICC profile (`ICCP` chunk) when present, or tags
     /// the buffer as sRGB.
     pub fn decode_bgra_premultiplied(self) -> DecodeResult<zenpixels::PixelBuf> {
-        self.decode_format_buf(OutputFormat::Bgra, true)
+        self.decode_format_buf(Some(OutputFormat::Bgra), true)
     }
 
     /// Decode directly into a caller-owned [`zenpixels::PixelViewMut`].
@@ -761,18 +661,7 @@ impl<'a> DecodeRequest<'a> {
             }
         };
         let (dst_w, dst_h) = (output.width(), output.height());
-        let options = self.config.to_options();
-        let limits = self.config.limits.clone();
-
-        // Single checked container walk: validate dimensions, alpha-mode
-        // compatibility, memory budget, and ICCP *before* mutating `output`.
-        let mut decoder = WebPDecoder::new_with_options_and_limits(
-            self.data,
-            options,
-            limits.clone(),
-            self.stop,
-            self.pulse,
-        )?;
+        let mut decoder = self.open()?;
         let (w, h) = decoder.dimensions();
         if (w, h) != (dst_w, dst_h) {
             return Err(at!(DecodeError::InvalidParameter(format!(
@@ -784,140 +673,50 @@ impl<'a> DecodeRequest<'a> {
                 "cannot decode alpha image into AlphaMode::Opaque destination"
             ))));
         }
-        let bpp = format.bpp();
-        let row_bytes = (w as usize)
-            .checked_mul(bpp)
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        let output_bytes = row_bytes
-            .checked_mul(h as usize)
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        let (spec, _origin, _orientation) =
+        let output_bytes = decoder.packed_size(format)?;
+        let (spec, _, _) =
             decoder.decoded_color_and_orientation(layout, premultiplied, output_bytes)?;
 
-        if let Some((dst, dst_stride)) = output.as_strided_mut() {
-            let dst_stride = validate_output_byte_stride(dst.len(), w, h, bpp, dst_stride)?;
-            if alpha_mode == zenpixels::AlphaMode::Opaque && decoder.is_static_lossless() {
-                // Header `alpha_is_used` may lie; stage into RGBA and verify
-                // every pixel is actually opaque before mutating `dst`.
-                let rgba_bytes = (w as usize)
-                    .checked_mul(h as usize)
-                    .and_then(|n| n.checked_mul(4))
-                    .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-                limits.check_memory(rgba_bytes)?;
-                let mut staged =
-                    super::alloc_util::alloc_zeroed(limits.alloc_pref, true, rgba_bytes)
-                        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                decoder.read_lossless_into(&mut staged, (w as usize) * 4, emit_rgba_rows)?;
-                if staged.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
-                    return Err(at!(DecodeError::InvalidParameter(String::from(
-                        "cannot decode transparent VP8L image into AlphaMode::Opaque destination"
-                    ))));
+        // VP8L's alpha hint can be false. Both strided and banded Opaque
+        // views must remain untouched until we have inspected actual alpha.
+        let verify_alpha =
+            alpha_mode == zenpixels::AlphaMode::Opaque && decoder.is_static_lossless();
+        if let Some((dst, stride)) = output.as_strided_mut() {
+            let stride = validate_output_byte_stride(dst.len(), w, h, format.bpp(), stride)?;
+            if !verify_alpha {
+                decoder.read_packed_into(dst, stride, format)?;
+                if premultiplied {
+                    decoder.premultiply(dst, stride)?;
                 }
-                copy_native_to_output(staged, w, h, true, format, dst, dst_stride)?;
-            } else if decoder.is_static_lossless() {
-                decoder.read_lossless_into(dst, dst_stride, emit_rows_for_format(format))?;
-            } else if decoder.is_static_lossy() {
-                decoder.read_lossy_into(dst, dst_stride, format)?;
-            } else {
-                let native_size = decoder
-                    .output_buffer_size()
-                    .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-                let native_matches = (decoder.has_alpha() && format == OutputFormat::Rgba)
-                    || (!decoder.has_alpha() && format == OutputFormat::Rgb);
-                if native_matches && dst_stride == row_bytes && dst.len() >= native_size {
-                    decoder.read_image(&mut dst[..native_size]).at()?;
-                } else {
-                    limits.check_memory(native_size)?;
-                    let mut pixels =
-                        super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
-                            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                    decoder.read_image(&mut pixels).at()?;
-                    copy_native_to_output(
-                        pixels,
-                        w,
-                        h,
-                        decoder.has_alpha(),
-                        format,
-                        dst,
-                        dst_stride,
-                    )?;
-                }
-            }
-            if premultiplied {
-                premultiply_libwebp_strided(
-                    dst, w as usize, h as usize, dst_stride, 3, self.stop, self.pulse,
-                )?;
-            }
-        } else {
-            limits.check_memory(output_bytes)?;
-            let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_bytes)
-                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            if alpha_mode == zenpixels::AlphaMode::Opaque && decoder.is_static_lossless() {
-                decoder.read_lossless_into(&mut pixels, row_bytes, emit_rows_for_format(format))?;
-                if pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
-                    return Err(at!(DecodeError::InvalidParameter(String::from(
-                        "cannot decode transparent VP8L image into AlphaMode::Opaque destination"
-                    ))));
-                }
-            } else if decoder.is_static_lossless() {
-                decoder.read_lossless_into(&mut pixels, row_bytes, emit_rows_for_format(format))?;
-            } else if decoder.is_static_lossy() {
-                decoder.read_lossy_into(&mut pixels, row_bytes, format)?;
-            } else {
-                let native_size = decoder
-                    .output_buffer_size()
-                    .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-                let native_matches = (decoder.has_alpha() && format == OutputFormat::Rgba)
-                    || (!decoder.has_alpha() && format == OutputFormat::Rgb);
-                if native_matches {
-                    decoder.read_image(&mut pixels).at()?;
-                } else {
-                    limits.check_memory(native_size.saturating_add(output_bytes))?;
-                    let mut native =
-                        super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
-                            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                    decoder.read_image(&mut native).at()?;
-                    copy_native_to_output(
-                        native,
-                        w,
-                        h,
-                        decoder.has_alpha(),
-                        format,
-                        &mut pixels,
-                        row_bytes,
-                    )?;
-                }
-            }
-            if premultiplied {
-                premultiply_libwebp_strided(
-                    &mut pixels,
-                    w as usize,
-                    h as usize,
-                    row_bytes,
-                    3,
-                    self.stop,
-                    self.pulse,
-                )?;
-            }
-            for (y, dst_row) in output.rows_mut().enumerate() {
-                if let Some(stop) = self.stop {
-                    stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                }
-                if let Some(pulse) = self.pulse {
-                    pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                }
-                dst_row.copy_from_slice(&pixels[y * row_bytes..][..row_bytes]);
+                return Ok(spec);
             }
         }
 
+        let row_bytes = w as usize * format.bpp();
+        let mut pixels = decoder.read_packed(format)?;
+        if verify_alpha && decoder.has_transparency(&pixels)? {
+            return Err(at!(DecodeError::InvalidParameter(String::from(
+                "cannot decode transparent VP8L image into AlphaMode::Opaque destination"
+            ))));
+        }
+        if premultiplied {
+            decoder.premultiply(&mut pixels, row_bytes)?;
+        }
+        for (dst, src) in output.rows_mut().zip(pixels.chunks_exact(row_bytes)) {
+            check_cancel(self.stop, self.pulse)?;
+            dst.copy_from_slice(src);
+        }
         Ok(spec)
     }
 
     fn decode_format_buf(
         self,
-        format: OutputFormat,
+        requested: Option<OutputFormat>,
         premultiplied: bool,
     ) -> DecodeResult<zenpixels::PixelBuf> {
+        let mut decoder = self.open()?;
+        let (w, h) = decoder.dimensions();
+        let format = requested.unwrap_or_else(|| decoder.native_format());
         let layout = match format {
             OutputFormat::Rgb => zenpixels::SampleLayout::RGB8,
             OutputFormat::Rgba => zenpixels::SampleLayout::RGBA8,
@@ -929,78 +728,48 @@ impl<'a> DecodeRequest<'a> {
                 ))));
             }
         };
-        let options = self.config.to_options();
-        let limits = &self.config.limits;
-        let mut decoder = WebPDecoder::new_with_options_and_limits(
-            self.data,
-            options,
-            limits.clone(),
-            self.stop,
-            self.pulse,
-        )?;
-        let (w, h) = decoder.dimensions();
-        let bpp = format.bpp();
-        let output_size = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(bpp))
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        limits.check_memory(output_size)?;
-        let (spec, origin, orientation) =
-            decoder.decoded_color_and_orientation(layout, premultiplied, output_size)?;
-
-        let mut pixels = if decoder.is_static_lossless() || decoder.is_static_lossy() {
-            let mut out = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
-                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-            let stride = (w as usize) * bpp;
-            if decoder.is_static_lossless() {
-                decoder
-                    .read_lossless_into(&mut out, stride, emit_rows_for_format(format))
-                    .at()?;
-            } else {
-                decoder.read_lossy_into(&mut out, stride, format).at()?;
-            }
-            out
+        // Only native output chooses its layout from the samples. Budget the
+        // actual RGBA storage plus ICC before allocating either one.
+        let verify_alpha =
+            requested.is_none() && decoder.is_static_lossless() && !decoder.has_alpha();
+        let storage = if verify_alpha {
+            OutputFormat::Rgba
         } else {
-            let native_size = decoder
-                .output_buffer_size()
-                .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-            let native_matches = (decoder.has_alpha() && format == OutputFormat::Rgba)
-                || (!decoder.has_alpha() && format == OutputFormat::Rgb);
-            if native_matches {
-                let mut out = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
-                    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                decoder.read_image(&mut out).at()?;
-                out
-            } else {
-                limits.check_memory(native_size.saturating_add(output_size))?;
-                let mut native =
-                    super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
-                        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                decoder.read_image(&mut native).at()?;
-                let mut out = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
-                    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                copy_native_to_output(
-                    native,
-                    w,
-                    h,
-                    decoder.has_alpha(),
-                    format,
-                    &mut out,
-                    (w as usize) * bpp,
-                )?;
-                out
-            }
+            format
         };
+        let size = decoder.packed_size(storage)?;
+        decoder.limits.check_memory(size)?;
+        let (mut spec, origin, orientation) =
+            decoder.decoded_color_and_orientation(layout, premultiplied, size)?;
+        let mut pixels = decoder.read_packed(storage)?;
+        if verify_alpha {
+            if decoder.has_transparency(&pixels)? {
+                // Swap layout to RGBA8 while reusing the already-allocated ICC `Arc<[u8]>`.
+                let color = spec
+                    .color()
+                    .clone()
+                    .with_alpha(zenpixels::AlphaMode::Straight);
+                spec = zenpixels::PixelFormat::new(zenpixels::SampleLayout::RGBA8, color).map_err(
+                    |e| {
+                        e.at()
+                            .at_crate(crate::at_crate_info())
+                            .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
+                    },
+                )?;
+            } else {
+                // Compact in place so the peak stays at four bytes per pixel.
+                let count = pixels.len() / 4;
+                for i in 0..count {
+                    if i & 0xffff == 0 {
+                        check_cancel(self.stop, self.pulse)?;
+                    }
+                    pixels.copy_within(i * 4..i * 4 + 3, i * 3);
+                }
+                pixels.truncate(count * 3);
+            }
+        }
         if premultiplied {
-            premultiply_libwebp_strided(
-                &mut pixels,
-                w as usize,
-                h as usize,
-                (w as usize) * bpp,
-                3,
-                self.stop,
-                self.pulse,
-            )?;
+            decoder.premultiply(&mut pixels, w as usize * 4)?;
         }
         let buf = zenpixels::PixelBuf::from_bytes(pixels, w, h, spec)
             .map_err(|e| {
@@ -1025,15 +794,7 @@ impl<'a> DecodeRequest<'a> {
         stride_pixels: u32,
         format: OutputFormat,
     ) -> DecodeResult<(u32, u32)> {
-        let options = self.config.to_options();
-        let limits = &self.config.limits;
-        let mut decoder = WebPDecoder::new_with_options_and_limits(
-            self.data,
-            options,
-            limits.clone(),
-            self.stop,
-            self.pulse,
-        )?;
+        let mut decoder = self.open()?;
         let (w, h) = decoder.dimensions();
         let bpp = format.bpp();
         let dst_stride = validate_output_stride(output.len(), w, h, bpp, Some(stride_pixels))?;
@@ -1043,37 +804,8 @@ impl<'a> DecodeRequest<'a> {
             OutputFormat::Bgr => zenpixels::SampleLayout::BGR8,
             OutputFormat::Bgra => zenpixels::SampleLayout::BGRA8,
         };
-        let output_bytes = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(bpp))
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        let _ = decoder.decoded_color_and_orientation(layout, false, output_bytes)?;
-
-        if decoder.is_static_lossless() || decoder.is_static_lossy() {
-            if decoder.is_static_lossless() {
-                decoder.read_lossless_into(output, dst_stride, emit_rows_for_format(format))?;
-            } else {
-                decoder.read_lossy_into(output, dst_stride, format)?;
-            }
-            return Ok((w, h));
-        }
-
-        let native_size = decoder
-            .output_buffer_size()
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        limits.check_memory(native_size)?;
-        let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, native_size)
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        decoder.read_image(&mut pixels).at()?;
-        copy_native_to_output(
-            pixels,
-            w,
-            h,
-            decoder.has_alpha(),
-            format,
-            output,
-            dst_stride,
-        )?;
+        decoder.decoded_color_and_orientation(layout, false, decoder.packed_size(format)?)?;
+        decoder.read_packed_into(output, dst_stride, format)?;
         Ok((w, h))
     }
 
@@ -1082,73 +814,10 @@ impl<'a> DecodeRequest<'a> {
     /// Static VP8 and VP8L images decode in a single pass and single allocation
     /// (zero intermediate RGBA buffer or channel-swizzle pass). Animated images
     /// decode to their native format and convert to `format`.
-    #[allow(dead_code)]
     pub(crate) fn decode_format(self, format: OutputFormat) -> DecodeResult<(Vec<u8>, u32, u32)> {
-        let options = self.config.to_options();
-        match decode_static_or_native(
-            self.data,
-            &options,
-            &self.config.limits,
-            self.stop,
-            self.pulse,
-            format,
-            emit_rows_for_format(format),
-        )? {
-            (StaticDecode::Done(pixels), w, h) => Ok((pixels, w, h)),
-            (StaticDecode::Native { pixels, has_alpha }, w, h) => {
-                let pref = self.config.limits.alloc_pref;
-                let out = match format {
-                    OutputFormat::Rgba => native_to_rgba(pixels, w, h, has_alpha, pref)?,
-                    OutputFormat::Rgb => {
-                        if !has_alpha {
-                            pixels
-                        } else {
-                            let mut rgb = super::alloc_util::alloc_zeroed(
-                                pref,
-                                true,
-                                (w as usize) * (h as usize) * 3,
-                            )
-                            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                            crate::packed_pixels::rgba_to_rgb(&pixels, &mut rgb)
-                                .map_err(|e| at!(garb_err(e)))?;
-                            rgb
-                        }
-                    }
-                    OutputFormat::Bgra => {
-                        let mut rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
-                        crate::packed_pixels::rgba_to_bgra_inplace(&mut rgba)
-                            .map_err(|e| at!(garb_err(e)))?;
-                        rgba
-                    }
-                    OutputFormat::Argb => {
-                        let mut rgba = native_to_rgba(pixels, w, h, has_alpha, pref)?;
-                        crate::packed_pixels::rgba_to_argb_inplace(&mut rgba)
-                            .map_err(|e| at!(garb_err(e)))?;
-                        rgba
-                    }
-                    OutputFormat::Bgr => {
-                        if !has_alpha {
-                            let mut bgr = pixels;
-                            for p in bgr.as_chunks_mut::<3>().0 {
-                                p.swap(0, 2);
-                            }
-                            bgr
-                        } else {
-                            let mut bgr = super::alloc_util::alloc_zeroed(
-                                pref,
-                                true,
-                                (w as usize) * (h as usize) * 3,
-                            )
-                            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-                            crate::packed_pixels::rgba_to_bgr(&pixels, &mut bgr)
-                                .map_err(|e| at!(garb_err(e)))?;
-                            bgr
-                        }
-                    }
-                };
-                Ok((out, w, h))
-            }
-        }
+        let mut decoder = self.open()?;
+        let (w, h) = decoder.dimensions();
+        Ok((decoder.read_packed(format)?, w, h))
     }
 
     /// Decode directly into a caller buffer with an arbitrary byte row stride.
@@ -1158,34 +827,18 @@ impl<'a> DecodeRequest<'a> {
     /// Only the visible bytes of each row
     /// (`row * dst_stride_bytes..row * dst_stride_bytes + width * bpp`) are written;
     /// trailing padding after the last row is not required.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn decode_into_bytes(
         self,
         output: &mut [u8],
         dst_stride_bytes: usize,
         format: OutputFormat,
     ) -> DecodeResult<(u32, u32)> {
-        let options = self.config.to_options();
-        let (res, w, h) = decode_static_into_or_native(
-            self.data,
-            &options,
-            &self.config.limits,
-            self.stop,
-            self.pulse,
-            output,
-            StrideSpec::Bytes(dst_stride_bytes),
-            None,
-            format,
-            emit_rows_for_format(format),
-        )?;
-        if let StaticDecodeInto::Native {
-            pixels,
-            has_alpha,
-            dst_stride,
-        } = res
-        {
-            copy_native_to_output(pixels, w, h, has_alpha, format, output, dst_stride)?;
-        }
+        let mut decoder = self.open()?;
+        let (w, h) = decoder.dimensions();
+        let stride =
+            validate_output_byte_stride(output.len(), w, h, format.bpp(), dst_stride_bytes)?;
+        decoder.read_packed_into(output, stride, format)?;
         Ok((w, h))
     }
 
@@ -1203,7 +856,46 @@ impl<'a> DecodeRequest<'a> {
     /// Honors the request's [`Limits`](super::limits::Limits), `stop`, and
     /// `pulse` controls (#78-B).
     pub fn decode_yuv420(self) -> DecodeResult<YuvPlanes> {
-        decode_yuv420_with_config(self.data, self.config, self.stop, self.pulse)
+        let mut decoder = self.open()?;
+        refuse_animation(&decoder)?;
+        let (w, h) = decoder.dimensions();
+        let (y, u, v) = if decoder.is_lossy()
+            && let Some(range) = decoder.chunks.get(&WebPRiffChunk::VP8)
+        {
+            let mut ctx = super::vp8v2::DecoderContext::new();
+            let frame = ctx.decode_to_frame_checked(
+                decoder.chunk_slice(range)?,
+                Some((w, h)),
+                Some(&self.config.limits),
+                self.stop,
+                self.pulse,
+            )?;
+            (frame.ybuf, frame.ubuf, frame.vbuf)
+        } else {
+            // RGB and padded 4:2:0 planes coexist during conversion.
+            let blocks = (w as usize)
+                .div_ceil(16)
+                .saturating_mul((h as usize).div_ceil(16));
+            let padded = blocks.saturating_mul(16 * 16 + 2 * 8 * 8);
+            let rgb_bytes = decoder.packed_size(OutputFormat::Rgb)?;
+            decoder
+                .limits
+                .check_memory(rgb_bytes.saturating_add(padded))?;
+            // Match libwebp main after bug 432241412. Import RGB with exact
+            // gamma chroma and ignore alpha, including for transparent pixels.
+            let rgb = decoder.read_packed(OutputFormat::Rgb)?;
+            super::yuv::convert_image_yuv_fast_with_controls(
+                &rgb,
+                crate::encoder::PixelLayout::Rgb8,
+                w as u16,
+                h as u16,
+                w as usize,
+                super::yuv::ChromaPrec::LibwebpExact,
+                self.stop,
+                self.pulse,
+            )?
+        };
+        decoder.tight_yuv(y, u, v)
     }
 
     /// Decode lossy VP8 to RGB.
@@ -1475,12 +1167,7 @@ impl<'a> WebPDecoder<'a> {
         zenpixels::ColorOrigin,
         zenpixels::Orientation,
     )> {
-        if let Some(stop) = self.stop {
-            stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-        }
-        if let Some(pulse) = self.pulse {
-            pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-        }
+        check_cancel(self.stop, self.pulse)?;
         let mut source_color = zencodec::SourceColor::default().with_channel_count(3);
         self.live_icc_bytes = 0;
         if let Some(range) = self.chunks.get(&WebPRiffChunk::ICCP) {
@@ -1738,12 +1425,7 @@ impl<'a> WebPDecoder<'a> {
                 while let Some(raw) = cursor.next_chunk() {
                     // A stream of tiny chunks keeps this walk running —
                     // poll the stop/pulse token each chunk so the scan stays killable.
-                    if let Some(stop) = self.stop {
-                        stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
-                    if let Some(pulse) = self.pulse {
-                        pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
+                    check_cancel(self.stop, self.pulse)?;
 
                     let chunk = WebPRiffChunk::from_fourcc(raw.fourcc);
                     if !chunk.is_unknown() {
@@ -2583,8 +2265,6 @@ impl<'a> WebPDecoder<'a> {
         Ok(())
     }
 
-    /// Decode a static VP8L image directly into `output` using `emit_rows` and
-    /// `stride_bytes`, honoring `self.limits`, `self.stop`, and `self.pulse`.
     /// Clone decoder limits with live output and retained ICC bytes deducted
     /// so VP8L workspace allocations (e.g. history buffer) share `max_memory`.
     fn lossless_limits(&self, output_bytes: usize) -> super::limits::Limits {
@@ -2596,6 +2276,8 @@ impl<'a> WebPDecoder<'a> {
         limits
     }
 
+    /// Decode a static VP8L image directly into `output` using `emit_rows` and
+    /// `stride_bytes`, honoring `self.limits`, `self.stop`, and `self.pulse`.
     fn read_lossless_into(
         &mut self,
         output: &mut [u8],
@@ -2685,37 +2367,17 @@ pub(crate) fn read_chunk_header(
 // Internal decode helpers
 // ============================================================================
 
-/// Decode WebP data to its native pixel format (RGB or RGBA).
-/// Returns (pixels, width, height, has_alpha).
-#[allow(dead_code)]
-fn decode_native_internal(
-    data: &[u8],
-    options: &WebPDecodeOptions,
-    limits: &super::limits::Limits,
+pub(super) fn check_cancel(
     stop: Option<&dyn enough::Stop>,
     pulse: Option<&dyn how_far::Pulse>,
-) -> DecodeResult<(Vec<u8>, u32, u32, bool)> {
-    // Limits and the stop token must reach the constructor so `read_data`'s
-    // dimension/frame gates and the VP8X chunk walk see them; a later
-    // `set_limits`/`set_stop` runs after those checks.
-    let mut decoder = WebPDecoder::new_with_options_and_limits(
-        data,
-        options.clone(),
-        limits.clone(),
-        stop,
-        pulse,
-    )?;
-    let (w, h) = decoder.dimensions();
-    let output_size = decoder
-        .output_buffer_size()
-        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-    limits.check_memory(output_size)?;
-    // Final decoded output buffer sized from the decoded header dimensions →
-    // fallible by default (graceful OOM on a malicious header).
-    let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
-        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-    decoder.read_image(&mut pixels).at()?;
-    Ok((pixels, w, h, decoder.has_alpha()))
+) -> DecodeResult<()> {
+    if let Some(stop) = stop {
+        stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+    }
+    if let Some(pulse) = pulse {
+        pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
+    }
+    Ok(())
 }
 
 /// YUV decodes refuse animated files, as libwebp's `WebPDecode` does: the
@@ -2730,15 +2392,6 @@ fn refuse_animation(decoder: &WebPDecoder<'_>) -> DecodeResult<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
-enum StrideSpec {
-    /// Whole-pixel stride (`None` = packed `width`); requires `stride * h` bytes.
-    Pixels(Option<u32>),
-    /// Arbitrary byte stride (`>= width * bpp`); requires `(h - 1) * stride + row_bytes` bytes.
-    Bytes(usize),
-}
-
-#[allow(dead_code)]
 fn emit_rows_for_format(format: OutputFormat) -> EmitRowsFn {
     match format {
         OutputFormat::Rgb => emit_rgb_rows,
@@ -2829,311 +2482,123 @@ fn slice_chunk<'a>(buf: &'a [u8], range: &Range<u64>) -> DecodeResult<&'a [u8]> 
         .ok_or_else(|| at!(DecodeError::InvalidChunkSize))
 }
 
-enum StaticDecode {
-    /// Static VP8L or VP8 decoded directly into the requested output format.
-    Done(Vec<u8>),
-    /// Animated image decoded into its native (RGB or RGBA) format.
-    Native { pixels: Vec<u8>, has_alpha: bool },
-}
-
-/// Non-generic helper that decodes static VP8L or VP8 directly into a single
-/// output buffer in the requested format, or falls back to native `read_image`
-/// for animated images.
-#[allow(clippy::too_many_arguments)]
-fn decode_static_or_native(
-    data: &[u8],
-    options: &WebPDecodeOptions,
-    limits: &super::limits::Limits,
-    stop: Option<&dyn enough::Stop>,
-    pulse: Option<&dyn how_far::Pulse>,
-    format: OutputFormat,
-    emit_rows: EmitRowsFn,
-) -> DecodeResult<(StaticDecode, u32, u32)> {
-    let mut decoder = WebPDecoder::new_with_options_and_limits(
-        data,
-        options.clone(),
-        limits.clone(),
-        stop,
-        pulse,
-    )?;
-    let (w, h) = decoder.dimensions();
-    let bpp = format.bpp();
-
-    if decoder.is_static_lossless() || decoder.is_static_lossy() {
-        let output_size = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|n| n.checked_mul(bpp))
-            .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-        limits.check_memory(output_size)?;
-        let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
-            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        let stride = w as usize * bpp;
-        if decoder.is_static_lossless() {
-            decoder
-                .read_lossless_into(&mut pixels, stride, emit_rows)
-                .at()?;
+impl WebPDecoder<'_> {
+    fn native_format(&self) -> OutputFormat {
+        if self.has_alpha() {
+            OutputFormat::Rgba
         } else {
-            decoder.read_lossy_into(&mut pixels, stride, format).at()?;
+            OutputFormat::Rgb
         }
-        return Ok((StaticDecode::Done(pixels), w, h));
     }
 
-    let output_size = decoder
-        .output_buffer_size()
-        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-    limits.check_memory(output_size)?;
-    let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
-        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-    decoder.read_image(&mut pixels).at()?;
-    Ok((
-        StaticDecode::Native {
-            pixels,
-            has_alpha: decoder.has_alpha(),
-        },
-        w,
-        h,
-    ))
-}
-
-enum StaticDecodeInto {
-    /// Static VP8L or VP8 emitted directly into caller's `output`.
-    Done,
-    /// Animated image decoded into native (RGB or RGBA) buffer; caller
-    /// converts into `output` using `dst_stride`.
-    Native {
-        pixels: Vec<u8>,
-        has_alpha: bool,
-        dst_stride: usize,
-    },
-}
-
-/// Non-generic helper that emits static VP8L or VP8 directly into `output`,
-/// or falls back to native `read_image` for animated images.
-#[allow(clippy::too_many_arguments)]
-fn decode_static_into_or_native(
-    data: &[u8],
-    options: &WebPDecodeOptions,
-    limits: &super::limits::Limits,
-    stop: Option<&dyn enough::Stop>,
-    pulse: Option<&dyn how_far::Pulse>,
-    output: &mut [u8],
-    stride: StrideSpec,
-    expected_dims: Option<(u32, u32)>,
-    format: OutputFormat,
-    emit_rows: EmitRowsFn,
-) -> DecodeResult<(StaticDecodeInto, u32, u32)> {
-    let mut decoder = WebPDecoder::new_with_options_and_limits(
-        data,
-        options.clone(),
-        limits.clone(),
-        stop,
-        pulse,
-    )?;
-    let (w, h) = decoder.dimensions();
-    if let Some((exp_w, exp_h)) = expected_dims
-        && (w, h) != (exp_w, exp_h)
-    {
-        return Err(at!(DecodeError::InvalidParameter(format!(
-            "output view dimensions {exp_w}x{exp_h} do not match image dimensions {w}x{h}"
-        ))));
-    }
-    let bpp = format.bpp();
-    let dst_stride = match stride {
-        StrideSpec::Pixels(stride_pixels) => {
-            validate_output_stride(output.len(), w, h, bpp, stride_pixels)?
-        }
-        StrideSpec::Bytes(dst_stride_bytes) => {
-            validate_output_byte_stride(output.len(), w, h, bpp, dst_stride_bytes)?
-        }
-    };
-
-    if decoder.is_static_lossless() || decoder.is_static_lossy() {
-        if decoder.is_static_lossless() {
-            decoder.read_lossless_into(output, dst_stride, emit_rows)?;
-        } else {
-            decoder.read_lossy_into(output, dst_stride, format)?;
-        }
-        return Ok((StaticDecodeInto::Done, w, h));
+    fn packed_size(&self, format: OutputFormat) -> DecodeResult<usize> {
+        (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(format.bpp()))
+            .ok_or_else(|| at!(DecodeError::ImageTooLarge))
     }
 
-    let output_size = decoder
-        .output_buffer_size()
-        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-    limits.check_memory(output_size)?;
-    let mut pixels = super::alloc_util::alloc_zeroed(limits.alloc_pref, true, output_size)
-        .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-    decoder.read_image(&mut pixels).at()?;
-    Ok((
-        StaticDecodeInto::Native {
-            pixels,
-            has_alpha: decoder.has_alpha(),
-            dst_stride,
-        },
-        w,
-        h,
-    ))
-}
+    fn allocate_pixels(&self, size: usize) -> DecodeResult<Vec<u8>> {
+        self.limits.check_memory(size)?;
+        super::alloc_util::alloc_zeroed(self.limits.alloc_pref, true, size)
+            .map_err(|_| at!(DecodeError::MemoryLimitExceeded))
+    }
 
-/// Expand native (RGB or RGBA) pixels to RGBA when `!has_alpha`.
-fn native_to_rgba(
-    pixels: Vec<u8>,
-    w: u32,
-    h: u32,
-    has_alpha: bool,
-    alloc_pref: super::alloc_util::AllocPreference,
-) -> DecodeResult<Vec<u8>> {
-    if has_alpha {
+    fn read_packed(&mut self, format: OutputFormat) -> DecodeResult<Vec<u8>> {
+        use crate::packed_pixels as packed;
+        let size = self.packed_size(format)?;
+        let native = self.native_format();
+        if self.is_animated() && native.bpp() == format.bpp() {
+            // Reorder channels in place when the canvas has the right pixel size.
+            let mut pixels = self.allocate_pixels(size)?;
+            self.read_image(&mut pixels)?;
+            match format {
+                OutputFormat::Rgb | OutputFormat::Rgba => Ok(()),
+                OutputFormat::Bgr => packed::rgb_to_bgr_inplace(&mut pixels),
+                OutputFormat::Bgra => packed::rgba_to_bgra_inplace(&mut pixels),
+                OutputFormat::Argb => packed::rgba_to_argb_inplace(&mut pixels),
+            }
+            .map_err(|e| at!(garb_err(e)))?;
+            return Ok(pixels);
+        }
+        if self.is_animated() {
+            // The composited native frame and converted output will coexist.
+            self.limits
+                .check_memory(self.packed_size(native)?.saturating_add(size))?;
+        }
+        let mut pixels = self.allocate_pixels(size)?;
+        self.read_packed_into(&mut pixels, self.width as usize * format.bpp(), format)?;
         Ok(pixels)
-    } else {
-        let mut rgba =
-            super::alloc_util::alloc_zeroed(alloc_pref, true, (w as usize) * (h as usize) * 4)
-                .map_err(|_| at!(DecodeError::MemoryLimitExceeded))?;
-        crate::packed_pixels::rgb_to_rgba(&pixels, &mut rgba).map_err(|e| at!(garb_err(e)))?;
-        Ok(rgba)
+    }
+
+    // The caller validates the stride and available bytes before dispatch.
+    fn read_packed_into(
+        &mut self,
+        dst: &mut [u8],
+        stride: usize,
+        format: OutputFormat,
+    ) -> DecodeResult<()> {
+        if self.is_static_lossless() {
+            return self.read_lossless_into(dst, stride, emit_rows_for_format(format));
+        }
+        if self.is_static_lossy() {
+            return self.read_lossy_into(dst, stride, format);
+        }
+
+        let native = self.native_format();
+        let size = self.packed_size(native)?;
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let src_stride = w * native.bpp();
+        if native == format && stride == src_stride {
+            return self.read_image(&mut dst[..size]);
+        }
+        let mut pixels = self.allocate_pixels(size)?;
+        self.read_image(&mut pixels)?;
+
+        // Convert straight from the native canvas into visible bytes only.
+        // Opaque RGB never needs an intermediate RGBA frame.
+        use crate::packed_pixels as packed;
+        let convert = match (self.has_alpha(), format) {
+            (false, OutputFormat::Rgb) | (true, OutputFormat::Rgba) => {
+                for (src, row) in pixels.chunks_exact(src_stride).zip(dst.chunks_mut(stride)) {
+                    row[..src_stride].copy_from_slice(src);
+                }
+                return Ok(());
+            }
+            (false, OutputFormat::Rgba) => packed::rgb_to_rgba_strided,
+            (false, OutputFormat::Bgr) => packed::bgr_to_rgb_strided,
+            (false, OutputFormat::Bgra) => packed::rgb_to_bgra_strided,
+            (false, OutputFormat::Argb) => packed::rgb_to_argb_strided,
+            (true, OutputFormat::Rgb) => packed::rgba_to_rgb_strided,
+            (true, OutputFormat::Bgr) => packed::rgba_to_bgr_strided,
+            (true, OutputFormat::Bgra) => packed::rgba_to_bgra_strided,
+            (true, OutputFormat::Argb) => packed::rgba_to_argb_strided,
+        };
+        convert(&pixels, dst, w, h, src_stride, stride).map_err(|e| at!(garb_err(e)))
+    }
+
+    // Both RGBA and BGRA store alpha last.
+    fn has_transparency(&self, pixels: &[u8]) -> DecodeResult<bool> {
+        for (y, row) in pixels.chunks_exact(self.width as usize * 4).enumerate() {
+            if y % 64 == 0 {
+                check_cancel(self.stop, self.pulse)?;
+            }
+            if row.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn premultiply(&self, pixels: &mut [u8], stride: usize) -> DecodeResult<()> {
+        for row in pixels.chunks_mut(stride).take(self.height as usize) {
+            check_cancel(self.stop, self.pulse)?;
+            premultiply_libwebp(&mut row[..self.width as usize * 4], 3);
+        }
+        Ok(())
     }
 }
-
-/// Copy native decoded bytes (RGB or RGBA) into `output` in `format` with `dst_stride`.
-#[allow(clippy::too_many_arguments)]
-fn copy_native_to_output(
-    pixels: Vec<u8>,
-    w: u32,
-    h: u32,
-    has_alpha: bool,
-    format: OutputFormat,
-    output: &mut [u8],
-    dst_stride: usize,
-) -> DecodeResult<()> {
-    let wu = w as usize;
-    let hu = h as usize;
-    match format {
-        OutputFormat::Rgba => {
-            if has_alpha {
-                let row_bytes = wu * 4;
-                for y in 0..hu {
-                    output[y * dst_stride..][..row_bytes]
-                        .copy_from_slice(&pixels[y * row_bytes..][..row_bytes]);
-                }
-            } else {
-                crate::packed_pixels::rgb_to_rgba_strided(
-                    &pixels,
-                    output,
-                    wu,
-                    hu,
-                    wu * 3,
-                    dst_stride,
-                )
-                .map_err(|e| at!(garb_err(e)))?;
-            }
-        }
-        OutputFormat::Rgb => {
-            if !has_alpha {
-                let row_bytes = wu * 3;
-                for y in 0..hu {
-                    output[y * dst_stride..][..row_bytes]
-                        .copy_from_slice(&pixels[y * row_bytes..][..row_bytes]);
-                }
-            } else {
-                crate::packed_pixels::rgba_to_rgb_strided(
-                    &pixels,
-                    output,
-                    wu,
-                    hu,
-                    wu * 4,
-                    dst_stride,
-                )
-                .map_err(|e| at!(garb_err(e)))?;
-            }
-        }
-        OutputFormat::Bgra => {
-            if has_alpha {
-                crate::packed_pixels::rgba_to_bgra_strided(
-                    &pixels,
-                    output,
-                    wu,
-                    hu,
-                    wu * 4,
-                    dst_stride,
-                )
-                .map_err(|e| at!(garb_err(e)))?;
-            } else {
-                for y in 0..hu {
-                    let src = &pixels[y * wu * 3..][..wu * 3];
-                    let dst = &mut output[y * dst_stride..][..wu * 4];
-                    for (d, s) in dst
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src.as_chunks::<3>().0)
-                    {
-                        *d = [s[2], s[1], s[0], 255];
-                    }
-                }
-            }
-        }
-        OutputFormat::Argb => {
-            if has_alpha {
-                crate::packed_pixels::rgba_to_argb_strided(
-                    &pixels,
-                    output,
-                    wu,
-                    hu,
-                    wu * 4,
-                    dst_stride,
-                )
-                .map_err(|e| at!(garb_err(e)))?;
-            } else {
-                for y in 0..hu {
-                    let src = &pixels[y * wu * 3..][..wu * 3];
-                    let dst = &mut output[y * dst_stride..][..wu * 4];
-                    for (d, s) in dst
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(src.as_chunks::<3>().0)
-                    {
-                        *d = [255, s[0], s[1], s[2]];
-                    }
-                }
-            }
-        }
-        OutputFormat::Bgr => {
-            if has_alpha {
-                crate::packed_pixels::rgba_to_bgr_strided(
-                    &pixels,
-                    output,
-                    wu,
-                    hu,
-                    wu * 4,
-                    dst_stride,
-                )
-                .map_err(|e| at!(garb_err(e)))?;
-            } else {
-                for y in 0..hu {
-                    let src = &pixels[y * wu * 3..][..wu * 3];
-                    let dst = &mut output[y * dst_stride..][..wu * 3];
-                    for (d, s) in dst
-                        .as_chunks_mut::<3>()
-                        .0
-                        .iter_mut()
-                        .zip(src.as_chunks::<3>().0)
-                    {
-                        *d = [s[2], s[1], s[0]];
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Resolve the authoritative [`zenpixels::PixelFormat`] and [`zenpixels::ColorOrigin`]
-/// for a decoded WebP image (delegating to [`WebPDecoder::decoded_color_and_orientation`]).
-///
-/// Unused helper kept only if internal tests need it; prefer
-/// [`WebPDecoder::decoded_color_and_orientation`] on an already-constructed decoder.
-#[allow(dead_code)]
-fn _unused_color_marker() {}
 
 // ============================================================================
 // Core zenpixels-native free decode functions
@@ -3435,247 +2900,60 @@ pub fn decode_bgr(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
 /// [`YuvPlanes`] containing separate Y, U, and V buffers.
 #[track_caller]
 pub fn decode_yuv420(data: &[u8]) -> DecodeResult<YuvPlanes> {
-    decode_yuv420_with_config(data, &DecodeConfig::default(), None, None)
+    DecodeRequest::new(&DecodeConfig::default(), data).decode_yuv420()
 }
 
-/// [`decode_yuv420`] under a caller-supplied [`DecodeConfig`]: the config's
-/// limits gate the header (dimensions / pixels / frames) and decide whether
-/// the plane buffers are allocated fallibly.
-#[track_caller]
-fn decode_yuv420_with_config(
-    data: &[u8],
-    config: &DecodeConfig,
-    stop: Option<&dyn enough::Stop>,
-    pulse: Option<&dyn how_far::Pulse>,
-) -> DecodeResult<YuvPlanes> {
-    let decoder = WebPDecoder::new_with_options_and_limits(
-        data,
-        config.to_options(),
-        config.limits.clone(),
-        stop,
-        pulse,
-    )?;
-    let alloc_pref = config.limits.alloc_pref;
-    refuse_animation(&decoder)?;
-    let (expected_w, expected_h) = decoder.dimensions();
-
-    if decoder.is_lossy() {
-        // For lossy images, extract the native YUV planes from the VP8 frame
-        if let Some(range) = decoder.chunks.get(&WebPRiffChunk::VP8) {
-            let data_slice = decoder.chunk_slice(range)?;
-            let mut ctx = super::vp8v2::DecoderContext::new();
-            let mut frame = ctx.decode_to_frame_checked(
-                data_slice,
-                Some((expected_w, expected_h)),
-                Some(&config.limits),
-                stop,
-                pulse,
-            )?;
-            let w = u32::from(frame.width);
-            let h = u32::from(frame.height);
-            let uv_w = w.div_ceil(2);
-            let uv_h = h.div_ceil(2);
-
-            let buffer_width = {
-                let diff = w % 16;
-                if diff > 0 {
-                    (w + 16 - diff) as usize
-                } else {
-                    w as usize
-                }
+impl WebPDecoder<'_> {
+    // Both VP8 and the lossless RGB import produce macroblock-padded planes.
+    fn tight_yuv(&self, mut y: Vec<u8>, mut u: Vec<u8>, mut v: Vec<u8>) -> DecodeResult<YuvPlanes> {
+        let (w, h) = self.dimensions();
+        let uv_w = w.div_ceil(2);
+        let uv_h = h.div_ceil(2);
+        let stride = (w as usize).next_multiple_of(16);
+        let y_len = w as usize * h as usize;
+        let uv_len = uv_w as usize * uv_h as usize;
+        if stride == w as usize {
+            // Only vertical padding remains. Return the original allocations.
+            y.truncate(y_len);
+            u.truncate(uv_len);
+            v.truncate(uv_len);
+        } else {
+            let padded = y.len().saturating_add(u.len()).saturating_add(v.len());
+            let tight = y_len.saturating_add(uv_len.saturating_mul(2));
+            self.limits.check_memory(padded.saturating_add(tight))?;
+            let allocate = |len| {
+                super::alloc_util::alloc_with_capacity(self.limits.alloc_pref, true, len)
+                    .map_err(|_| at!(DecodeError::MemoryLimitExceeded))
             };
-            let chroma_bw = buffer_width / 2;
-
-            // Zero-copy fast path: when width is MB-aligned (multiple of 16),
-            // each plane already has tight row stride (`w` and `w/2`). Truncate
-            // any trailing vertical MB padding and move the decoded Vecs out.
-            if buffer_width == w as usize {
-                frame.ybuf.truncate((w as usize) * (h as usize));
-                frame.ubuf.truncate((uv_w as usize) * (uv_h as usize));
-                frame.vbuf.truncate((uv_w as usize) * (uv_h as usize));
-                return Ok(YuvPlanes {
-                    y: frame.ybuf,
-                    u: frame.ubuf,
-                    v: frame.vbuf,
-                    y_width: w,
-                    y_height: h,
-                    uv_width: uv_w,
-                    uv_height: uv_h,
-                });
-            }
-
-            // Plane buffers sized from the frame header → fallible by
-            // default (#63).
-            let oom = |_| at!(DecodeError::MemoryLimitExceeded);
-            let mut y = super::alloc_util::alloc_with_capacity(alloc_pref, true, (w * h) as usize)
-                .map_err(oom)?;
+            let mut luma = allocate(y_len)?;
             for row in 0..h as usize {
                 if row % 64 == 0 {
-                    if let Some(stop) = stop {
-                        stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
-                    if let Some(pulse) = pulse {
-                        pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
+                    check_cancel(self.stop, self.pulse)?;
                 }
-                y.extend_from_slice(
-                    &frame.ybuf[row * buffer_width..row * buffer_width + w as usize],
-                );
+                luma.extend_from_slice(&y[row * stride..][..w as usize]);
             }
-
-            let mut u =
-                super::alloc_util::alloc_with_capacity(alloc_pref, true, (uv_w * uv_h) as usize)
-                    .map_err(oom)?;
-            let mut v =
-                super::alloc_util::alloc_with_capacity(alloc_pref, true, (uv_w * uv_h) as usize)
-                    .map_err(oom)?;
+            let mut cb = allocate(uv_len)?;
+            let mut cr = allocate(uv_len)?;
             for row in 0..uv_h as usize {
                 if row % 64 == 0 {
-                    if let Some(stop) = stop {
-                        stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
-                    if let Some(pulse) = pulse {
-                        pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-                    }
+                    check_cancel(self.stop, self.pulse)?;
                 }
-                u.extend_from_slice(&frame.ubuf[row * chroma_bw..row * chroma_bw + uv_w as usize]);
-                v.extend_from_slice(&frame.vbuf[row * chroma_bw..row * chroma_bw + uv_w as usize]);
+                let start = row * (stride / 2);
+                cb.extend_from_slice(&u[start..][..uv_w as usize]);
+                cr.extend_from_slice(&v[start..][..uv_w as usize]);
             }
-
-            return Ok(YuvPlanes {
-                y,
-                u,
-                v,
-                y_width: w,
-                y_height: h,
-                uv_width: uv_w,
-                uv_height: uv_h,
-            });
+            (y, u, v) = (luma, cb, cr);
         }
-    }
-
-    // Lossless images: budget RGB + padded YUV planes together before decoding.
-    let mb_w_est = (expected_w as usize).div_ceil(16);
-    let mb_h_est = (expected_h as usize).div_ceil(16);
-    let rgb_est = (expected_w as usize)
-        .saturating_mul(expected_h as usize)
-        .saturating_mul(3);
-    let yuv_est = (mb_w_est * 16)
-        .saturating_mul(mb_h_est * 16)
-        .saturating_add(
-            (mb_w_est * 8)
-                .saturating_mul(mb_h_est * 8)
-                .saturating_mul(2),
-        );
-    config
-        .limits
-        .check_memory(rgb_est.saturating_add(yuv_est))?;
-
-    // Lossless images: decode to RGB, then convert with the
-    // encoder's libwebp-exact RGB->YUV import. libwebp does the same since
-    // its fix for bug 432241412 ("Have lossless use ImportYUVAFromRGB",
-    // after 1.6.0): exact Y, YUV_FIX+2 gamma chroma, alpha ignored (no
-    // alpha-weighted chroma). Byte-exact with libwebp main on 897 lossless
-    // files, alpha included; 1.6.0 used an older conversion.
-    let mut req = DecodeRequest::new(config, data);
-    if let Some(s) = stop {
-        req = req.stop(s);
-    }
-    if let Some(p) = pulse {
-        req = req.pulse(p);
-    }
-    let (rgb, w, h) = req.decode_format(OutputFormat::Rgb)?;
-    let (mut y_bytes, mut u_bytes, mut v_bytes) = super::yuv::convert_image_yuv_fast_with_controls(
-        &rgb,
-        crate::encoder::PixelLayout::Rgb8,
-        w as u16,
-        h as u16,
-        w as usize,
-        super::yuv::ChromaPrec::LibwebpExact,
-        stop,
-        pulse,
-    )?;
-    drop(rgb);
-
-    let uv_w = w.div_ceil(2);
-    let uv_h = h.div_ceil(2);
-    let mb_width = (w as usize).div_ceil(16);
-
-    let luma_width = 16 * mb_width;
-    let chroma_width = 8 * mb_width;
-
-    if luma_width == w as usize {
-        y_bytes.truncate((w as usize) * (h as usize));
-        u_bytes.truncate((uv_w as usize) * (uv_h as usize));
-        v_bytes.truncate((uv_w as usize) * (uv_h as usize));
-        return Ok(YuvPlanes {
-            y: y_bytes,
-            u: u_bytes,
-            v: v_bytes,
+        Ok(YuvPlanes {
+            y,
+            u,
+            v,
             y_width: w,
             y_height: h,
             uv_width: uv_w,
             uv_height: uv_h,
-        });
+        })
     }
-
-    // Check padded + tight planes together before allocating tight output buffers.
-    let padded_live = y_bytes
-        .len()
-        .saturating_add(u_bytes.len())
-        .saturating_add(v_bytes.len());
-    let tight_out = ((w as usize).saturating_mul(h as usize)).saturating_add(
-        (uv_w as usize)
-            .saturating_mul(uv_h as usize)
-            .saturating_mul(2),
-    );
-    config
-        .limits
-        .check_memory(padded_live.saturating_add(tight_out))?;
-
-    // Tight plane buffers sized from the decoded dimensions → fallible by
-    // default, same policy as the lossy branch above (#63).
-    let oom = |_| at!(DecodeError::MemoryLimitExceeded);
-    let mut y =
-        super::alloc_util::alloc_with_capacity(alloc_pref, true, (w * h) as usize).map_err(oom)?;
-    for row in 0..h as usize {
-        if row % 64 == 0 {
-            if let Some(stop) = stop {
-                stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-            }
-            if let Some(pulse) = pulse {
-                pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-            }
-        }
-        y.extend_from_slice(&y_bytes[row * luma_width..row * luma_width + w as usize]);
-    }
-
-    let mut u = super::alloc_util::alloc_with_capacity(alloc_pref, true, (uv_w * uv_h) as usize)
-        .map_err(oom)?;
-    let mut v = super::alloc_util::alloc_with_capacity(alloc_pref, true, (uv_w * uv_h) as usize)
-        .map_err(oom)?;
-    for row in 0..uv_h as usize {
-        if row % 64 == 0 {
-            if let Some(stop) = stop {
-                stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-            }
-            if let Some(pulse) = pulse {
-                pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-            }
-        }
-        u.extend_from_slice(&u_bytes[row * chroma_width..row * chroma_width + uv_w as usize]);
-        v.extend_from_slice(&v_bytes[row * chroma_width..row * chroma_width + uv_w as usize]);
-    }
-
-    Ok(YuvPlanes {
-        y,
-        u,
-        v,
-        y_width: w,
-        y_height: h,
-        uv_width: uv_w,
-        uv_height: uv_h,
-    })
 }
 
 /// Premultiply 4-byte pixels in place exactly as libwebp's
@@ -3694,30 +2972,6 @@ pub(crate) fn premultiply_libwebp(pixels: &mut [u8], alpha: usize) {
             }
         }
     }
-}
-
-/// Premultiply active `width` 4-byte pixels per row in a strided buffer without
-/// touching padding bytes, polling cancellation tokens per row.
-fn premultiply_libwebp_strided(
-    pixels: &mut [u8],
-    width: usize,
-    height: usize,
-    stride_bytes: usize,
-    alpha: usize,
-    stop: Option<&dyn enough::Stop>,
-    pulse: Option<&dyn how_far::Pulse>,
-) -> DecodeResult<()> {
-    let row_bytes = width * 4;
-    for y in 0..height {
-        if let Some(stop) = stop {
-            stop.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-        }
-        if let Some(pulse) = pulse {
-            pulse.check().map_err(|r| at!(DecodeError::Cancelled(r)))?;
-        }
-        premultiply_libwebp(&mut pixels[y * stride_bytes..][..row_bytes], alpha);
-    }
-    Ok(())
 }
 
 /// Decode WebP data to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8)

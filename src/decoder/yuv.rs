@@ -885,15 +885,7 @@ fn encode_yuv_planes_with_controls(
 
     let mut y_off = 0usize;
     while y_off < h {
-        if let Some(stop) = stop {
-            stop.check()
-                .map_err(|r| whereat::at!(crate::decoder::DecodeError::Cancelled(r)))?;
-        }
-        if let Some(pulse) = pulse {
-            pulse
-                .check()
-                .map_err(|r| whereat::at!(crate::decoder::DecodeError::Cancelled(r)))?;
-        }
+        super::api::check_cancel(stop, pulse)?;
         let band_h = (h - y_off).min(BAND_H);
         let src_start = y_off * src_stride_bytes;
         let src_slice = &image_data[src_start..];
