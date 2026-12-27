@@ -88,10 +88,11 @@ contracts, and streamlines internal features and CI test binaries.
 ### Performance
 
 - **VP8 lossy encoder overhaul across all methods `m0`–`m6`:** Every lossy mode
-  `m0`–`m6` now beats `libwebp` `main` (`7dbad401`) in both speed (**1.08×–1.42×**,
-  up from `0.53×` at `m0`, `0.81×` at `m1`, `0.97×` at `m2`, and `1.02×–1.09×`
-  at `m3`–`m6`) and 5-metric perceptual BD-rate (**-1.65% to -4.86% Mean5** on
-  the 75-image study):
+  `m0`–`m6` now beats official `libwebp 1.6.0` (`v1.6.0` `4fa2191`) by
+  **1.10×–1.43×** (`75/75` faster on every mode) and unreleased `libwebp` `main`
+  (`7dbad401`) by **1.08×–1.42×** (up from `0.53×` at `m0`, `0.81×` at `m1`,
+  `0.97×` at `m2`, and `1.02×–1.09×` at `m3`–`m6`), with **-1.65% to -4.86%
+  Mean5 perceptual BD-rate** on the 75-image study:
   - **AVX2 analysis pass (`src/encoder/analysis/`):** 2-block-at-once
     `ftransform2_bins_v3`, zero-word fast path + 2-way interleaved histogram
     accumulation, AVX2 `histogram_from_two_distributions_v3`, and token-hoisted
@@ -136,10 +137,13 @@ contracts, and streamlines internal features and CI test binaries.
   `meta_huffman::cluster_trace`) from `#[cfg(feature = "std")]` to
   `#[cfg(feature = "__mode_debug")]`, eliminating atomic overhead in default
   `std` builds.
-- **Updated `benchmarks/libwebp-study` harness:** Migrated from removed
-  `zenwebp::oneshot` APIs to `decoder::decode_into` / `decode_rgb` /
-  `decode_rgba`, added the `VP8+ALPH RGBA into` decode benchmark, and updated
-  the pinned upstream `libwebp` commit to `7dbad401`.
+- **Updated `benchmarks/libwebp-study` harness and reports:** Migrated from
+  removed `zenwebp::oneshot` APIs to `decoder::decode_into` / `decode_rgb` /
+  `decode_rgba`, added `VP8+ALPH RGBA into` decode and full `m0`–`m6` lossy +
+  lossless coverage, pinned the default baseline to official `libwebp v1.6.0`
+  (`4fa2191`, report in `benchmarks/vs_libwebp_2026-12-27.md`), and published
+  the commit-specific `libwebp main` (`7dbad401`) comparison in
+  `benchmarks/vs_libwebp_main_2026-12-27.md`.
 
 ### Fixed
 

@@ -19,9 +19,9 @@
 </a>
 
 **zenwebp** is a pure safe-Rust WebP codec that **decodes and encodes faster
-than libwebp, with smaller higher-quality lossy files and matching-to-smaller
+than libwebp 1.6.0, with smaller higher-quality lossy files and matching-to-smaller
 lossless files**
-([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)).
+([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-27.md)).
 It supports lossy (VP8) and lossless (VP8L) encode and decode, alpha, animation,
 and ICC/EXIF/XMP metadata with no C dependencies, `no_std` + `alloc` support,
 and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
@@ -497,35 +497,37 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 
 ## Performance
 
-Principled comparison of `zenwebp 0.6.0` against CMake Release **`libwebp 1.6.0`**
-(`main` commit `7dbad401`, 2026-12-23, full SSE2/SSE4.1/AVX2 runtime dispatch)
-across **75 standard public images (78.1 MPix)** from
+Principled comparison of `zenwebp 0.6.0` against official CMake Release
+**`libwebp 1.6.0`** (`v1.6.0` tag, commit `4fa2191`, full SSE2/SSE4.1/AVX2
+runtime dispatch) across **75 standard public images (78.1 MPix)** from
 [`imazen/codec-corpus`](https://github.com/imazen/codec-corpus) v1.1.0 (41 CID22
 validation + 12 CLIC2025 2K + 12 `gb82` + 10 `gb82-sc` screenshots), using
 **shipped runtime SIMD dispatch** (no `-C target-cpu=native`), single-threaded
 (`thread_level = 0`), with 0-bit pixel-exact decode and lossless roundtrip
 verification.
 
-- Speed, lossy BD-rate, and lossless tables below were measured `2026-12-27`
-  (`PART=all_methods` and `PART=speed`, interleaved medians vs `libwebp` `main`
-  `7dbad401` across all 75 images) — full methodology and historical notes:
-  [`benchmarks/vs_libwebp_2026-12-20.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)
-  and [`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md)
+- Full `libwebp 1.6.0` report:
+  [`benchmarks/vs_libwebp_2026-12-27.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-27.md)
+  (and [`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md))
+- Commit-specific comparison vs unreleased `libwebp` `main` (`7dbad401`, where
+  `zenwebp 0.6.0` also beats `main` on every mode `m0`–`m6` lossy/lossless and
+  decode):
+  [`benchmarks/vs_libwebp_main_2026-12-27.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_main_2026-12-27.md)
 - Reproduce in one command: `./benchmarks/libwebp-study/run.sh`
 
 ### Lossy and lossless decoder
 
 **Bit-exact with libwebp** — 0 pixel diffs across all 300 study streams (plus
 12,825 scraped WebP files and 218 conformance files) and **faster than
-`libwebp` `main` (`7dbad401`)** on lossy, lossy+alpha, and lossless:
+`libwebp 1.6.0`** on lossy, lossy+alpha, and lossless:
 
-| Decode pipeline (75 images, 78.1 MPix) | `zenwebp` | `libwebp` (`7dbad401`) | Speedup |
+| Decode pipeline (75 images, 78.1 MPix) | `zenwebp` | `libwebp 1.6.0` | Speedup |
 |---|---:|---:|---:|
-| Lossy (VP8) RGBA into (`libwebp`-enc) | **260.2 ms (300 MP/s)** | 272.3 ms (287 MP/s) | **1.05×** (72/75 faster) |
-| Lossy (VP8) RGB into (`zenwebp`-enc) | **252.0 ms (310 MP/s)** | 266.3 ms (293 MP/s) | **1.06×** (73/75 faster) |
-| Lossy+Alpha (VP8+ALPH) RGBA into | **349.0 ms (224 MP/s)** | 453.1 ms (172 MP/s) | **1.30×** (75/75 faster) |
-| Lossless (VP8L) RGBA into (`libwebp`-enc) | **369.9 ms (211 MP/s)** | 404.3 ms (193 MP/s) | **1.09×** (69/75 faster) |
-| Lossless (VP8L) RGB into (`libwebp`-enc) | **370.2 ms (211 MP/s)** | 402.7 ms (194 MP/s) | **1.09×** (69/75 faster) |
+| Lossy (VP8) RGBA into (`libwebp`-enc) | **267.9 ms (291 MP/s)** | 287.2 ms (272 MP/s) | **1.07×** (75/75 faster) |
+| Lossy (VP8) RGB into (`zenwebp`-enc) | **269.9 ms (289 MP/s)** | 290.5 ms (269 MP/s) | **1.08×** (75/75 faster) |
+| Lossy+Alpha (VP8+ALPH) RGBA into | **356.6 ms (219 MP/s)** | 523.1 ms (149 MP/s) | **1.47×** (75/75 faster) |
+| Lossless (VP8L) RGBA into (`libwebp`-enc) | **380.0 ms (206 MP/s)** | 540.3 ms (145 MP/s) | **1.42×** (74/75 faster) |
+| Lossless (VP8L) RGB into (`libwebp`-enc) | **377.9 ms (207 MP/s)** | 537.9 ms (145 MP/s) | **1.42×** (74/75 faster) |
 
 Direct-to-sink `push_decoder` (VP8 lossy) emits 16-row strips straight into
 caller/sink slabs without holding the full decoded frame in memory (measured
@@ -542,44 +544,43 @@ keeps the transformed pixel history during lossless decode; pull
 
 ### Lossy encoder
 
-`zenwebp` encodes **faster than `libwebp` `main` (`7dbad401`) across every
-method `m0`–`m6`** and beats `libwebp` across **five independent perceptual
-metrics** (`fast-ssim2`, `butteraugli` 3-norm & max-norm, `cvvdp`, `zensim`
-Profile B; BD-rate over `q ∈ {15..92}`, negative = smaller at identical
-quality):
+`zenwebp` encodes **faster than `libwebp 1.6.0` across every method `m0`–`m6`**
+(75/75 images faster at every method) and beats `libwebp 1.6.0` across **five
+independent perceptual metrics** (`fast-ssim2`, `butteraugli` 3-norm & max-norm,
+`cvvdp`, `zensim` Profile B; BD-rate over `q ∈ {15..92}`, negative = smaller at
+identical quality):
 
-| Method | Speed vs `libwebp` (`7dbad401`) | Mean 5-metric BD-rate | SSIMULACRA2 | `zensim-B` | Wins |
+| Method | Speed vs `libwebp 1.6.0` | Mean 5-metric BD-rate | SSIMULACRA2 | `zensim-B` | Wins |
 |---|---:|---:|---:|---:|---:|
-| **`m0` (fastest)** | **1.08×** (73/75 faster) | **-3.29%** | -4.00% | -4.38% | 72/75 |
-| **`m1`** | **1.12×** (74/75 faster) | **-4.86%** | -5.09% | -4.55% | 71/75 |
+| **`m0` (fastest)** | **1.10×** (75/75 faster) | **-3.29%** | -4.00% | -4.38% | 72/75 |
+| **`m1`** | **1.14×** (75/75 faster) | **-4.86%** | -5.09% | -4.55% | 71/75 |
 | **`m2`** | **1.42×** (75/75 faster) | **-1.65%** | -3.15% | -2.37% | 63/75 |
-| **`m3`** | **1.21×** (75/75 faster) | **-2.38%** | -3.65% | -3.08% | 66/75 |
-| **`m4` (default)** | **1.14×** (75/75 faster) | **-3.58%** | -4.87% | -4.30% | 72/75 |
-| **`m5`** | **1.13×** (75/75 faster) | **-4.40%** | -5.23% | -5.27% | **75/75** |
-| **`m6` (best)** | **1.08×** (63/75 faster) | **-3.35%** | -4.49% | -3.87% | 69/75 |
-| **`zen m5` vs `lib m6`** | **2.09× faster** | **-1.72%** | -2.79% | -2.12% | 60/75 |
+| **`m3`** | **1.43×** (75/75 faster) | **-2.38%** | -3.64% | -3.07% | 66/75 |
+| **`m4` (default)** | **1.33×** (75/75 faster) | **-3.57%** | -4.87% | -4.31% | 72/75 |
+| **`m5`** | **1.31×** (75/75 faster) | **-4.43%** | -5.23% | -5.27% | **75/75** |
+| **`m6` (best)** | **1.21×** (75/75 faster) | **-3.36%** | -4.50% | -3.87% | 69/75 |
+| **`zen m5` vs `lib m6`** | **2.35× faster** | **-1.73%** | -2.80% | -2.12% | 61/75 |
 
-At the same quality setting (`q = 70`), `m5` is simultaneously **2.08% smaller**
-and higher quality (`+1.12` SSIMULACRA2, `+1.32` zensim-B, `-0.027` Butteraugli
-3-norm, `+0.024` CVVDP), and `zenwebp m5` matches `libwebp m4` speed while
-beating `libwebp m6` across all 5 perceptual metrics (**2.09× faster**).
+At the same quality setting (`q = 70`), `m5` is simultaneously **2.07% smaller**
+and higher quality (`+1.12` SSIMULACRA2, `+1.32` zensim-B, `-0.026` Butteraugli
+3-norm, `+0.024` CVVDP), and `zenwebp m5` is **1.17× faster than `libwebp m4`**
+while beating `libwebp m6` across all 5 perceptual metrics (**2.35× faster**).
 (For L2 PSNR or byte-exact libwebp output, opt into
-`CostModel::StrictLibwebpParity`, which runs `1.12×` faster at `m0` and `1.25×`
-faster at `m1`.)
+`CostModel::StrictLibwebpParity`.)
 
 ### Lossless encoder
 
-All modes (`m0`–`m6`, plus `m6 q100`) beat `libwebp` `main` (`7dbad401`) on
-speed, with all outputs verified 100% pixel-exact through `libwebp`'s decoder:
+All modes (`m0`–`m6`, plus `m6 q100`) beat `libwebp 1.6.0` on speed, with all
+outputs verified 100% pixel-exact through `libwebp`'s decoder:
 
-| Method / Q | Speed vs `libwebp` (`7dbad401`) | Total Size Delta |
+| Method / Q | Speed vs `libwebp 1.6.0` | Total Size Delta |
 |---|---:|---:|
-| **`m0 q75`** | **1.18× faster** (`1.12×` geomean) | **-4.86%** (`-52.22%` on screenshots) |
-| **`m1`–`m3 q75`** | **1.25×–1.26× faster** (`1.21×–1.24×` geomean) | **+0.00%** (parity) |
-| **`m4 q75` (default)** | **1.25× faster** (`1.25×` geomean) | **+0.00%** (`+2,256 B` of `49.7 MB`) |
-| **`m5 q75`** | **1.36× faster** (`1.45×` geomean) | **-0.03%** |
-| **`m6 q75`** | **1.32× faster** (`1.38×` geomean) | **-0.16%** (`-0.80%` on screenshots) |
-| **`m6 q100`** | **1.45× faster** (`1.54×` geomean) | **+0.00%** (`+1,056 B` of `48.7 MB`) |
+| **`m0 q75`** | **1.17× faster** (`1.09×` geomean) | **-4.86%** (`-52.18%` on screenshots) |
+| **`m1`–`m3 q75`** | **1.30×–1.37× faster** (`1.26×–1.43×` geomean) | **-0.01% to -0.05%** |
+| **`m4 q75` (default)** | **1.39× faster** (`1.44×` geomean) | **-0.04%** (`-19 KB` of `49.7 MB`) |
+| **`m5 q75`** | **1.86× faster** (`2.03×` geomean) | **-0.05%** |
+| **`m6 q75`** | **1.79× faster** (`1.89×` geomean) | **-0.19%** (`-0.89%` on screenshots) |
+| **`m6 q100`** | **2.22× faster** (`2.37×` geomean) | **+0.03%** (`+12 KB` of `48.7 MB`) |
 <!-- crates.io:skip-end -->
 
 ## Status
