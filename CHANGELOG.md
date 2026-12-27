@@ -12,7 +12,7 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 <!-- Not yet landed. Batch into a future 0.x minor once approved. -->
 - Decide default and semantics for `LossyConfig::exact` (lossy transparent-area cleanup opt-out, #78-A).
 
-## [0.6.0] - 2026-12-23
+## [0.6.0] - 2026-12-26
 
 `zenpixels`-native core API release: drops `zenyuv` in favor of built-in `#[attune]` SIMD
 `VP8RGBToY` and owned `SharpYuvConfig`, makes every `zenwebp` decode API return color- and
@@ -84,6 +84,34 @@ contracts, and streamlines internal features and CI test binaries.
   `_corpus_tests` → `__corpus_tests = []`;
   `__expert` unchanged. Public features are unaffected (`fast-yuv` remains a
   deprecated no-op for compatibility).
+
+### Performance
+
+- **Cached `#[attune]` SIMD RMW alpha dispatch (`apply_alpha_to_strided_output`):**
+  Added safe runtime-dispatched AVX2 (8 px/iter), SSE2 (4 px/iter), NEON
+  (`vld4q_u8`/`vst4q_u8`, 16 px/iter), WASM SIMD128 (4 px/iter), and scalar
+  kernels in `src/decoder/extended.rs` (no `MASKMOVDQU`, zero `unsafe`). On the
+  75-image `VP8+ALPH RGBA into` decode benchmark vs `libwebp` `main` `7dbad401`,
+  `zenwebp` runs **1.30× faster** (`351.5 vs 456.2 ms`, winning `75/75`).
+- **`O(X ∩ Y)` VP8L entropy cache and fast paths (`src/encoder/vp8l/entropy.rs`, `meta_huffman.rs`):**
+  Added `PlaneCache` / `HistoEntropyCache` (64-bit `nz_mask` bitmasks, `popcnt`
+  nonzeros, maximal zero-run jumps for `zbits`, `fast_slog2` only on `X ∩ Y`,
+  incremental updates on cluster merge, 32 MiB cap) for histogram clustering and
+  `remap_tiles_streaming`. Added `gap != 0` guard in `EntropyAcc::visit`,
+  `mask == 0xff` dense fast path in `get_combined_entropy_unrefined_impl_v3`,
+  and `shifted & 0xff` bounds-check removal in `fast_slog2_slow`. Improves
+  `VP8L m6 q100` on the 75-image benchmark from `0.97×` (`160.7 s`) to
+  **`1.46×` faster** (`115.0 s`, `1.55×` geomean vs `libwebp` `main` `7dbad401`,
+  `1.35×` vs quiet-host `7dbad401` baseline) with bit-identical output bytes.
+- **Gated internal trace atomics behind `__mode_debug`:** Moved 19 always-on
+  `AtomicU64::fetch_add` counters (`entropy::trace` and
+  `meta_huffman::cluster_trace`) from `#[cfg(feature = "std")]` to
+  `#[cfg(feature = "__mode_debug")]`, eliminating atomic overhead in default
+  `std` builds.
+- **Updated `benchmarks/libwebp-study` harness:** Migrated from removed
+  `zenwebp::oneshot` APIs to `decoder::decode_into` / `decode_rgb` /
+  `decode_rgba`, added the `VP8+ALPH RGBA into` decode benchmark, and updated
+  the pinned upstream `libwebp` commit to `7dbad401`.
 
 ### Fixed
 

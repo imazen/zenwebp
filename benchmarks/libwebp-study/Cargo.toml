@@ -9,6 +9,7 @@ cc = "1"
 
 [dependencies]
 zenwebp = { path = "../.." }
+zenpixels = "0.6"
 codec-corpus = "1"
 butteraugli = { version = "0.10.0", features = ["zenpsy"] }
 fast-ssim2 = { version = "0.10.1", features = ["zenpsy"] }

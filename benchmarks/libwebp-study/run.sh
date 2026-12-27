@@ -12,12 +12,12 @@ set -euo pipefail
 #   LIMIT=2 ./benchmarks/libwebp-study/run.sh          # Quick smoke test (2 images/category)
 #
 # Optional env vars:
-#   LIBWEBP_COMMIT    Pinned upstream libwebp commit (default: 8d94efe)
+#   LIBWEBP_COMMIT    Pinned upstream libwebp commit (default: 7dbad401)
 #   LIBWEBP_STUDY_DIR Directory to clone & build libwebp (default: /tmp/libwebp-study)
 #   CODEC_CORPUS_DIR  Existing imazen/codec-corpus checkout (auto-fetched via codec-corpus if unset)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LIBWEBP_COMMIT="${LIBWEBP_COMMIT:-8d94efe}"
+LIBWEBP_COMMIT="${LIBWEBP_COMMIT:-7dbad401}"
 LIBWEBP_STUDY_DIR="${LIBWEBP_STUDY_DIR:-/tmp/libwebp-study}"
 export LIBWEBP_STUDY_DIR
 

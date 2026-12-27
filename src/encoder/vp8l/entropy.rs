@@ -14,7 +14,7 @@ use archmage::intrinsics::x86 as simd_mem;
 use archmage::intrinsics::x86_64 as simd_mem;
 
 // === Instrumentation counters for tracing call counts ===
-#[cfg(feature = "std")]
+#[cfg(feature = "__mode_debug")]
 mod trace {
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -76,7 +76,7 @@ mod trace {
     }
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(feature = "__mode_debug"))]
 mod trace {
     #[inline]
     pub fn inc_get_combined_histogram_cost() {}
@@ -217,10 +217,11 @@ fn fast_slog2_slow(v: u32) -> u64 {
         // Find how many bits to shift down to get v into 0..255 range
         let log_cnt = (31 - v.leading_zeros()) as u64 - 7;
         let y = 1u64 << log_cnt;
-        let shifted = (v >> log_cnt as u32) as usize; // now in 0..255
+        let shifted = (v >> log_cnt as u32) as usize; // always in 128..=255
         // Linear correction: log2(1 + d) ≈ d / ln(2)
         let correction = LOG_2_RECIPROCAL_FIXED * (orig_v & (y - 1));
-        orig_v * (K_LOG2_TABLE[shifted] as u64 + (log_cnt << LOG_2_PRECISION_BITS)) + correction
+        orig_v * (K_LOG2_TABLE[shifted & 0xff] as u64 + (log_cnt << LOG_2_PRECISION_BITS))
+            + correction
     } else {
         // Fallback for very large values (rare in practice)
         let vf = v as f64;
@@ -301,7 +302,9 @@ impl EntropyAcc {
     #[inline(always)]
     fn visit(&mut self, idx: usize, val: u32) {
         let gap = (idx as isize - self.prev_nz - 1) as u32;
-        self.zbits += zero_gap_header_bits(gap);
+        if gap != 0 {
+            self.zbits += zero_gap_header_bits(gap);
+        }
         self.prev_nz = idx as isize;
         self.sum += val;
         self.nonzeros += 1;
@@ -310,6 +313,30 @@ impl EntropyAcc {
         if self.max_val < val {
             self.max_val = val;
         }
+    }
+
+    #[inline(always)]
+    fn visit_dense_8(&mut self, base: usize, vals: [u32; 8]) {
+        let gap = (base as isize - self.prev_nz - 1) as u32;
+        if gap != 0 {
+            self.zbits += zero_gap_header_bits(gap);
+        }
+        self.prev_nz = (base + 7) as isize;
+        self.nonzeros += 8;
+        self.nonzero_code = (base + 7) as u16;
+        let mut s = self.sum;
+        let mut mv = self.max_val;
+        let mut ent = self.entropy;
+        for v in vals {
+            s += v;
+            if mv < v {
+                mv = v;
+            }
+            ent += fast_slog2(v);
+        }
+        self.sum = s;
+        self.max_val = mv;
+        self.entropy = ent;
     }
 
     #[inline(always)]
@@ -486,15 +513,24 @@ fn get_combined_entropy_unrefined_impl_v3(
     for (xc, yc) in x_chunks.iter().zip(y_chunks.iter()) {
         let vx = simd_mem::_mm256_loadu_si256(xc);
         let vy = simd_mem::_mm256_loadu_si256(yc);
+        let vsum = _mm256_add_epi32(vx, vy);
         let mut mask = (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
             _mm256_or_si256(vx, vy),
             zero,
         ))) as u32)
             ^ 0xff;
-        while mask != 0 {
-            let k = mask.trailing_zeros() as usize;
-            acc.visit(i + k, xc[k] + yc[k]);
-            mask &= mask - 1;
+        if mask == 0xff {
+            let mut sums = [0u32; 8];
+            simd_mem::_mm256_storeu_si256(&mut sums, vsum);
+            acc.visit_dense_8(i, sums);
+        } else if mask != 0 {
+            let mut sums = [0u32; 8];
+            simd_mem::_mm256_storeu_si256(&mut sums, vsum);
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                acc.visit(i + k, sums[k]);
+                mask &= mask - 1;
+            }
         }
         i += 8;
     }
@@ -865,6 +901,284 @@ fn combined_entropy(x: &[u32], y: &[u32], parity: bool) -> u64 {
     }
     let (bit_entropy, zero_bits) = get_combined_entropy_unrefined(x, y);
     bits_entropy_refine(&bit_entropy) + final_huffman_cost(&bit_entropy, zero_bits)
+}
+
+/// Per-plane bitmask + cached `fast_slog2` table for bit-exact O(X∩Y)
+/// combined entropy evaluation during `meta_huffman` clustering.
+#[derive(Clone, Debug)]
+struct PlaneCache {
+    nz_mask: alloc::vec::Vec<u64>,
+    slog2: alloc::vec::Vec<u64>,
+    slog2_sum: u64,
+    sum: u32,
+    max_val: u32,
+}
+
+impl PlaneCache {
+    fn from_counts(counts: &[u32]) -> Self {
+        let n_words = counts.len().div_ceil(64);
+        let mut nz_mask = alloc::vec![0u64; n_words];
+        let mut slog2 = alloc::vec![0u64; counts.len()];
+        let mut slog2_sum = 0u64;
+        let mut sum = 0u32;
+        let mut max_val = 0u32;
+        for (i, &c) in counts.iter().enumerate() {
+            if c != 0 {
+                nz_mask[i >> 6] |= 1u64 << (i & 63);
+                let s = fast_slog2(c);
+                slog2[i] = s;
+                slog2_sum = slog2_sum.wrapping_add(s);
+                sum += c;
+                if max_val < c {
+                    max_val = c;
+                }
+            }
+        }
+        Self {
+            nz_mask,
+            slog2,
+            slog2_sum,
+            sum,
+            max_val,
+        }
+    }
+
+    /// Update `self` after `dst_counts[i] += src_counts[i]` has already run.
+    fn update_after_add(&mut self, dst_counts: &[u32], src_cache: &Self) {
+        for (w, &sm) in src_cache.nz_mask.iter().enumerate() {
+            if sm == 0 {
+                continue;
+            }
+            let dm = self.nz_mask[w];
+            self.nz_mask[w] = dm | sm;
+            let base = w * 64;
+            let mut bits = sm;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                let k = base + b;
+                let new_c = dst_counts[k];
+                let new_s = if (dm & (1u64 << b)) == 0 {
+                    src_cache.slog2[k]
+                } else {
+                    fast_slog2(new_c)
+                };
+                self.slog2_sum = self
+                    .slog2_sum
+                    .wrapping_add(new_s)
+                    .wrapping_sub(self.slog2[k]);
+                self.slog2[k] = new_s;
+                if self.max_val < new_c {
+                    self.max_val = new_c;
+                }
+                bits &= bits - 1;
+            }
+        }
+        self.sum += src_cache.sum;
+    }
+}
+
+/// Cached per-histogram entropy sidecar for `meta_huffman` clustering.
+/// Produces bit-identical `BitEntropy` and zero-gap header bits to
+/// `get_combined_entropy_unrefined` while only calling `fast_slog2` on bins
+/// nonzero in *both* histograms.
+#[derive(Clone, Debug)]
+pub(super) struct HistoEntropyCache {
+    planes: [PlaneCache; 5],
+}
+
+impl HistoEntropyCache {
+    pub(super) fn from_histogram(h: &Histogram) -> Self {
+        Self {
+            planes: [
+                PlaneCache::from_counts(h.literal.as_slice()),
+                PlaneCache::from_counts(&h.red),
+                PlaneCache::from_counts(&h.blue),
+                PlaneCache::from_counts(&h.alpha),
+                PlaneCache::from_counts(&h.distance),
+            ],
+        }
+    }
+
+    pub(super) fn approx_bytes(h: &Histogram) -> usize {
+        let total_bins =
+            h.literal.len() + h.red.len() + h.blue.len() + h.alpha.len() + h.distance.len();
+        total_bins * (core::mem::size_of::<u64>() + 1) + 512
+    }
+
+    pub(super) fn update_after_add(&mut self, dst: &Histogram, src: &Self) {
+        self.planes[0].update_after_add(dst.literal.as_slice(), &src.planes[0]);
+        self.planes[1].update_after_add(&dst.red, &src.planes[1]);
+        self.planes[2].update_after_add(&dst.blue, &src.planes[2]);
+        self.planes[3].update_after_add(&dst.alpha, &src.planes[3]);
+        self.planes[4].update_after_add(&dst.distance, &src.planes[4]);
+    }
+}
+
+/// Bit-exact combined entropy using `PlaneCache` bitmasks and cached `slog2`.
+fn get_combined_entropy_cached(
+    x: &[u32],
+    xc: &PlaneCache,
+    y: &[u32],
+    yc: &PlaneCache,
+) -> (BitEntropy, u32) {
+    let n_words = xc.nz_mask.len().min(yc.nz_mask.len());
+    let mut prev_nz: isize = -1;
+    let mut zbits: u32 = 0;
+    let mut nonzeros: u32 = 0;
+    let mut max_val = xc.max_val.max(yc.max_val);
+    let mut slog2_sum = xc.slog2_sum.wrapping_add(yc.slog2_sum);
+    let x_slog2 = xc.slog2.as_slice();
+    let y_slog2 = yc.slog2.as_slice();
+
+    for w in 0..n_words {
+        let xm = xc.nz_mask[w];
+        let ym = yc.nz_mask[w];
+        let or_mask = xm | ym;
+        if or_mask == 0 {
+            continue;
+        }
+        let base = w * 64;
+        nonzeros += or_mask.count_ones();
+        if or_mask == u64::MAX {
+            let lead_gap = (base as isize - prev_nz - 1) as u32;
+            if lead_gap != 0 {
+                zbits += zero_gap_header_bits(lead_gap);
+            }
+            prev_nz = (base + 63) as isize;
+        } else {
+            let tz = or_mask.trailing_zeros();
+            let first_one = base + tz as usize;
+            let lead_gap = (first_one as isize - prev_nz - 1) as u32;
+            if lead_gap != 0 {
+                zbits += zero_gap_header_bits(lead_gap);
+            }
+            let lz = or_mask.leading_zeros();
+            let last_one_in_word = 63 - lz;
+            let span_mask = u64::MAX >> lz;
+            let mut zeros = (!or_mask) & span_mask & (u64::MAX << tz);
+            while zeros != 0 {
+                let z_start = zeros.trailing_zeros();
+                let shifted = zeros >> z_start;
+                let z_len = (!shifted).trailing_zeros();
+                zbits += zero_gap_header_bits(z_len);
+                let run_mask = if z_len == 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << z_len) - 1) << z_start
+                };
+                zeros &= !run_mask;
+            }
+            prev_nz = (base + last_one_in_word as usize) as isize;
+        }
+
+        let mut and_mask = xm & ym;
+        while and_mask != 0 {
+            let b = and_mask.trailing_zeros() as usize;
+            let k = base + b;
+            let xy = x[k] + y[k];
+            if max_val < xy {
+                max_val = xy;
+            }
+            slog2_sum = slog2_sum
+                .wrapping_add(fast_slog2(xy))
+                .wrapping_sub(x_slog2[k])
+                .wrapping_sub(y_slog2[k]);
+            and_mask &= and_mask - 1;
+        }
+    }
+
+    let sum = xc.sum + yc.sum;
+    let nonzero_code = if prev_nz >= 0 { prev_nz as u16 } else { 0 };
+    (
+        BitEntropy {
+            entropy: fast_slog2(sum).saturating_sub(slog2_sum),
+            sum,
+            nonzeros,
+            max_val,
+            nonzero_code,
+        },
+        zbits,
+    )
+}
+
+#[inline]
+pub(super) fn get_combined_histogram_cost_with_detail_cached(
+    h1: &Histogram,
+    h1_costs: &HistogramCosts,
+    h1_cache: &HistoEntropyCache,
+    h2: &Histogram,
+    h2_costs: &HistogramCosts,
+    h2_cache: &HistoEntropyCache,
+    cost_threshold: u64,
+) -> Option<(u64, [u64; 5])> {
+    if cost_threshold == 0 {
+        return None;
+    }
+    let mut cost = 0u64;
+    let mut per_type = [0u64; 5];
+    for i in 0..5 {
+        let h1_used = h1_costs.is_used[i];
+        let h2_used = h2_costs.is_used[i];
+        let is_trivial =
+            h1_costs.trivial_sym[i].is_some() && h1_costs.trivial_sym[i] == h2_costs.trivial_sym[i];
+        let c = if is_trivial || !h1_used || !h2_used {
+            if h1_used {
+                h1_costs.per_type[i]
+            } else {
+                h2_costs.per_type[i]
+            }
+        } else {
+            let (x, y) = get_populations_for_type(h1, h2, i);
+            let (be, zb) =
+                get_combined_entropy_cached(x, &h1_cache.planes[i], y, &h2_cache.planes[i]);
+            bits_entropy_refine(&be) + final_huffman_cost(&be, zb)
+        };
+        per_type[i] = c;
+        cost += c;
+        if cost >= cost_threshold {
+            return None;
+        }
+    }
+    Some((cost, per_type))
+}
+
+#[inline]
+pub(super) fn get_combined_histogram_cost_cached(
+    h1: &Histogram,
+    h1_costs: &HistogramCosts,
+    h1_cache: &HistoEntropyCache,
+    h2: &Histogram,
+    h2_costs: &HistogramCosts,
+    h2_cache: &HistoEntropyCache,
+    cost_threshold: u64,
+) -> Option<u64> {
+    if cost_threshold == 0 {
+        return None;
+    }
+    let mut cost = 0u64;
+    for i in 0..5 {
+        let h1_used = h1_costs.is_used[i];
+        let h2_used = h2_costs.is_used[i];
+        let is_trivial =
+            h1_costs.trivial_sym[i].is_some() && h1_costs.trivial_sym[i] == h2_costs.trivial_sym[i];
+        let c = if is_trivial || !h1_used || !h2_used {
+            if h1_used {
+                h1_costs.per_type[i]
+            } else {
+                h2_costs.per_type[i]
+            }
+        } else {
+            let (x, y) = get_populations_for_type(h1, h2, i);
+            let (be, zb) =
+                get_combined_entropy_cached(x, &h1_cache.planes[i], y, &h2_cache.planes[i]);
+            bits_entropy_refine(&be) + final_huffman_cost(&be, zb)
+        };
+        cost += c;
+        if cost >= cost_threshold {
+            return None;
+        }
+    }
+    Some(cost)
 }
 
 /// Per-type cost info cached in histogram.
@@ -1239,6 +1553,87 @@ mod tests {
                     cz_simd, cz_ref,
                     "combined zbits mismatch len={len} mode={mode}"
                 );
+
+                let xc = PlaneCache::from_counts(&x);
+                let yc = PlaneCache::from_counts(&y);
+                let (ce_c, cz_c) = get_combined_entropy_cached(&x, &xc, &y, &yc);
+                assert_eq!(
+                    ce_c, ce_ref,
+                    "cached entropy mismatch len={len} mode={mode}"
+                );
+                assert_eq!(cz_c, cz_ref, "cached zbits mismatch len={len} mode={mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn plane_cache_matches_scalar_edge_gaps_and_incremental_merge() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for &len in &[
+            0usize, 1, 40, 63, 64, 65, 128, 138, 139, 140, 256, 300, 2328,
+        ] {
+            let cases: Vec<(Vec<u32>, Vec<u32>)> = vec![
+                (vec![0; len], vec![0; len]),
+                (vec![1; len], vec![0; len]),
+                (vec![5; len], vec![7; len]),
+                (
+                    (0..len)
+                        .map(|i| u32::from(i == 0 || i + 1 == len))
+                        .collect(),
+                    (0..len).map(|i| u32::from(i == 63 || i == 64)).collect(),
+                ),
+                (
+                    (0..len)
+                        .map(|i| if i % 64 == 0 { 1000 } else { 0 })
+                        .collect(),
+                    (0..len)
+                        .map(|i| if i % 64 == 63 { 70_000 } else { 0 })
+                        .collect(),
+                ),
+                (
+                    (0..len)
+                        .map(|_| {
+                            if next() % 3 == 0 {
+                                1 + next() % 100_000
+                            } else {
+                                0
+                            }
+                        })
+                        .collect(),
+                    (0..len)
+                        .map(|_| {
+                            if next() % 3 == 0 {
+                                1 + next() % 100_000
+                            } else {
+                                0
+                            }
+                        })
+                        .collect(),
+                ),
+            ];
+            for (mut x, y) in cases {
+                let (e_ref, z_ref) =
+                    get_combined_entropy_unrefined_impl_scalar(ScalarToken, &x, &y);
+                let mut xc = PlaneCache::from_counts(&x);
+                let yc = PlaneCache::from_counts(&y);
+                let (e_c, z_c) = get_combined_entropy_cached(&x, &xc, &y, &yc);
+                assert_eq!(e_c, e_ref, "entropy mismatch len={len}");
+                assert_eq!(z_c, z_ref, "zbits mismatch len={len}");
+
+                for (a, &b) in x.iter_mut().zip(y.iter()) {
+                    *a += b;
+                }
+                xc.update_after_add(&x, &yc);
+                let rebuilt = PlaneCache::from_counts(&x);
+                assert_eq!(xc.nz_mask, rebuilt.nz_mask, "nz_mask len={len}");
+                assert_eq!(xc.slog2, rebuilt.slog2, "slog2 len={len}");
+                assert_eq!(xc.slog2_sum, rebuilt.slog2_sum, "slog2_sum len={len}");
+                assert_eq!(xc.sum, rebuilt.sum, "sum len={len}");
+                assert_eq!(xc.max_val, rebuilt.max_val, "max_val len={len}");
             }
         }
     }

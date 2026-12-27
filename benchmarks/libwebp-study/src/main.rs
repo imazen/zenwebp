@@ -445,7 +445,9 @@ fn run_speed_parts(imgs: &[Img]) {
         for bytes in [&lib_vp8[idx], &zen_vp8[idx]] {
             let mut z_out = vec![0u8; (img.w * img.h * 3) as usize];
             let mut l_out = vec![0u8; (img.w * img.h * 3) as usize];
-            zenwebp::oneshot::decode_rgb_into(bytes, &mut z_out, img.w).unwrap();
+            let fmt = zenpixels::PixelFormat::RGB8_SRGB;
+            let mut zv = zenpixels::PixelViewMut::from_bytes(&mut z_out, img.w, img.h, &fmt).unwrap();
+            zenwebp::decoder::decode_into(bytes, &mut zv).unwrap();
             lib_decode_rgb_into(bytes, &mut l_out, img.w);
             if z_out != l_out {
                 lossy_diffs += 1;
@@ -468,12 +470,16 @@ fn run_speed_parts(imgs: &[Img]) {
             let mp = (img.w as f64 * img.h as f64) / 1_000_000.0;
             let mut z_rgb = vec![0u8; (img.w * img.h * 3) as usize];
             let mut l_rgb = vec![0u8; (img.w * img.h * 3) as usize];
+            let rgb_fmt = zenpixels::PixelFormat::RGB8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgb_into(black_box(wb), &mut z_rgb, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgb, img.w, img.h, &rgb_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgb[0]);
                 },
                 || {
@@ -485,12 +491,16 @@ fn run_speed_parts(imgs: &[Img]) {
 
             let mut z_rgba = vec![0u8; (img.w * img.h * 4) as usize];
             let mut l_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+            let rgba_fmt = zenpixels::PixelFormat::RGBA8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgba_into(black_box(wb), &mut z_rgba, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgba, img.w, img.h, &rgba_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgba[0]);
                 },
                 || {
@@ -505,8 +515,8 @@ fn run_speed_parts(imgs: &[Img]) {
                 15,
                 idx % 2 == 1,
                 || {
-                    let (v, _, _) = zenwebp::oneshot::decode_rgb(black_box(wb)).unwrap();
-                    black_box(v[0]);
+                    let v = zenwebp::decoder::decode_rgb(black_box(wb)).unwrap();
+                    black_box(v.as_contiguous_bytes().unwrap()[0]);
                 },
                 || {
                     black_box(lib_decode_rgb_alloc(black_box(wb)));
@@ -519,8 +529,8 @@ fn run_speed_parts(imgs: &[Img]) {
                 15,
                 idx % 2 == 1,
                 || {
-                    let (v, _, _) = zenwebp::oneshot::decode_rgba(black_box(wb)).unwrap();
-                    black_box(v[0]);
+                    let v = zenwebp::decoder::decode_rgba(black_box(wb)).unwrap();
+                    black_box(v.as_contiguous_bytes().unwrap()[0]);
                 },
                 || {
                     black_box(lib_decode_rgba_alloc(black_box(wb)));
@@ -533,6 +543,55 @@ fn run_speed_parts(imgs: &[Img]) {
         summarize_speed(&format!("VP8 {src_label} RGB alloc"), &r_rgb_alloc);
         summarize_speed(&format!("VP8 {src_label} RGBA alloc"), &r_rgba_alloc);
     }
+
+    // VP8+ALPH lossy+alpha RGBA decode (directly exercises DispatchAlpha_SSE2 / apply_alpha SIMD RMW).
+    let zen_vp8_alpha: Vec<Vec<u8>> = imgs
+        .iter()
+        .map(|img| {
+            let mut rgba = Vec::with_capacity((img.w * img.h * 4) as usize);
+            for (i, px) in img.rgb.chunks_exact(3).enumerate() {
+                let x = i as u32 % img.w;
+                let y = i as u32 / img.w;
+                let a = ((x.wrapping_mul(3) ^ y.wrapping_mul(5)) & 0xff) as u8;
+                rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
+            }
+            let cfg = zenwebp::LossyConfig::new().with_quality(75.0).with_method(4);
+            zenwebp::EncodeRequest::lossy(&cfg, &rgba, zenwebp::PixelLayout::Rgba8, img.w, img.h)
+                .encode()
+                .unwrap()
+        })
+        .collect();
+    let mut alpha_diffs = 0usize;
+    let mut r_alpha_into = Vec::new();
+    let rgba_fmt = zenpixels::PixelFormat::RGBA8_SRGB;
+    for (idx, img) in imgs.iter().enumerate() {
+        let wb = &zen_vp8_alpha[idx];
+        let mp = (img.w as f64 * img.h as f64) / 1_000_000.0;
+        let mut z_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+        let mut l_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+        let (zm, lm) = time_interleaved(
+            3,
+            15,
+            idx % 2 == 1,
+            || {
+                let mut zv =
+                    zenpixels::PixelViewMut::from_bytes(&mut z_rgba, img.w, img.h, &rgba_fmt)
+                        .unwrap();
+                zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
+                black_box(z_rgba[0]);
+            },
+            || {
+                lib_decode_rgba_into(black_box(wb), &mut l_rgba, img.w);
+                black_box(l_rgba[0]);
+            },
+        );
+        if z_rgba != l_rgba {
+            alpha_diffs += 1;
+        }
+        r_alpha_into.push((img.cat, zm, lm, mp));
+    }
+    assert_eq!(alpha_diffs, 0, "lossy+alpha decoder pixel mismatch vs libwebp!");
+    summarize_speed("VP8+ALPH RGBA into", &r_alpha_into);
 }
 
 fn run_lossless_parts(imgs: &[Img]) {
@@ -654,12 +713,16 @@ fn run_lossless_parts(imgs: &[Img]) {
             let mp = (img.w as f64 * img.h as f64) / 1_000_000.0;
             let mut z_rgb = vec![0u8; (img.w * img.h * 3) as usize];
             let mut l_rgb = vec![0u8; (img.w * img.h * 3) as usize];
+            let rgb_fmt = zenpixels::PixelFormat::RGB8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgb_into(black_box(wb), &mut z_rgb, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgb, img.w, img.h, &rgb_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgb[0]);
                 },
                 || {
@@ -672,12 +735,16 @@ fn run_lossless_parts(imgs: &[Img]) {
 
             let mut z_rgba = vec![0u8; (img.w * img.h * 4) as usize];
             let mut l_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+            let rgba_fmt = zenpixels::PixelFormat::RGBA8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgba_into(black_box(wb), &mut z_rgba, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgba, img.w, img.h, &rgba_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgba[0]);
                 },
                 || {
@@ -692,8 +759,8 @@ fn run_lossless_parts(imgs: &[Img]) {
                 15,
                 idx % 2 == 1,
                 || {
-                    let (v, _, _) = zenwebp::oneshot::decode_rgba(black_box(wb)).unwrap();
-                    black_box(v[0]);
+                    let v = zenwebp::decoder::decode_rgba(black_box(wb)).unwrap();
+                    black_box(v.as_contiguous_bytes().unwrap()[0]);
                 },
                 || {
                     black_box(lib_decode_rgba_alloc(black_box(wb)));
