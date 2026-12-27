@@ -1,7 +1,7 @@
 //! Pure safe-Rust WebP codec — decodes and encodes faster than libwebp, with
 //! smaller higher-quality lossy files and matching-to-smaller lossless files.
 //!
-//! See the [reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md).
+//! See the [reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-27.md).
 //!
 //! Copyright (C) 2025 Imazen LLC
 //!

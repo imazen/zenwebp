@@ -517,6 +517,12 @@ verification.
 
 ### Lossy and lossless decoder
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/decode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/decode_light.svg">
+  <img alt="WebP decode throughput comparing zenwebp 0.6.0 against libwebp 1.6.0 across VP8, VP8+ALPH, and VP8L" src="benchmarks/charts/decode_light.svg">
+</picture>
+
 **Bit-exact with libwebp** — 0 pixel diffs across all 300 study streams (plus
 12,825 scraped WebP files and 218 conformance files) and **faster than
 `libwebp 1.6.0`** on lossy, lossy+alpha, and lossless:
@@ -543,6 +549,12 @@ keeps the transformed pixel history during lossless decode; pull
 | libwebp `WebPDecodeRGB` | 34 MB |
 
 ### Lossy encoder
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/encode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/encode_light.svg">
+  <img alt="WebP encode speed and quality comparing zenwebp 0.6.0 against libwebp 1.6.0 across lossy m0-m6 and lossless m0-m6 + q100" src="benchmarks/charts/encode_light.svg">
+</picture>
 
 `zenwebp` encodes **faster than `libwebp 1.6.0` across every method `m0`–`m6`**
 (75/75 images faster at every method) and beats `libwebp 1.6.0` across **five

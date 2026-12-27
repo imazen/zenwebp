@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 444" width="940" height="444" role="img" aria-label="WebP Encode Speed &amp; Quality: zenwebp 0.6.0 vs libwebp 1.6.0">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, "Liberation Sans", "DejaVu Sans", sans-serif; }
+  .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+  .sub { font-size: 11px; fill: #475569; }
+  .panel-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+  .panel-sub { font-size: 10px; fill: #64748b; }
+  .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.4px; fill: #475569; }
+  .lbl { font-size: 11px; font-weight: 500; fill: #0f172a; }
+  .lbl-bold { font-size: 11px; font-weight: 700; fill: #0f172a; }
+  .tick { font-size: 9.5px; fill: #64748b; }
+  .val { font-size: 10px; font-weight: 600; fill: #0f172a; }
+  .val-muted { font-size: 10px; fill: #475569; }
+  .win { font-size: 10px; font-weight: 700; fill: #047857; }
+  .callout { font-size: 10.5px; font-weight: 600; fill: #0f172a; }
+  .foot { font-size: 9.5px; fill: #64748b; }
+</style>
+<rect width="940" height="444" fill="#ffffff" rx="8" stroke="#d0d7de" stroke-width="1"/>
+<text x="20" y="28" class="title">WebP Encode Speed &amp; Quality: zenwebp 0.6.0 vs libwebp 1.6.0</text>
+<text x="20" y="45" class="sub">75 public images (78.1 MPix) · single-threaded · shipped runtime SIMD · bars &gt; 1.0× = zenwebp faster</text>
+<rect x="650" y="16" width="12" height="10" rx="2" fill="#0f766e"/>
+<text x="667" y="25" class="val">zenwebp 0.6.0</text>
+<line x1="762" y1="15" x2="762" y2="27" stroke="#475569" stroke-width="1.5" stroke-dasharray="3,2"/>
+<text x="770" y="25" class="val-muted">libwebp 1.6.0 (1.0×)</text>
+<rect x="20" y="62" width="442" height="312" rx="6" fill="#f8fafc" stroke="#d0d7de" stroke-width="1"/>
+<text x="34" y="84" class="panel-title">Lossy (VP8) Encode — m0 to m6</text>
+<text x="34" y="99" class="panel-sub">q=75 speedup (75/75 faster at every mode) · 7-QP Mean5 BD-rate</text>
+<line x1="122.0" y1="114" x2="122.0" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="122.0" y="362" text-anchor="middle" class="tick">0×</text>
+<line x1="186.2" y1="114" x2="186.2" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="186.2" y="362" text-anchor="middle" class="tick">0.5×</text>
+<line x1="250.5" y1="114" x2="250.5" y2="348" stroke="#475569" stroke-width="1.5" stroke-dasharray="4,3"/>
+<text x="250.5" y="362" text-anchor="middle" class="tick">1.0×</text>
+<line x1="314.7" y1="114" x2="314.7" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="314.7" y="362" text-anchor="middle" class="tick">1.5×</text>
+<text x="114" y="134.7" text-anchor="end" class="lbl">m0</text>
+<rect x="122.0" y="121.7" width="141.3" height="18" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="342.0" y="121.7" width="110.0" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="397.0" y="134.2" text-anchor="middle" class="win">1.10×  ·  -3.29%</text>
+<text x="114" y="168.1" text-anchor="end" class="lbl">m1</text>
+<rect x="122.0" y="155.1" width="146.5" height="18" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="342.0" y="155.1" width="110.0" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="397.0" y="167.6" text-anchor="middle" class="win">1.14×  ·  -4.86%</text>
+<text x="114" y="201.6" text-anchor="end" class="lbl">m2</text>
+<rect x="122.0" y="188.6" width="182.4" height="18" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="342.0" y="188.6" width="110.0" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="397.0" y="201.1" text-anchor="middle" class="win">1.42×  ·  -1.65%</text>
+<text x="114" y="235.0" text-anchor="end" class="lbl">m3</text>
+<rect x="122.0" y="222.0" width="183.7" height="18" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="342.0" y="222.0" width="110.0" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="397.0" y="234.5" text-anchor="middle" class="win">1.43×  ·  -2.38%</text>
+<text x="114" y="268.4" text-anchor="end" class="lbl-bold">m4 (default)</text>
+<rect x="122.0" y="255.4" width="170.9" height="18" rx="3" fill="#0f766e" opacity="1.0"/>
+<rect x="342.0" y="255.4" width="110.0" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="397.0" y="267.9" text-anchor="middle" class="win">1.33×  ·  -3.57%</text>
+<text x="114" y="301.9" text-anchor="end" class="lbl">m5</text>
+<rect x="122.0" y="288.9" width="168.3" height="18" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="342.0" y="288.9" width="110.0" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="397.0" y="301.4" text-anchor="middle" class="win">1.31×  ·  -4.43%</text>
+<text x="114" y="335.3" text-anchor="end" class="lbl">m6</text>
+<rect x="122.0" y="322.3" width="155.5" height="18" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="342.0" y="322.3" width="110.0" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="397.0" y="334.8" text-anchor="middle" class="win">1.21×  ·  -3.36%</text>
+<rect x="478" y="62" width="442" height="312" rx="6" fill="#f8fafc" stroke="#d0d7de" stroke-width="1"/>
+<text x="492" y="84" class="panel-title">Lossless (VP8L) Encode — m0 to m6 + q100</text>
+<text x="492" y="99" class="panel-sub">100% pixel-exact via libwebp decode · total size delta</text>
+<line x1="566.0" y1="114" x2="566.0" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="566.0" y="362" text-anchor="middle" class="tick">0×</text>
+<line x1="613.2" y1="114" x2="613.2" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="613.2" y="362" text-anchor="middle" class="tick">0.5×</text>
+<line x1="660.4" y1="114" x2="660.4" y2="348" stroke="#475569" stroke-width="1.5" stroke-dasharray="4,3"/>
+<text x="660.4" y="362" text-anchor="middle" class="tick">1.0×</text>
+<line x1="707.6" y1="114" x2="707.6" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="707.6" y="362" text-anchor="middle" class="tick">1.5×</text>
+<line x1="754.8" y1="114" x2="754.8" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="754.8" y="362" text-anchor="middle" class="tick">2.0×</text>
+<line x1="802.0" y1="114" x2="802.0" y2="348" stroke="#e2e8f0" stroke-width="1"/>
+<text x="802.0" y="362" text-anchor="middle" class="tick">2.5×</text>
+<text x="558" y="132.6" text-anchor="end" class="lbl">m0 q75</text>
+<rect x="566.0" y="120.6" width="110.4" height="16" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="810.0" y="120.6" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="132.1" text-anchor="middle" class="win">1.17×  ·  -4.86%</text>
+<text x="558" y="161.9" text-anchor="end" class="lbl">m1 q75</text>
+<rect x="566.0" y="149.9" width="122.7" height="16" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="810.0" y="149.9" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="161.4" text-anchor="middle" class="win">1.30×  ·  -0.01%</text>
+<text x="558" y="191.1" text-anchor="end" class="lbl">m2 q75</text>
+<rect x="566.0" y="179.1" width="125.6" height="16" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="810.0" y="179.1" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="190.6" text-anchor="middle" class="win">1.33×  ·  -0.02%</text>
+<text x="558" y="220.4" text-anchor="end" class="lbl">m3 q75</text>
+<rect x="566.0" y="208.4" width="129.3" height="16" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="810.0" y="208.4" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="219.9" text-anchor="middle" class="win">1.37×  ·  -0.05%</text>
+<text x="558" y="249.6" text-anchor="end" class="lbl-bold">m4 (def)</text>
+<rect x="566.0" y="237.6" width="131.2" height="16" rx="3" fill="#0f766e" opacity="1.0"/>
+<rect x="810.0" y="237.6" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="249.1" text-anchor="middle" class="win">1.39×  ·  -0.04%</text>
+<text x="558" y="278.9" text-anchor="end" class="lbl">m5 q75</text>
+<rect x="566.0" y="266.9" width="175.6" height="16" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="810.0" y="266.9" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="278.4" text-anchor="middle" class="win">1.86×  ·  -0.05%</text>
+<text x="558" y="308.1" text-anchor="end" class="lbl">m6 q75</text>
+<rect x="566.0" y="296.1" width="169.0" height="16" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="810.0" y="296.1" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="307.6" text-anchor="middle" class="win">1.79×  ·  -0.19%</text>
+<text x="558" y="337.4" text-anchor="end" class="lbl">m6 q100</text>
+<rect x="566.0" y="325.4" width="209.6" height="16" rx="3" fill="#0f766e" opacity="0.88"/>
+<rect x="810.0" y="325.4" width="100.0" height="16" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="860.0" y="336.9" text-anchor="middle" class="win">2.22×  ·  +0.03%</text>
+<rect x="20" y="386" width="900" height="28" rx="6" fill="#f0fdfa" stroke="#99f6e4" stroke-width="1"/>
+<text x="470" y="404" text-anchor="middle" class="callout">Cross-method highlight: zenwebp m5 beats libwebp 1.6.0 m6 quality (-1.73% Mean5 BD-rate) at 2.35× speed — and runs 1.17× faster than libwebp m4.</text>
+<text x="20" y="432" class="foot">Source: benchmarks/vs_libwebp_2026-12-27.md · CMake Release libwebp v1.6.0 (4fa2191) · Reproduce: ./benchmarks/libwebp-study/run.sh</text>
+</svg>

@@ -16,6 +16,18 @@ For the commit-specific comparison against unreleased upstream `libwebp` `main`
 
 ## Executive Summary
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/encode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="charts/encode_light.svg">
+  <img alt="WebP encode speed and quality comparing zenwebp 0.6.0 against libwebp 1.6.0 across lossy m0-m6 and lossless m0-m6 + q100" src="charts/encode_light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/decode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="charts/decode_light.svg">
+  <img alt="WebP decode throughput comparing zenwebp 0.6.0 against libwebp 1.6.0 across VP8, VP8+ALPH, and VP8L" src="charts/decode_light.svg">
+</picture>
+
 Across every mode (`m0`–`m6` lossy, `m0`–`m6` + `m6 q100` lossless, and all
 decode pipelines including `VP8+ALPH`), single-threaded with shipped runtime
 SIMD dispatch (no `-C target-cpu=native`), `zenwebp 0.6.0` beats official

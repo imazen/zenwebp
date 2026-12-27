@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Render light & dark SVG benchmark charts for zenwebp 0.5.0 vs C libwebp 1.6.0.
+"""Render light & dark SVG homepage charts from benchmarks/vs_libwebp_2026-12-27.md.
 
-Data provenance:
-  - Commit: 248c3a24fdaec93a947d2920272be10838a25feb (zenwebp 0.5.0)
-  - Peer:   C libwebp 1.6.0 via webpx 0.4.1 (libwebp-sys 0.14.5)
-  - Host:   AMD Ryzen 9 5900XT (Zen 3, AVX2+FMA+BMI2), rustc 1.100.1
-  - Build:  default release target, runtime SIMD dispatch (no -C target-cpu=native)
-  - Tables: benchmarks/vs_libwebp_2026-12-10.md
+Data is parsed directly from the markdown tables in benchmarks/vs_libwebp_2026-12-27.md
+so there are no duplicate hardcoded arrays to drift out of sync. Re-run after
+updating the study report:
+
+    ./benchmarks/libwebp-study/run.sh
+    python3 benchmarks/render_charts.py
 
 Outputs (theme-matched pairs for GitHub <picture> light/dark embedding):
-  benchmarks/charts/decode_speed_{light,dark}.svg
-  benchmarks/charts/lossy_rd_metrics_{light,dark}.svg
-  benchmarks/charts/encode_pareto_{light,dark}.svg
-  benchmarks/charts/lossless_encode_{light,dark}.svg
+    benchmarks/charts/encode_{light,dark}.svg
+    benchmarks/charts/decode_{light,dark}.svg
 """
 
 from __future__ import annotations
 
-import math
+import re
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-OUT_DIR = Path(__file__).resolve().parent / "charts"
+ROOT = Path(__file__).resolve().parent
+STUDY_MD = ROOT / "vs_libwebp_2026-12-27.md"
+OUT_DIR = ROOT / "charts"
 
 THEMES = {
     "light": {
@@ -30,19 +30,19 @@ THEMES = {
         "border": "#d0d7de",
         "grid": "#e2e8f0",
         "axis": "#94a3b8",
+        "baseline": "#475569",
         "fg": "#0f172a",
         "fg2": "#475569",
         "fg3": "#64748b",
         "zen": "#0f766e",       # Viridian teal
-        "zen_ink": "#ffffff",   # Ink on top of zen bar
+        "zen_soft": "#ccfbf1",
         "lib": "#94a3b8",       # Neutral slate
-        "lib_line": "#64748b",
-        "ssim2": "#0f766e",     # Viridian teal
-        "ba_p3": "#d97706",     # Warm amber
-        "zensim": "#4f46e5",    # Indigo
-        "win_bg": "#ecfdf5",
+        "pill_bg": "#ecfdf5",
+        "pill_border": "#a7f3d0",
         "win_fg": "#047857",
-        "loss_fg": "#b45309",
+        "callout_bg": "#f0fdfa",
+        "callout_border": "#99f6e4",
+        "section_bg": "#f1f5f9",
     },
     "dark": {
         "bg": "#0d1117",
@@ -50,39 +50,146 @@ THEMES = {
         "border": "#30363d",
         "grid": "#21262d",
         "axis": "#484f58",
+        "baseline": "#8b949e",
         "fg": "#e6edf3",
         "fg2": "#9ca3af",
         "fg3": "#8b949e",
         "zen": "#2dd4bf",       # Bright Viridian teal
-        "zen_ink": "#042f2e",   # Deep teal ink on bright teal bar
+        "zen_soft": "#134e4a",
         "lib": "#64748b",       # Muted slate
-        "lib_line": "#94a3b8",
-        "ssim2": "#2dd4bf",     # Bright teal
-        "ba_p3": "#fbbf24",     # Bright amber
-        "zensim": "#818cf8",    # Bright indigo
-        "win_bg": "#0b2924",
+        "pill_bg": "#0b2924",
+        "pill_border": "#115e59",
         "win_fg": "#34d399",
-        "loss_fg": "#fbbf24",
+        "callout_bg": "#0b2924",
+        "callout_border": "#115e59",
+        "section_bg": "#1c2128",
     },
 }
 
-FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, "Liberation Sans", "DejaVu Sans", sans-serif'
+FONT = (
+    '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, '
+    '"Liberation Sans", "DejaVu Sans", sans-serif'
+)
+
+
+def strip_md(cell: str) -> str:
+    return cell.strip().replace("**", "").replace("`", "").strip()
+
+
+def parse_study(md_path: Path) -> dict:
+    text = md_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    lossy_rows: list[dict] = []
+    lossless_rows: list[dict] = []
+    decode_rows: list[dict] = []
+    m5_vs_m6_speedup = None
+    m5_vs_m6_bdrate = None
+
+    section = None
+    for line in lines:
+        if line.startswith("## Part 1 & 2:"):
+            section = "lossy"
+            continue
+        if line.startswith("### Same-Quality"):
+            section = "sameq"
+            continue
+        if line.startswith("## Part 3 & 5:"):
+            section = "decode"
+            continue
+        if line.startswith("## Part 4:"):
+            section = "lossless"
+            continue
+
+        m = re.search(
+            r"`zen m5`.*?(\d+\.\d+)× faster than `lib m6`.*?by \*\*([+-]?\d+\.\d+%)",
+            line,
+        )
+        if m:
+            m5_vs_m6_speedup = float(m.group(1))
+            m5_vs_m6_bdrate = m.group(2)
+
+        if not line.startswith("|") or line.startswith("|---"):
+            continue
+        cells = [strip_md(c) for c in line.strip().strip("|").split("|")]
+
+        if section == "lossy" and len(cells) >= 13 and cells[0].startswith("m"):
+            # Method | zenwebp | libwebp 1.6.0 | Speedup | Faster | SSIM2 | BA3 | BAmax | CVVDP | ZenB | Mean5 | PSNR | Win5
+            sp = float(re.search(r"(\d+\.\d+)×", cells[3]).group(1))
+            zen_ms = float(re.search(r"(\d+\.\d+)\s*ms", cells[1]).group(1))
+            lib_ms = float(re.search(r"(\d+\.\d+)\s*ms", cells[2]).group(1))
+            lossy_rows.append(
+                {
+                    "method": cells[0],
+                    "zen_ms": zen_ms,
+                    "lib_ms": lib_ms,
+                    "speedup": sp,
+                    "faster": cells[4],
+                    "mean5": cells[10],
+                    "ssim2": cells[5],
+                    "win5": cells[12],
+                }
+            )
+        elif section == "lossless" and len(cells) >= 7 and cells[0].startswith("VP8L "):
+            # Method / Q | zenwebp | libwebp 1.6.0 | Speedup | zen bytes | lib bytes | Size Delta
+            sp = float(re.search(r"(\d+\.\d+)×", cells[3]).group(1))
+            size_delta = re.search(r"([+-]?\d+\.\d+%)", cells[6]).group(1)
+            label = cells[0].replace("VP8L ", "")
+            lossless_rows.append(
+                {
+                    "label": label,
+                    "speedup": sp,
+                    "size_delta": size_delta,
+                }
+            )
+        elif section == "decode" and len(cells) >= 5 and cells[0].startswith("VP8"):
+            # Decode Case | zenwebp | libwebp 1.6.0 | Speedup | Faster
+            zm = re.search(r"(\d+\.\d+)\s*MP/s", cells[1])
+            lm = re.search(r"(\d+\.\d+)\s*MP/s", cells[2])
+            sm = re.search(r"(\d+\.\d+)×", cells[3])
+            if zm and lm and sm:
+                decode_rows.append(
+                    {
+                        "case": cells[0],
+                        "zen_mps": float(zm.group(1)),
+                        "lib_mps": float(lm.group(1)),
+                        "speedup": float(sm.group(1)),
+                        "faster": cells[4],
+                    }
+                )
+
+    assert len(lossy_rows) == 7, f"expected 7 lossy rows, got {len(lossy_rows)}"
+    assert len(lossless_rows) == 8, f"expected 8 lossless rows, got {len(lossless_rows)}"
+    assert len(decode_rows) >= 9, f"expected >=9 decode rows, got {len(decode_rows)}"
+    assert m5_vs_m6_speedup is not None and m5_vs_m6_bdrate is not None
+
+    return {
+        "lossy": lossy_rows,
+        "lossless": lossless_rows,
+        "decode": decode_rows,
+        "m5_vs_m6_speedup": m5_vs_m6_speedup,
+        "m5_vs_m6_bdrate": m5_vs_m6_bdrate,
+    }
 
 
 def svg_header(w: int, h: int, t: dict[str, str], title: str, subtitle: str) -> list[str]:
     return [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{escape(title)}">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" '
+        f'width="{w}" height="{h}" role="img" aria-label="{escape(title)}">',
         "<style>",
         f"  text {{ font-family: {FONT}; }}",
         f"  .title {{ font-size: 16px; font-weight: 700; fill: {t['fg']}; }}",
         f"  .sub {{ font-size: 11px; fill: {t['fg2']}; }}",
-        f"  .panel-title {{ font-size: 12.5px; font-weight: 600; fill: {t['fg']}; }}",
-        f"  .lbl {{ font-size: 11px; fill: {t['fg']}; }}",
-        f"  .lbl-muted {{ font-size: 10.5px; fill: {t['fg2']}; }}",
-        f"  .tick {{ font-size: 10px; fill: {t['fg3']}; }}",
+        f"  .panel-title {{ font-size: 12.5px; font-weight: 700; fill: {t['fg']}; }}",
+        f"  .panel-sub {{ font-size: 10px; fill: {t['fg3']}; }}",
+        f"  .sec {{ font-size: 10px; font-weight: 700; letter-spacing: 0.4px; fill: {t['fg2']}; }}",
+        f"  .lbl {{ font-size: 11px; font-weight: 500; fill: {t['fg']}; }}",
+        f"  .lbl-bold {{ font-size: 11px; font-weight: 700; fill: {t['fg']}; }}",
+        f"  .tick {{ font-size: 9.5px; fill: {t['fg3']}; }}",
         f"  .val {{ font-size: 10px; font-weight: 600; fill: {t['fg']}; }}",
+        f"  .val-muted {{ font-size: 10px; fill: {t['fg2']}; }}",
         f"  .win {{ font-size: 10px; font-weight: 700; fill: {t['win_fg']}; }}",
-        f"  .loss {{ font-size: 10px; font-weight: 600; fill: {t['loss_fg']}; }}",
+        f"  .callout {{ font-size: 10.5px; font-weight: 600; fill: {t['fg']}; }}",
         f"  .foot {{ font-size: 9.5px; fill: {t['fg3']}; }}",
         "</style>",
         f'<rect width="{w}" height="{h}" fill="{t["bg"]}" rx="8" stroke="{t["border"]}" stroke-width="1"/>',
@@ -91,667 +198,281 @@ def svg_header(w: int, h: int, t: dict[str, str], title: str, subtitle: str) -> 
     ]
 
 
-# ---------------------------------------------------------------------------
-# Chart 1: Decode Speed (Lossy 14/14 + Lossless 6/6, horizontal paired bars)
-# ---------------------------------------------------------------------------
-LOSSY_DECODE = [
-    ("sc_2k_ui (1920²)", 592.8, 526.6, -11.1),
-    ("sc_2k_wiki (2560×1664)", 521.6, 462.2, -11.4),
-    ("sc_1k_term (1646×1062)", 356.7, 308.5, -13.6),
-    ("sc_3k_imac (2940×1912)", 287.0, 245.3, -14.6),
-    ("ph_2k_pt (1360×2048)", 283.8, 250.0, -11.9),
-    ("ph_512_cid (512²)", 280.7, 262.8, -6.4),
-    ("ph_576_baby (576²)", 271.8, 250.0, -8.3),
-    ("ph_2k_sq (2048²)", 261.7, 226.4, -13.5),
-    ("sc_4k_wiki (3508×2480)", 245.0, 222.8, -9.1),
-    ("ph_2k_32 (2048×1360)", 199.2, 176.6, -11.4),
-    ("ph_576_city (576²)", 134.2, 117.8, -12.4),
-    ("ph_2k_uw (2048×976)", 122.3, 105.6, -13.6),
-    ("ph_576_flowers (576²)", 111.3, 97.2, -12.6),
-    ("ph_2k_43 (2048×1536)", 63.7, 54.0, -15.2),
-]
-
-LOSSLESS_DECODE = [
-    ("sc_1k_term (1646×1062)", 1230.0, 994.5, -19.3),
-    ("sc_2k_wiki (2560×1664)", 558.0, 502.6, -10.0),
-    ("sc_3k_imac (2940×1912)", 440.4, 367.7, -16.5),
-    ("sc_4k_wiki (3508×2480)", 288.2, 259.7, -9.9),
-    ("ph_2k_32 (2048×1360)", 123.2, 80.6, -34.6),
-    ("ph_512_cid (512²)", 109.9, 105.7, -3.6),
-]
-
-
-def render_decode_speed(theme: str) -> str:
+def render_encode(theme: str, data: dict) -> str:
     t = THEMES[theme]
-    w, h = 920, 542
+    w, h = 940, 444
     out = svg_header(
         w,
         h,
         t,
-        "Decode Throughput: zenwebp 0.5.0 vs C libwebp 1.6.0",
-        "Single-threaded decode_rgba_into (identical bytes, 0-bit pixel-exact, runtime SIMD dispatch) · higher MPix/s is faster",
+        "WebP Encode Speed & Quality: zenwebp 0.6.0 vs libwebp 1.6.0",
+        "75 public images (78.1 MPix) · single-threaded · shipped runtime SIMD · bars > 1.0× = zenwebp faster",
     )
 
-    out += [
-        f'<rect x="652" y="18" width="12" height="12" rx="2" fill="{t["zen"]}"/>',
-        f'<text x="669" y="28" class="lbl" font-weight="600">zenwebp 0.5.0</text>',
-        f'<rect x="774" y="18" width="12" height="12" rx="2" fill="{t["lib"]}"/>',
-        f'<text x="791" y="28" class="lbl-muted">libwebp 1.6.0 (C)</text>',
-    ]
-
-    # Left panel: Lossy VP8 (14 images)
-    lx, ly, lw, lh = 20, 62, 475, 450
+    # Legend (top-right)
+    out.append(f'<rect x="650" y="16" width="12" height="10" rx="2" fill="{t["zen"]}"/>')
+    out.append('<text x="667" y="25" class="val">zenwebp 0.6.0</text>')
     out.append(
-        f'<rect x="{lx}" y="{ly}" width="{lw}" height="{lh}" rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="0.8"/>'
+        f'<line x1="762" y1="15" x2="762" y2="27" stroke="{t["baseline"]}" '
+        f'stroke-width="1.5" stroke-dasharray="3,2"/>'
     )
-    out.append(
-        f'<text x="{lx+14}" y="{ly+22}" class="panel-title">Lossy VP8 Decode (Q75 m4) — 14/14 faster (-6% to -15% time)</text>'
-    )
+    out.append('<text x="770" y="25" class="val-muted">libwebp 1.6.0 (1.0×)</text>')
 
-    bar_x0 = lx + 148
-    bar_w = 246
-    max_mp_lossy = 650.0
-    row_h = 26.5
-    top_y = ly + 36
-    axis_y = top_y + len(LOSSY_DECODE) * row_h
-
-    for tick in [0, 200, 400, 600]:
-        gx = bar_x0 + (tick / max_mp_lossy) * bar_w
-        out.append(
-            f'<line x1="{gx:.1f}" y1="{top_y-4}" x2="{gx:.1f}" y2="{axis_y:.1f}" stroke="{t["grid"]}" stroke-width="0.8"/>'
-        )
-        out.append(
-            f'<text x="{gx:.1f}" y="{axis_y + 13:.1f}" text-anchor="middle" class="tick">{tick}</text>'
-        )
-    out.append(
-        f'<text x="{bar_x0 + bar_w/2:.1f}" y="{axis_y + 29:.1f}" text-anchor="middle" class="tick">Throughput (MPix/s)</text>'
-    )
-
-    for i, (name, z_mp, l_mp, delta) in enumerate(LOSSY_DECODE):
-        ry = top_y + i * row_h
-        zw = (z_mp / max_mp_lossy) * bar_w
-        lw_bar = (l_mp / max_mp_lossy) * bar_w
-        out.append(
-            f'<text x="{bar_x0-8}" y="{ry+14:.1f}" text-anchor="end" class="lbl" font-size="10">{escape(name)}</text>'
-        )
-        out.append(
-            f'<rect x="{bar_x0}" y="{ry+2:.1f}" width="{zw:.1f}" height="8.5" rx="2" fill="{t["zen"]}"/>'
-        )
-        out.append(
-            f'<rect x="{bar_x0}" y="{ry+11.5:.1f}" width="{lw_bar:.1f}" height="7.5" rx="2" fill="{t["lib"]}"/>'
-        )
-        out.append(
-            f'<text x="{bar_x0 + zw + 5:.1f}" y="{ry+10.5:.1f}" class="val">{z_mp:.0f}</text>'
-        )
-        out.append(
-            f'<text x="{lx + lw - 12}" y="{ry+13.5:.1f}" text-anchor="end" class="win">{delta:.1f}%</text>'
-        )
-
-    # Right panel: Lossless VP8L (6 images)
-    rx, ry0, rw, rh = 510, 62, 390, 450
-    out.append(
-        f'<rect x="{rx}" y="{ry0}" width="{rw}" height="{rh}" rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="0.8"/>'
-    )
-    out.append(
-        f'<text x="{rx+14}" y="{ry0+22}" class="panel-title">Lossless VP8L Decode (m4) — 6/6 faster</text>'
-    )
-
-    rbar_x0 = rx + 142
-    rbar_w = 172
-    max_mp_ll = 1350.0
-    r_row_h = 47.0
-    r_top_y = ry0 + 44
-    r_axis_y = r_top_y + len(LOSSLESS_DECODE) * r_row_h - 6
-
-    for tick in [0, 400, 800, 1200]:
-        gx = rbar_x0 + (tick / max_mp_ll) * rbar_w
-        out.append(
-            f'<line x1="{gx:.1f}" y1="{r_top_y-6}" x2="{gx:.1f}" y2="{r_axis_y:.1f}" stroke="{t["grid"]}" stroke-width="0.8"/>'
-        )
-        lbl = f"{tick/1000:.1f}G" if tick >= 1000 else str(tick)
-        out.append(
-            f'<text x="{gx:.1f}" y="{r_axis_y + 14:.1f}" text-anchor="middle" class="tick">{lbl}</text>'
-        )
-    out.append(
-        f'<text x="{rbar_x0 + rbar_w/2:.1f}" y="{r_axis_y + 30:.1f}" text-anchor="middle" class="tick">Throughput (MPix/s)</text>'
-    )
-
-    for i, (name, z_mp, l_mp, delta) in enumerate(LOSSLESS_DECODE):
-        y = r_top_y + i * r_row_h
-        zw = (z_mp / max_mp_ll) * rbar_w
-        lw_bar = (l_mp / max_mp_ll) * rbar_w
-        out.append(
-            f'<text x="{rbar_x0-8}" y="{y+17:.1f}" text-anchor="end" class="lbl" font-size="10">{escape(name)}</text>'
-        )
-        out.append(
-            f'<rect x="{rbar_x0}" y="{y+2:.1f}" width="{zw:.1f}" height="12" rx="2" fill="{t["zen"]}"/>'
-        )
-        out.append(
-            f'<rect x="{rbar_x0}" y="{y+16:.1f}" width="{lw_bar:.1f}" height="10" rx="2" fill="{t["lib"]}"/>'
-        )
-        z_str = f"{z_mp/1000:.2f}G" if z_mp >= 1000 else f"{z_mp:.0f}"
-        out.append(
-            f'<text x="{rbar_x0 + zw + 5:.1f}" y="{y+12:.1f}" class="val">{z_str}</text>'
-        )
-        out.append(
-            f'<text x="{rx + rw - 12}" y="{y+23:.1f}" text-anchor="end" class="win">{delta:.1f}%</text>'
-        )
-
-    bx, by, bw, bh = rx + 14, ry0 + rh - 82, rw - 28, 68
-    out.append(
-        f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="5" fill="{t["win_bg"]}" stroke="{t["zen"]}" stroke-width="0.7" stroke-opacity="0.5"/>'
-    )
-    out.append(
-        f'<text x="{bx+12}" y="{by+20}" class="win" font-size="11">20 / 20 fixtures faster than C libwebp 1.6.0</text>'
-    )
-    out.append(
-        f'<text x="{bx+12}" y="{by+37}" class="lbl-muted" font-size="10">Lossy: -6.4% to -15.2% time · Lossless: -3.6% to -34.6%</text>'
-    )
-    out.append(
-        f'<text x="{bx+12}" y="{by+53}" class="lbl-muted" font-size="10">Streaming push_decoder peak RAM: 1.5 MB (vs 34 MB full frame)</text>'
-    )
-
-    out.append(
-        f'<text x="20" y="{h-11}" class="foot">zenwebp 0.5.0 (248c3a24) · AMD Ryzen 9 5900XT · zenbench interleaved (12 lossy / 16 lossless rounds) · % = wall-time delta vs libwebp</text>'
-    )
-    out.append("</svg>")
-    return "\n".join(out) + "\n"
-
-
-# ---------------------------------------------------------------------------
-# Chart 2: Multi-Metric Lossy BD-Rate (3 panels: CID22, CLIC2025, gb82-sc)
-# ---------------------------------------------------------------------------
-LOSSY_BD_PANELS = [
-    (
-        "CID22-512 Photos (41)",
-        [
-            ("m0", -9.67, -13.49, -10.05),
-            ("m2", +1.58, -0.45, -0.02),
-            ("m4", -0.67, -0.06, -0.42),
-            ("m5", -1.14, -1.39, -1.16),
-            ("m6", -1.00, -0.39, -0.67),
-        ],
-    ),
-    (
-        "CLIC2025 2K Photos (5)",
-        [
-            ("m0", -2.39, -8.61, -2.79),
-            ("m2", +2.82, -0.42, +0.35),
-            ("m4", -1.58, -0.02, -0.84),
-            ("m5", -1.64, -1.12, -1.14),
-            ("m6", -1.70, -0.92, -0.66),
-        ],
-    ),
-    (
-        "gb82-sc Screenshots (10)",
-        [
-            ("m0", -4.75, -7.63, -4.76),
-            ("m2", +4.17, +0.49, +3.39),
-            ("m4", -0.31, -0.47, -0.24),
-            ("m5", -2.35, -2.57, -2.31),
-            ("m6", -1.90, -2.36, -1.29),
-        ],
-    ),
-]
-
-
-def render_lossy_rd_metrics(theme: str) -> str:
-    t = THEMES[theme]
-    w, h = 920, 434
-    out = svg_header(
-        w,
-        h,
-        t,
-        "Lossy Compression vs C libwebp 1.6.0 — Three Independent Metrics",
-        "BD-rate bitrate delta across q = 10..95 (negative = zenwebp produces smaller files at equal perceptual quality)",
-    )
-
-    # Dedicated legend row cleanly below subtitle (zero title collision)
-    leg = [
-        (20, t["ssim2"], "fast-ssim2 (SSIMULACRA2)"),
-        (195, t["ba_p3"], "butteraugli 3-norm (pnorm_3)"),
-        (385, t["zensim"], "zensim-a (Revision-7 Profile A)"),
-    ]
-    for lx, col, name in leg:
-        out.append(f'<rect x="{lx}" y="57" width="11" height="11" rx="2" fill="{col}"/>')
-        out.append(f'<text x="{lx+16}" y="66.5" class="lbl" font-size="10.5">{escape(name)}</text>')
-
-    pw = 284
-    gap = 14
-    py0 = 82
-    ph = 318
-    xmin, xmax = -15.5, 6.8
-
-    for pi, (ptitle, rows) in enumerate(LOSSY_BD_PANELS):
-        px = 20 + pi * (pw + gap)
-        out.append(
-            f'<rect x="{px}" y="{py0}" width="{pw}" height="{ph}" rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="0.8"/>'
-        )
-        out.append(f'<text x="{px+12}" y="{py0+22}" class="panel-title">{escape(ptitle)}</text>')
-
-        plot_x0 = px + 36
-        plot_w = pw - 48
-        top_y = py0 + 40
-        group_h = 49.0
-
-        def map_x(val: float) -> float:
-            return plot_x0 + ((val - xmin) / (xmax - xmin)) * plot_w
-
-        x_zero = map_x(0.0)
-
-        out.append(
-            f'<rect x="{plot_x0:.1f}" y="{top_y-4}" width="{x_zero - plot_x0:.1f}" height="{len(rows)*group_h - 4:.1f}" fill="{t["win_bg"]}" opacity="0.45"/>'
-        )
-
-        for tick in [-15, -10, -5, 0, 5]:
-            gx = map_x(tick)
-            is_zero = tick == 0
-            stroke = t["axis"] if is_zero else t["grid"]
-            sw = "1.3" if is_zero else "0.8"
-            dash = ' stroke-dasharray="3,2"' if is_zero else ""
-            out.append(
-                f'<line x1="{gx:.1f}" y1="{top_y-4}" x2="{gx:.1f}" y2="{top_y + len(rows)*group_h - 4:.1f}" stroke="{stroke}" stroke-width="{sw}"{dash}/>'
-            )
-            lbl = "0%" if is_zero else f"{tick:+d}%"
-            out.append(
-                f'<text x="{gx:.1f}" y="{top_y + len(rows)*group_h + 11:.1f}" text-anchor="middle" class="tick">{lbl}</text>'
-            )
-
-        out.append(
-            f'<text x="{(plot_x0 + x_zero)/2:.1f}" y="{py0+ph-8}" text-anchor="middle" class="win" font-size="9.5">&lt;- zenwebp smaller</text>'
-        )
-        out.append(
-            f'<text x="{(x_zero + plot_x0 + plot_w)/2:.1f}" y="{py0+ph-8}" text-anchor="middle" class="loss" font-size="9.5">larger -&gt;</text>'
-        )
-
-        for gi, (m_lbl, ssim2, ba_p3, za) in enumerate(rows):
-            gy = top_y + gi * group_h
-            if gi > 0:
-                out.append(
-                    f'<line x1="{px+8}" y1="{gy-4:.1f}" x2="{px+pw-8}" y2="{gy-4:.1f}" stroke="{t["grid"]}" stroke-width="0.6"/>'
-                )
-            weight = "700" if m_lbl in ("m4", "m5") else "500"
-            out.append(
-                f'<text x="{plot_x0-7}" y="{gy+22:.1f}" text-anchor="end" class="lbl" font-weight="{weight}">{m_lbl}</text>'
-            )
-
-            bars = [(ssim2, t["ssim2"]), (ba_p3, t["ba_p3"]), (za, t["zensim"])]
-            for bi, (val, col) in enumerate(bars):
-                by = gy + bi * 12.5 + 2
-                xv = map_x(val)
-                bx = min(x_zero, xv)
-                bw = max(1.5, abs(xv - x_zero))
-                out.append(
-                    f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9.5" rx="1.5" fill="{col}"/>'
-                )
-                txt = f"{val:+.1f}%"
-                if val <= -10.5:
-                    out.append(
-                        f'<text x="{x_zero + 4:.1f}" y="{by+8.2:.1f}" text-anchor="start" class="win" font-size="9">{txt}</text>'
-                    )
-                elif val < 0:
-                    out.append(
-                        f'<text x="{bx - 3.5:.1f}" y="{by+8.2:.1f}" text-anchor="end" class="lbl-muted" font-size="9">{txt}</text>'
-                    )
-                else:
-                    out.append(
-                        f'<text x="{bx + bw + 3.5:.1f}" y="{by+8.2:.1f}" text-anchor="start" class="loss" font-size="9">{txt}</text>'
-                    )
-
-    out.append(
-        f'<text x="20" y="{h-11}" class="foot">zenwebp 0.5.0 (248c3a24) vs C libwebp 1.6.0 · score-only metrics: fast-ssim2 0.9.1, butteraugli 0.9.3 (pnorm_3), zensim-a (Rev-7 Profile A)</text>'
-    )
-    out.append("</svg>")
-    return "\n".join(out) + "\n"
-
-
-# ---------------------------------------------------------------------------
-# Chart 3: Lossy Encoder Effort Frontier (Time vs BD-rate vs libwebp m4)
-# ---------------------------------------------------------------------------
-PARETO_PANELS = [
-    (
-        "Lossy Photos (CID22-512, 41 images)",
-        [
-            ("m0", 0.459, +18.74),
-            ("m2", 0.427, +5.66),
-            ("m4", 1.131, -0.67),
-            ("m5", 1.222, -2.76),
-            ("m6", 2.318, -4.88),
-        ],
-        [
-            ("m0", 0.252, +31.30),
-            ("m2", 0.412, +4.00),
-            ("m4", 1.000, 0.00),
-            ("m5", 1.084, -1.63),
-            ("m6", 1.705, -3.92),
-        ],
-        # Hand-verified zero-overlap (dx, dy, anchor, draw_leader)
+    # Two side-by-side panels
+    panels = [
         {
-            ("zen", "m0"): (9, 3, "start", False),
-            ("zen", "m2"): (9, -5, "start", False),
-            ("zen", "m4"): (12, -16, "start", True),
-            ("zen", "m5"): (-12, 22, "end", True),
-            ("zen", "m6"): (8, -16, "end", True),
-            ("lib", "m0"): (9, 4, "start", False),
-            ("lib", "m2"): (-9, 11, "end", False),
-            ("lib", "m4"): (-9, 10, "end", False),
-            ("lib", "m5"): (-12, -16, "end", True),
-            ("lib", "m6"): (0, 15, "middle", False),
+            "x": 20,
+            "w": 442,
+            "title": "Lossy (VP8) Encode — m0 to m6",
+            "sub": "q=75 speedup (75/75 faster at every mode) · 7-QP Mean5 BD-rate",
+            "max_x": 1.65,
+            "ticks": [0.0, 0.5, 1.0, 1.5],
+            "kind": "lossy",
         },
-        (-9.0, 35.0),
-    ),
-    (
-        "Lossy Screenshots (gb82-sc, 10 images)",
-        [
-            ("m0", 0.514, +28.93),
-            ("m2", 0.440, +7.53),
-            ("m4", 1.133, -0.31),
-            ("m5", 1.258, -2.20),
-            ("m6", 2.087, -3.62),
-        ],
-        [
-            ("m0", 0.277, +34.92),
-            ("m2", 0.425, +3.59),
-            ("m4", 1.000, 0.00),
-            ("m5", 1.105, +0.17),
-            ("m6", 1.495, -1.68),
-        ],
         {
-            ("zen", "m0"): (9, 3, "start", False),
-            ("zen", "m2"): (9, -4, "start", False),
-            ("zen", "m4"): (14, -16, "start", True),
-            ("zen", "m5"): (-8, 22, "end", True),
-            ("zen", "m6"): (8, -16, "end", True),
-            ("lib", "m0"): (9, 4, "start", False),
-            ("lib", "m2"): (-9, 11, "end", False),
-            ("lib", "m4"): (-9, 11, "end", False),
-            ("lib", "m5"): (-10, -16, "end", True),
-            ("lib", "m6"): (0, 15, "middle", False),
+            "x": 478,
+            "w": 442,
+            "title": "Lossless (VP8L) Encode — m0 to m6 + q100",
+            "sub": "100% pixel-exact via libwebp decode · total size delta",
+            "max_x": 2.50,
+            "ticks": [0.0, 0.5, 1.0, 1.5, 2.0, 2.5],
+            "kind": "lossless",
         },
-        (-8.0, 38.0),
-    ),
-]
-
-
-def render_encode_pareto(theme: str) -> str:
-    t = THEMES[theme]
-    w, h = 920, 400
-    out = svg_header(
-        w,
-        h,
-        t,
-        "Lossy Encoder Effort Frontier: Time vs Compression (m0 to m6)",
-        "Relative to C libwebp 1.6.0 m4 = (1.0x time, 0% size) · lower-left is better · zenwebp m6 extends WebP Pareto frontier",
-    )
-
-    out += [
-        f'<line x1="635" y1="24" x2="657" y2="24" stroke="{t["zen"]}" stroke-width="2.5"/>',
-        f'<circle cx="646" cy="24" r="4" fill="{t["zen"]}"/>',
-        f'<text x="664" y="28" class="lbl" font-weight="600">zenwebp 0.5.0</text>',
-        f'<line x1="766" y1="24" x2="788" y2="24" stroke="{t["lib_line"]}" stroke-width="2" stroke-dasharray="4,3"/>',
-        f'<rect x="773.5" y="20.5" width="7" height="7" fill="{t["lib_line"]}"/>',
-        f'<text x="795" y="28" class="lbl-muted">libwebp 1.6.0</text>',
     ]
 
-    pw = 432
-    gap = 16
-    py0 = 62
-    ph = 304
+    panel_y = 62
+    panel_h = 312
 
-    for pi, (ptitle, zen_pts, lib_pts, offsets, (ymin, ymax)) in enumerate(PARETO_PANELS):
-        px = 20 + pi * (pw + gap)
+    for p in panels:
+        px, pw = p["x"], p["w"]
         out.append(
-            f'<rect x="{px}" y="{py0}" width="{pw}" height="{ph}" rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="0.8"/>'
+            f'<rect x="{px}" y="{panel_y}" width="{pw}" height="{panel_h}" '
+            f'rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="1"/>'
         )
-        out.append(f'<text x="{px+14}" y="{py0+22}" class="panel-title">{escape(ptitle)}</text>')
+        out.append(f'<text x="{px + 14}" y="{panel_y + 22}" class="panel-title">{escape(p["title"])}</text>')
+        out.append(f'<text x="{px + 14}" y="{panel_y + 37}" class="panel-sub">{escape(p["sub"])}</text>')
 
-        x0, x1 = px + 56, px + pw - 22
-        y0, y1 = py0 + 36, py0 + ph - 40
-        log_min, log_max = math.log(0.20), math.log(2.85)
+        label_w = 88 if p["kind"] == "lossy" else 74
+        right_pad = 128 if p["kind"] == "lossy" else 118
+        bx0 = px + 14 + label_w
+        bw = pw - 14 - label_w - right_pad
+        by_top = panel_y + 52
+        by_bot = panel_y + panel_h - 26
 
-        def mx(v: float) -> float:
-            return x0 + ((math.log(v) - log_min) / (log_max - log_min)) * (x1 - x0)
+        # Grid lines + ticks
+        for tk in p["ticks"]:
+            tx = bx0 + (tk / p["max_x"]) * bw
+            is_one = abs(tk - 1.0) < 1e-6
+            stroke = t["baseline"] if is_one else t["grid"]
+            sw = "1.5" if is_one else "1"
+            dash = ' stroke-dasharray="4,3"' if is_one else ""
+            out.append(
+                f'<line x1="{tx:.1f}" y1="{by_top}" x2="{tx:.1f}" y2="{by_bot}" '
+                f'stroke="{stroke}" stroke-width="{sw}"{dash}/>'
+            )
+            lbl = "1.0×" if is_one else (f"{tk:.1f}×" if tk > 0 else "0×")
+            out.append(f'<text x="{tx:.1f}" y="{by_bot + 14}" text-anchor="middle" class="tick">{lbl}</text>')
 
-        def my(v: float) -> float:
-            return y1 - ((v - ymin) / (ymax - ymin)) * (y1 - y0)
-
-        for yv in [-5, 0, 5, 10, 15, 20, 25, 30, 35]:
-            if ymin <= yv <= ymax:
-                yy = my(yv)
-                is_zero = yv == 0
-                stroke = t["axis"] if is_zero else t["grid"]
-                sw = "1.2" if is_zero else "0.7"
-                dash = ' stroke-dasharray="3,2"' if is_zero else ""
+        if p["kind"] == "lossy":
+            rows = data["lossy"]
+            row_h = (by_bot - by_top) / len(rows)
+            bar_h = 18
+            for i, r in enumerate(rows):
+                cy = by_top + (i + 0.5) * row_h
+                bar_y = cy - bar_h / 2
+                is_def = "(default)" in r["method"]
+                m_lbl = r["method"].replace(" (best)", "")
+                cls = "lbl-bold" if is_def else "lbl"
                 out.append(
-                    f'<line x1="{x0}" y1="{yy:.1f}" x2="{x1}" y2="{yy:.1f}" stroke="{stroke}" stroke-width="{sw}"{dash}/>'
+                    f'<text x="{bx0 - 8}" y="{cy + 4:.1f}" text-anchor="end" class="{cls}">{escape(m_lbl)}</text>'
                 )
-                lbl = "0%" if is_zero else f"{yv:+d}%"
+                bar_w = (r["speedup"] / p["max_x"]) * bw
                 out.append(
-                    f'<text x="{x0-7}" y="{yy+3.5:.1f}" text-anchor="end" class="tick">{lbl}</text>'
+                    f'<rect x="{bx0:.1f}" y="{bar_y:.1f}" width="{bar_w:.1f}" height="{bar_h}" '
+                    f'rx="3" fill="{t["zen"]}" opacity="{"1.0" if is_def else "0.88"}"/>'
                 )
-
-        for xv in [0.25, 0.5, 1.0, 1.5, 2.0, 2.5]:
-            xx = mx(xv)
-            is_one = abs(xv - 1.0) < 1e-6
-            stroke = t["axis"] if is_one else t["grid"]
-            sw = "1.2" if is_one else "0.7"
-            dash = ' stroke-dasharray="3,2"' if is_one else ""
-            out.append(
-                f'<line x1="{xx:.1f}" y1="{y0}" x2="{xx:.1f}" y2="{y1}" stroke="{stroke}" stroke-width="{sw}"{dash}/>'
-            )
-            lbl = "1x" if is_one else f"{xv:g}x"
-            out.append(
-                f'<text x="{xx:.1f}" y="{y1+14}" text-anchor="middle" class="tick">{lbl}</text>'
-            )
-
-        out.append(
-            f'<text x="{(x0+x1)/2:.1f}" y="{py0+ph-8}" text-anchor="middle" class="lbl-muted" font-size="10">Relative encode time vs libwebp m4 (log scale)</text>'
-        )
-        out.append(
-            f'<text transform="rotate(-90)" x="{-(y0+y1)/2:.1f}" y="{px+15}" text-anchor="middle" class="lbl-muted" font-size="10">SSIMULACRA2 BD-rate vs libwebp m4</text>'
-        )
-
-        lcoords = [(mx(rt), my(bd)) for _, rt, bd in lib_pts]
-        out.append(
-            f'<polyline fill="none" stroke="{t["lib_line"]}" stroke-width="1.8" stroke-dasharray="5,3" points="'
-            + " ".join(f"{x:.1f},{y:.1f}" for x, y in lcoords)
-            + '"/>'
-        )
-        zcoords = [(mx(rt), my(bd)) for _, rt, bd in zen_pts]
-        out.append(
-            f'<polyline fill="none" stroke="{t["zen"]}" stroke-width="2.4" points="'
-            + " ".join(f"{x:.1f},{y:.1f}" for x, y in zcoords)
-            + '"/>'
-        )
-
-        for (m, _, _), (cx, cy) in zip(lib_pts, lcoords):
-            out.append(
-                f'<rect x="{cx-3.5:.1f}" y="{cy-3.5:.1f}" width="7" height="7" fill="{t["lib_line"]}" stroke="{t["panel_bg"]}" stroke-width="1"/>'
-            )
-            dx, dy, anc, leader = offsets[("lib", m)]
-            if leader:
+                # Right-aligned speedup + BD-rate badge
+                pill_x = bx0 + bw + 8
+                pill_w = right_pad - 18
                 out.append(
-                    f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{cx+dx*0.7:.1f}" y2="{cy+dy*0.7:.1f}" stroke="{t["lib_line"]}" stroke-width="0.7" opacity="0.7"/>'
+                    f'<rect x="{pill_x:.1f}" y="{bar_y:.1f}" width="{pill_w:.1f}" height="{bar_h}" '
+                    f'rx="4" fill="{t["pill_bg"]}" stroke="{t["pill_border"]}" stroke-width="1"/>'
                 )
-            out.append(
-                f'<text x="{cx+dx:.1f}" y="{cy+dy:.1f}" text-anchor="{anc}" class="lbl-muted" font-size="9.5">{m}</text>'
-            )
-
-        for (m, _, bd), (cx, cy) in zip(zen_pts, zcoords):
-            out.append(
-                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.5" fill="{t["zen"]}" stroke="{t["panel_bg"]}" stroke-width="1.2"/>'
-            )
-            dx, dy, anc, leader = offsets[("zen", m)]
-            if leader:
+                txt = f"{r['speedup']:.2f}×  ·  {r['mean5']}"
                 out.append(
-                    f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{cx+dx*0.7:.1f}" y2="{cy+dy*0.7:.1f}" stroke="{t["zen"]}" stroke-width="0.8" opacity="0.7"/>'
+                    f'<text x="{pill_x + pill_w / 2:.1f}" y="{cy + 3.5:.1f}" '
+                    f'text-anchor="middle" class="win">{escape(txt)}</text>'
                 )
-            txt = f"{m} ({bd:+.1f}%)" if m in ("m5", "m6") else m
-            out.append(
-                f'<text x="{cx+dx:.1f}" y="{cy+dy:.1f}" text-anchor="{anc}" class="win" font-size="10">{txt}</text>'
-            )
+        else:
+            rows = data["lossless"]
+            row_h = (by_bot - by_top) / len(rows)
+            bar_h = 16
+            for i, r in enumerate(rows):
+                cy = by_top + (i + 0.5) * row_h
+                bar_y = cy - bar_h / 2
+                is_def = r["label"] == "m4 q75"
+                lbl = "m4 (def)" if is_def else r["label"]
+                cls = "lbl-bold" if is_def else "lbl"
+                out.append(
+                    f'<text x="{bx0 - 8}" y="{cy + 4:.1f}" text-anchor="end" class="{cls}">{escape(lbl)}</text>'
+                )
+                bar_w = (r["speedup"] / p["max_x"]) * bw
+                out.append(
+                    f'<rect x="{bx0:.1f}" y="{bar_y:.1f}" width="{bar_w:.1f}" height="{bar_h}" '
+                    f'rx="3" fill="{t["zen"]}" opacity="{"1.0" if is_def else "0.88"}"/>'
+                )
+                pill_x = bx0 + bw + 8
+                pill_w = right_pad - 18
+                out.append(
+                    f'<rect x="{pill_x:.1f}" y="{bar_y:.1f}" width="{pill_w:.1f}" height="{bar_h}" '
+                    f'rx="4" fill="{t["pill_bg"]}" stroke="{t["pill_border"]}" stroke-width="1"/>'
+                )
+                txt = f"{r['speedup']:.2f}×  ·  {r['size_delta']}"
+                out.append(
+                    f'<text x="{pill_x + pill_w / 2:.1f}" y="{cy + 3.5:.1f}" '
+                    f'text-anchor="middle" class="win">{escape(txt)}</text>'
+                )
+
+    # Bottom highlight callout bar
+    cy = 386
+    out.append(
+        f'<rect x="20" y="{cy}" width="900" height="28" rx="6" '
+        f'fill="{t["callout_bg"]}" stroke="{t["callout_border"]}" stroke-width="1"/>'
+    )
+    callout = (
+        f"Cross-method highlight: zenwebp m5 beats libwebp 1.6.0 m6 quality "
+        f"({data['m5_vs_m6_bdrate']} Mean5 BD-rate) at {data['m5_vs_m6_speedup']:.2f}× speed "
+        f"— and runs 1.17× faster than libwebp m4."
+    )
+    out.append(f'<text x="470" y="{cy + 18}" text-anchor="middle" class="callout">{escape(callout)}</text>')
 
     out.append(
-        f'<text x="20" y="{h-11}" class="foot">Takeaway: on lossy, m2 dominates m0 in both speed and size; m5-m6 extend the frontier past libwebp m6 (especially on screenshots).</text>'
+        '<text x="20" y="432" class="foot">'
+        "Source: benchmarks/vs_libwebp_2026-12-27.md · CMake Release libwebp v1.6.0 (4fa2191) · "
+        "Reproduce: ./benchmarks/libwebp-study/run.sh"
+        "</text>"
     )
     out.append("</svg>")
     return "\n".join(out) + "\n"
 
 
-# ---------------------------------------------------------------------------
-# Chart 4: Lossless Compression vs libwebp (4 corpora, m0 / m4 / m6 + speed)
-# ---------------------------------------------------------------------------
-LOSSLESS_DATA = [
-    ("gb82-sc screenshots (10)", -51.84, +1.74, +0.08, -0.22),
-    ("Web/Wikimedia RGBA (6)", -37.77, +0.03, -0.04, -0.04),
-    ("CLIC2025 2K photos (5)", -2.18, -0.01, +0.00, -2.68),
-    ("CID22-512 photos (41)", -1.62, +0.03, +0.01, -0.17),
-]
-
-LOSSLESS_SPEED = [
-    ("ph_512 m0 (fast)", 24.5, 29.6, 0.83),
-    ("sc_1k m0 (fast)", 21.4, 17.3, 1.24),
-    ("sc_2k m0 (fast)", 69.7, 56.2, 1.24),
-    ("ph_512 m4 (default)", 143.7, 113.2, 1.27),
-    ("sc_1k m4 (default)", 77.4, 63.3, 1.22),
-    ("ph_512 m5", 488.2, 408.0, 1.20),
-    ("ph_512 m6 (best)", 491.8, 393.9, 1.25),
-    ("sc_2k m6 (best)", 1040.0, 767.7, 1.35),
-]
-
-
-def render_lossless_encode(theme: str) -> str:
+def render_decode(theme: str, data: dict) -> str:
     t = THEMES[theme]
-    w, h = 920, 360
+    # Select the 9 clean non-redundant decode rows (into paths across VP8, VP8+ALPH, VP8L)
+    wanted = [
+        ("VP8", "VP8 libwebp-enc RGB into", "VP8 RGB (libwebp-enc)"),
+        ("VP8", "VP8 libwebp-enc RGBA into", "VP8 RGBA (libwebp-enc)"),
+        ("VP8", "VP8 zenwebp-enc RGB into", "VP8 RGB (zenwebp-enc)"),
+        ("VP8", "VP8 zenwebp-enc RGBA into", "VP8 RGBA (zenwebp-enc)"),
+        ("ALPHA", "VP8+ALPH RGBA into", "VP8+ALPH RGBA (lossy + alpha)"),
+        ("VP8L", "VP8L libwebp-enc RGB into", "VP8L RGB (libwebp-enc)"),
+        ("VP8L", "VP8L libwebp-enc RGBA into", "VP8L RGBA (libwebp-enc)"),
+        ("VP8L", "VP8L zenwebp-enc RGB into", "VP8L RGB (zenwebp-enc)"),
+        ("VP8L", "VP8L zenwebp-enc RGBA into", "VP8L RGBA (zenwebp-enc)"),
+    ]
+    by_case = {r["case"]: r for r in data["decode"]}
+    rows = []
+    for grp, key, label in wanted:
+        r = by_case[key]
+        rows.append((grp, label, r["zen_mps"], r["lib_mps"], r["speedup"], r["faster"]))
+
+    w, h = 940, 444
     out = svg_header(
         w,
         h,
         t,
-        "Lossless VP8L Encode: Compression & Speed vs C libwebp 1.6.0",
-        "62 images verified 0-bit pixel-exact through both decoders (q75, exact=true) · m0 cuts screenshot size by 38-52%",
+        "WebP Decode Throughput: zenwebp 0.6.0 vs libwebp 1.6.0",
+        "75 public images (78.1 MPix) · single-threaded · shipped runtime SIMD · 0 pixel diffs across all 300 streams",
     )
 
-    lx, ly, lw, lh = 20, 62, 465, 264
+    # Legend
+    out.append(f'<rect x="688" y="16" width="12" height="10" rx="2" fill="{t["zen"]}"/>')
+    out.append('<text x="705" y="25" class="val">zenwebp 0.6.0</text>')
+    out.append(f'<rect x="802" y="16" width="12" height="10" rx="2" fill="{t["lib"]}"/>')
+    out.append('<text x="819" y="25" class="val-muted">libwebp 1.6.0</text>')
+
+    panel_x, panel_y, panel_w, panel_h = 20, 62, 900, 344
     out.append(
-        f'<rect x="{lx}" y="{ly}" width="{lw}" height="{lh}" rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="0.8"/>'
-    )
-    out.append(
-        f'<text x="{lx+14}" y="{ly+22}" class="panel-title">Output Size Delta vs libwebp (% — negative is smaller)</text>'
+        f'<rect x="{panel_x}" y="{panel_y}" width="{panel_w}" height="{panel_h}" '
+        f'rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="1"/>'
     )
 
-    out += [
-        f'<rect x="{lx+14}" y="{ly+32}" width="10" height="10" rx="2" fill="{t["zen"]}"/>',
-        f'<text x="{lx+28}" y="{ly+40.5}" class="lbl" font-size="10">m0 (fast)</text>',
-        f'<rect x="{lx+94}" y="{ly+32}" width="10" height="10" rx="2" fill="{t["ba_p3"]}"/>',
-        f'<text x="{lx+108}" y="{ly+40.5}" class="lbl" font-size="10">m4 (default)</text>',
-        f'<rect x="{lx+190}" y="{ly+32}" width="10" height="10" rx="2" fill="{t["zensim"]}"/>',
-        f'<text x="{lx+204}" y="{ly+40.5}" class="lbl" font-size="10">m6 (best)</text>',
-    ]
+    bx0 = 236
+    bw = 540
+    max_mps = 350.0
+    ticks = [0, 50, 100, 150, 200, 250, 300, 350]
+    y_top = panel_y + 18
+    y_bot = panel_y + panel_h - 26
 
-    px0 = lx + 162
-    pw = 285
-    xmin, xmax = -58.0, 8.0
-    top_y = ly + 56
-    grp_h = 46.0
-
-    def map_x(val: float) -> float:
-        return px0 + ((val - xmin) / (xmax - xmin)) * pw
-
-    xz = map_x(0.0)
-    out.append(
-        f'<rect x="{px0:.1f}" y="{top_y-4}" width="{xz - px0:.1f}" height="{len(LOSSLESS_DATA)*grp_h - 4:.1f}" fill="{t["win_bg"]}" opacity="0.45"/>'
-    )
-
-    for tick in [-50, -40, -30, -20, -10, 0]:
-        gx = map_x(tick)
-        is_z = tick == 0
+    # Grid lines
+    for tk in ticks:
+        tx = bx0 + (tk / max_mps) * bw
         out.append(
-            f'<line x1="{gx:.1f}" y1="{top_y-4}" x2="{gx:.1f}" y2="{top_y + len(LOSSLESS_DATA)*grp_h - 4:.1f}" stroke="{t["axis"] if is_z else t["grid"]}" stroke-width="{"1.2" if is_z else "0.7"}"{" stroke-dasharray=\"3,2\"" if is_z else ""}/>'
+            f'<line x1="{tx:.1f}" y1="{y_top}" x2="{tx:.1f}" y2="{y_bot}" '
+            f'stroke="{t["grid"]}" stroke-width="1"/>'
         )
         out.append(
-            f'<text x="{gx:.1f}" y="{top_y + len(LOSSLESS_DATA)*grp_h + 10:.1f}" text-anchor="middle" class="tick">{"0%" if is_z else f"{tick}%"}</text>'
+            f'<text x="{tx:.1f}" y="{y_bot + 15}" text-anchor="middle" class="tick">{tk} MP/s</text>'
         )
 
-    for i, (cname, m0, m4, _m5, m6) in enumerate(LOSSLESS_DATA):
-        gy = top_y + i * grp_h
-        if i > 0:
+    # Layout rows with subtle group spacing
+    cur_y = y_top + 6
+    row_step = 30
+    group_gap = 12
+    prev_grp = None
+    pill_x = bx0 + bw + 56
+    pill_w = 72
+
+    for grp, label, zen_mps, lib_mps, speedup, faster in rows:
+        if prev_grp is not None and grp != prev_grp:
+            sep_y = cur_y + 1
             out.append(
-                f'<line x1="{lx+10}" y1="{gy-4:.1f}" x2="{lx+lw-10}" y2="{gy-4:.1f}" stroke="{t["grid"]}" stroke-width="0.6"/>'
+                f'<line x1="{panel_x + 14}" y1="{sep_y:.1f}" x2="{panel_x + panel_w - 14}" '
+                f'y2="{sep_y:.1f}" stroke="{t["border"]}" stroke-width="1" stroke-dasharray="3,3"/>'
             )
+            cur_y += group_gap
+        prev_grp = grp
+
+        is_alpha = grp == "ALPHA"
+        lbl_cls = "lbl-bold" if is_alpha else "lbl"
         out.append(
-            f'<text x="{px0-8}" y="{gy+21:.1f}" text-anchor="end" class="lbl" font-size="10">{escape(cname)}</text>'
-        )
-        for bi, (val, col) in enumerate([(m0, t["zen"]), (m4, t["ba_p3"]), (m6, t["zensim"])]):
-            by = gy + bi * 12.0 + 1
-            xv = map_x(val)
-            bx = min(xz, xv)
-            bw = max(1.8, abs(xv - xz))
-            out.append(
-                f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9" rx="1.5" fill="{col}"/>'
-            )
-            txt = f"{val:+.1f}%" if abs(val) >= 0.05 else "0.0%"
-            if val <= -25.0:
-                out.append(
-                    f'<text x="{bx + 5:.1f}" y="{by+7.8:.1f}" text-anchor="start" fill="{t["zen_ink"]}" font-size="9" font-weight="700">{txt}</text>'
-                )
-            elif val < -0.05:
-                out.append(
-                    f'<text x="{bx - 4:.1f}" y="{by+7.8:.1f}" text-anchor="end" class="win" font-size="9">{txt}</text>'
-                )
-            else:
-                cls = "loss" if val >= 0.5 else "lbl-muted"
-                out.append(
-                    f'<text x="{bx + bw + 4:.1f}" y="{by+7.8:.1f}" text-anchor="start" class="{cls}" font-size="9">{txt}</text>'
-                )
-
-    rx, ry0, rw, rh = 500, 62, 400, 264
-    out.append(
-        f'<rect x="{rx}" y="{ry0}" width="{rw}" height="{rh}" rx="6" fill="{t["panel_bg"]}" stroke="{t["border"]}" stroke-width="0.8"/>'
-    )
-    out.append(
-        f'<text x="{rx+14}" y="{ry0+22}" class="panel-title">Encode Wall Ratio vs libwebp (1.0x = parity)</text>'
-    )
-
-    rpx0 = rx + 132
-    rpw = 220
-    rmax = 1.60
-    rtop = ry0 + 40
-    rstep = 25.0
-
-    def rmx(v: float) -> float:
-        return rpx0 + (v / rmax) * rpw
-
-    x1 = rmx(1.0)
-    out.append(
-        f'<rect x="{rpx0:.1f}" y="{rtop-4}" width="{x1 - rpx0:.1f}" height="{len(LOSSLESS_SPEED)*rstep - 2:.1f}" fill="{t["win_bg"]}" opacity="0.45"/>'
-    )
-    for tick in [0.0, 0.5, 1.0, 1.5]:
-        gx = rmx(tick)
-        is_one = abs(tick - 1.0) < 1e-6
-        out.append(
-            f'<line x1="{gx:.1f}" y1="{rtop-4}" x2="{gx:.1f}" y2="{rtop + len(LOSSLESS_SPEED)*rstep - 2:.1f}" stroke="{t["axis"] if is_one else t["grid"]}" stroke-width="{"1.2" if is_one else "0.7"}"{" stroke-dasharray=\"3,2\"" if is_one else ""}/>'
-        )
-        out.append(
-            f'<text x="{gx:.1f}" y="{rtop + len(LOSSLESS_SPEED)*rstep + 11:.1f}" text-anchor="middle" class="tick">{tick:g}x</text>'
+            f'<text x="{bx0 - 12}" y="{cur_y + 13:.1f}" text-anchor="end" class="{lbl_cls}">{escape(label)}</text>'
         )
 
-    for i, (lbl, _z_ms, _l_ms, ratio) in enumerate(LOSSLESS_SPEED):
-        y = rtop + i * rstep
-        bw = (ratio / rmax) * rpw
-        col = t["zen"] if ratio <= 1.0 else t["lib"]
+        zen_w = (zen_mps / max_mps) * bw
+        lib_w = (lib_mps / max_mps) * bw
+        # Top bar: zenwebp
         out.append(
-            f'<text x="{rpx0-8}" y="{y+12:.1f}" text-anchor="end" class="lbl" font-size="10">{escape(lbl)}</text>'
+            f'<rect x="{bx0}" y="{cur_y:.1f}" width="{zen_w:.1f}" height="10" rx="2" fill="{t["zen"]}"/>'
         )
         out.append(
-            f'<rect x="{rpx0}" y="{y+2:.1f}" width="{bw:.1f}" height="13" rx="2" fill="{col}"/>'
+            f'<text x="{bx0 + zen_w + 6:.1f}" y="{cur_y + 8.5:.1f}" class="val">{zen_mps:.0f}</text>'
         )
-        cls = "win" if ratio <= 1.0 else "val"
+        # Bottom bar: libwebp
         out.append(
-            f'<text x="{rpx0 + bw + 5:.1f}" y="{y+12:.1f}" class="{cls}" font-size="10">{ratio:.2f}x</text>'
+            f'<rect x="{bx0}" y="{cur_y + 12:.1f}" width="{lib_w:.1f}" height="9" rx="2" fill="{t["lib"]}"/>'
         )
+        out.append(
+            f'<text x="{bx0 + lib_w + 6:.1f}" y="{cur_y + 20:.1f}" class="val-muted">{lib_mps:.0f}</text>'
+        )
+
+        # Speedup badge
+        out.append(
+            f'<rect x="{pill_x}" y="{cur_y + 1.5:.1f}" width="{pill_w}" height="18" '
+            f'rx="4" fill="{t["pill_bg"]}" stroke="{t["pill_border"]}" stroke-width="1"/>'
+        )
+        out.append(
+            f'<text x="{pill_x + pill_w / 2:.1f}" y="{cur_y + 14:.1f}" '
+            f'text-anchor="middle" class="win">{speedup:.2f}×</text>'
+        )
+
+        cur_y += row_step
 
     out.append(
-        f'<text x="20" y="{h-11}" class="foot">zenwebp 0.5.0 (248c3a24) · Note: sc_2k_wiki m2/m4 are 2.14x/1.84x (full table in benchmarks/vs_libwebp_2026-12-10.md); m5/m6 match or beat size at 1.20-1.72x.</text>'
+        '<text x="20" y="428" class="foot">'
+        "Source: benchmarks/vs_libwebp_2026-12-27.md · Throughput in MP/s (higher = faster) · "
+        "Reproduce: ./benchmarks/libwebp-study/run.sh"
+        "</text>"
     )
     out.append("</svg>")
     return "\n".join(out) + "\n"
@@ -759,18 +480,13 @@ def render_lossless_encode(theme: str) -> str:
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    charts = [
-        ("decode_speed", render_decode_speed),
-        ("lossy_rd_metrics", render_lossy_rd_metrics),
-        ("encode_pareto", render_encode_pareto),
-        ("lossless_encode", render_lossless_encode),
-    ]
-    for name, fn in charts:
+    data = parse_study(STUDY_MD)
+    for name, fn in [("encode", render_encode), ("decode", render_decode)]:
         for theme in ("light", "dark"):
+            svg = fn(theme, data)
             path = OUT_DIR / f"{name}_{theme}.svg"
-            svg = fn(theme)
             path.write_text(svg, encoding="utf-8")
-            print(f"wrote {path} ({len(svg)} bytes)")
+            print(f"wrote {path.relative_to(ROOT.parent)} ({len(svg)} bytes)")
 
 
 if __name__ == "__main__":
