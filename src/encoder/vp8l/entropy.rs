@@ -1419,6 +1419,8 @@ pub fn print_entropy_stats() {
 mod tests {
     use super::*;
     use crate::encoder::vp8l::types::make_argb;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     #[test]
     fn test_fast_slog2() {

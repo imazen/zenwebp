@@ -207,11 +207,16 @@ impl<'a> super::Vp8Encoder<'a> {
     }
 
     pub(super) fn write_macroblock_header(&mut self, macroblock_info: &MacroblockInfo, mbx: usize) {
+        use crate::encoder::arithmetic::{TreeCode, compile_tree};
+        const SEG_CODES: [TreeCode; 4] = compile_tree(&SEGMENT_ID_TREE);
+        const YMODE_CODES: [TreeCode; 5] = compile_tree(&KEYFRAME_YMODE_TREE);
+        const BPRED_CODES: [TreeCode; 10] = compile_tree(&KEYFRAME_BPRED_MODE_TREE);
+        const UV_CODES: [TreeCode; 4] = compile_tree(&KEYFRAME_UV_MODE_TREE);
+
         if self.segments_enabled && self.segments_update_map {
-            // Write segment ID using the segment tree
-            let segment_id = macroblock_info.segment_id.unwrap_or(0) as i8;
+            let segment_id = macroblock_info.segment_id.unwrap_or(0);
             self.encoder
-                .write_with_tree(&SEGMENT_ID_TREE, &self.segment_tree_probs, segment_id);
+                .write_tree_code(SEG_CODES[segment_id], &self.segment_tree_probs);
         }
 
         if let Some(prob) = self.macroblock_no_skip_coeff {
@@ -220,10 +225,9 @@ impl<'a> super::Vp8Encoder<'a> {
         }
 
         // encode macroblock info y mode using KEYFRAME_YMODE_TREE
-        self.encoder.write_with_tree(
-            &KEYFRAME_YMODE_TREE,
+        self.encoder.write_tree_code(
+            YMODE_CODES[macroblock_info.luma_mode as usize],
             &KEYFRAME_YMODE_PROBS,
-            macroblock_info.luma_mode as i8,
         );
 
         match macroblock_info.luma_mode.into_intra() {
@@ -236,11 +240,8 @@ impl<'a> super::Vp8Encoder<'a> {
                             let top = self.top_b_pred[mbx * 4 + x];
                             let probs = &KEYFRAME_BPRED_MODE_PROBS[top as usize][left as usize];
                             let intra_mode = bpred[y * 4 + x];
-                            self.encoder.write_with_tree(
-                                &KEYFRAME_BPRED_MODE_TREE,
-                                probs,
-                                intra_mode as i8,
-                            );
+                            self.encoder
+                                .write_tree_code(BPRED_CODES[intra_mode as usize], probs);
                             left = intra_mode;
                             self.top_b_pred[mbx * 4 + x] = intra_mode;
                         }
@@ -263,10 +264,9 @@ impl<'a> super::Vp8Encoder<'a> {
         }
 
         // encode macroblock info chroma mode
-        self.encoder.write_with_tree(
-            &KEYFRAME_UV_MODE_TREE,
+        self.encoder.write_tree_code(
+            UV_CODES[macroblock_info.chroma_mode as usize],
             &KEYFRAME_UV_MODE_PROBS,
-            macroblock_info.chroma_mode as i8,
         );
     }
 }

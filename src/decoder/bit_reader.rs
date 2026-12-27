@@ -782,7 +782,7 @@ mod tests {
 
         let mut old_decoder = ArithmeticDecoder::new();
         let mut chunks = vec![[0u8; 4]; data.len().div_ceil(4)];
-        chunks.as_mut_slice().as_flattened_mut()[..data.len()].copy_from_slice(&data);
+        chunks.as_flattened_mut()[..data.len()].copy_from_slice(&data);
         old_decoder.init(chunks, data.len()).unwrap();
 
         let (mut state, owned) = make_test_reader(&data);
@@ -811,7 +811,7 @@ mod tests {
 
         let mut old_decoder = ArithmeticDecoder::new();
         let mut chunks = vec![[0u8; 4]; data.len().div_ceil(4)];
-        chunks.as_mut_slice().as_flattened_mut()[..data.len()].copy_from_slice(&data);
+        chunks.as_flattened_mut()[..data.len()].copy_from_slice(&data);
         old_decoder.init(chunks, data.len()).unwrap();
 
         let (mut state, owned) = make_test_reader(&data);
@@ -852,7 +852,7 @@ mod benchmarks {
     fn bench_arithmetic_decoder_flags(b: &mut Bencher) {
         let data = make_test_data(4096);
         let mut chunks = vec![[0u8; 4]; data.len().div_ceil(4)];
-        chunks.as_mut_slice().as_flattened_mut()[..data.len()].copy_from_slice(&data);
+        chunks.as_flattened_mut()[..data.len()].copy_from_slice(&data);
 
         b.iter(|| {
             let mut decoder = ArithmeticDecoder::new();
@@ -885,7 +885,7 @@ mod benchmarks {
     fn bench_arithmetic_decoder_mixed_probs(b: &mut Bencher) {
         let data = make_test_data(4096);
         let mut chunks = vec![[0u8; 4]; data.len().div_ceil(4)];
-        chunks.as_mut_slice().as_flattened_mut()[..data.len()].copy_from_slice(&data);
+        chunks.as_flattened_mut()[..data.len()].copy_from_slice(&data);
         let probs: Vec<u8> = (0..100).map(|i| ((i * 7 + 50) % 255) as u8).collect();
 
         b.iter(|| {

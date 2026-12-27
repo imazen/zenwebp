@@ -387,6 +387,9 @@ pub struct EncoderParams {
     /// it at `CodecDefault` (= infallible on every encoder site), the
     /// `zencodec` adapter forwards `ResourceLimits::prefer_fallible_allocations`.
     pub(crate) alloc_pref: crate::decoder::alloc_util::AllocPreference,
+    /// Whether the caller needs PSNR populated in `EncodeStats` (skips 3
+    /// per-MB SIMD SSE passes when `encode()` / `encode_into()` discard stats).
+    pub(crate) compute_psnr: bool,
 }
 
 impl Default for EncoderParams {
@@ -414,6 +417,7 @@ impl Default for EncoderParams {
             segment_quant_overrides: None,
             spatial_guidance: None,
             alloc_pref: crate::decoder::alloc_util::AllocPreference::CodecDefault,
+            compute_psnr: true,
         }
     }
 }
@@ -869,6 +873,7 @@ impl EncoderConfig {
             segment_quant_overrides: None,
             spatial_guidance: None,
             alloc_pref: self.limits.alloc_pref,
+            compute_psnr: true,
         }
     }
 
@@ -1635,7 +1640,8 @@ impl<'a> EncodeRequest<'a> {
         if let Some(bytes) = self.try_encode_target_zensim_bytes().at()? {
             return Ok(bytes);
         }
-        let (output, _stats) = self.encode_inner().at()?;
+        let mut output = Vec::new();
+        let _stats = self.encode_inner_into_flagged(&mut output, false).at()?;
         Ok(output)
     }
 
@@ -1650,7 +1656,7 @@ impl<'a> EncodeRequest<'a> {
             return Ok(());
         }
         let start_len = output.len();
-        if let Err(err) = self.encode_inner_into(output).at() {
+        if let Err(err) = self.encode_inner_into_flagged(output, false).at() {
             output.truncate(start_len);
             return Err(err);
         }
@@ -2189,7 +2195,16 @@ impl<'a> EncodeRequest<'a> {
     }
 
     pub(crate) fn encode_inner_into(self, output: &mut Vec<u8>) -> EncodeResult<EncodeStats> {
+        self.encode_inner_into_flagged(output, true)
+    }
+
+    pub(crate) fn encode_inner_into_flagged(
+        self,
+        output: &mut Vec<u8>,
+        compute_psnr: bool,
+    ) -> EncodeResult<EncodeStats> {
         let mut params = self.config.to_params();
+        params.compute_psnr = compute_psnr;
         self.check_dimensions(params.use_lossy)?;
 
         if params.use_lossy

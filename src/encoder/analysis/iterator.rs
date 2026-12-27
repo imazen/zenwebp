@@ -458,4 +458,113 @@ impl AnalysisIterator {
 
         (best_alpha, best_mode)
     }
+
+    /// Hoisted x86_64 AVX2 `analyze_best_intra16_mode` (no per-MB dispatch or `vzeroupper`).
+    #[cfg(target_arch = "x86_64")]
+    #[archmage::rite]
+    pub(crate) fn analyze_best_intra16_mode_v3(
+        &mut self,
+        token: archmage::X64V3Token,
+    ) -> (i32, usize) {
+        let mut best_alpha = -1i32;
+        let mut best_mode = 0usize;
+
+        let has_left = self.x > 0;
+        let has_top = self.y > 0;
+        let y_left_copy: [u8; 17] = self.y_left;
+        let y_top_start = self.x * 16;
+
+        let y_left_opt = if has_left {
+            Some(&y_left_copy[..])
+        } else {
+            None
+        };
+        let y_top_opt = if has_top {
+            Some(&self.y_top[y_top_start..y_top_start + 16])
+        } else {
+            None
+        };
+        super::prediction::make_luma16_preds_v3(token, &mut self.yuv_p, y_left_opt, y_top_opt);
+
+        for mode in 0..MAX_INTRA16_MODE {
+            let pred_offset = VP8_I16_MODE_OFFSETS[mode];
+            let histo = super::histogram::collect_histogram_with_offset_v3_rite(
+                token,
+                &self.yuv_in,
+                Y_OFF_ENC,
+                &self.yuv_p,
+                pred_offset,
+                0,
+                16,
+            );
+            let alpha = histo.get_alpha();
+            if alpha > best_alpha {
+                best_alpha = alpha;
+                best_mode = mode;
+            }
+        }
+
+        (best_alpha, best_mode)
+    }
+
+    /// Hoisted x86_64 AVX2 `analyze_best_uv_mode` (no per-MB dispatch or `vzeroupper`).
+    #[cfg(target_arch = "x86_64")]
+    #[archmage::rite]
+    pub(crate) fn analyze_best_uv_mode_v3(&mut self, token: archmage::X64V3Token) -> (i32, usize) {
+        let mut best_alpha = -1i32;
+        let mut smallest_alpha = i32::MAX;
+        let mut best_mode = 0usize;
+
+        let has_left = self.x > 0;
+        let has_top = self.y > 0;
+        let u_left_copy: [u8; 9] = self.u_left;
+        let v_left_copy: [u8; 9] = self.v_left;
+        let uv_top_start = self.x * 16;
+
+        let u_left_opt = if has_left {
+            Some(&u_left_copy[..])
+        } else {
+            None
+        };
+        let v_left_opt = if has_left {
+            Some(&v_left_copy[..])
+        } else {
+            None
+        };
+        let uv_top_opt = if has_top {
+            Some(&self.uv_top[uv_top_start..uv_top_start + 16])
+        } else {
+            None
+        };
+        super::prediction::make_chroma8_preds_v3(
+            token,
+            &mut self.yuv_p,
+            u_left_opt,
+            v_left_opt,
+            uv_top_opt,
+        );
+
+        for mode in 0..MAX_UV_MODE {
+            let pred_offset = VP8_UV_MODE_OFFSETS[mode];
+            let histo = super::histogram::collect_histogram_with_offset_v3_rite(
+                token,
+                &self.yuv_in,
+                U_OFF_ENC,
+                &self.yuv_p,
+                pred_offset,
+                16,
+                24,
+            );
+            let alpha = histo.get_alpha();
+            if alpha > best_alpha {
+                best_alpha = alpha;
+            }
+            if mode == 0 || alpha < smallest_alpha {
+                smallest_alpha = alpha;
+                best_mode = mode;
+            }
+        }
+
+        (best_alpha, best_mode)
+    }
 }

@@ -102,9 +102,6 @@ thread_local! {
 // Token buffer for deferred coefficient encoding
 // -----------------------------------------------------------------------
 
-/// Flag indicating a token has a constant (embedded) probability.
-const FIXED_PROBA_BIT: u16 = 1 << 14;
-
 /// Compute flat probability index base for `probs[type][band][ctx][0]`.
 /// Add the node offset (0-10) to get the specific probability index.
 #[inline]
@@ -169,9 +166,10 @@ impl TokenBuffer {
     }
 
     pub fn with_estimated_capacity(num_macroblocks: usize) -> Self {
-        // libwebp uses 2 * 16 * 24 = 768 tokens per macroblock
+        // Estimate ~256 tokens/MB to avoid Vec reallocations on textured images
+        // while staying well below libwebp's worst-case 768/MB mmap threshold.
         Self {
-            tokens: Vec::with_capacity(num_macroblocks * 768),
+            tokens: Vec::with_capacity(num_macroblocks.saturating_mul(256)),
             mb_token_starts: Vec::with_capacity(num_macroblocks + 1),
             cat56_stat_node9: false,
         }
@@ -200,21 +198,23 @@ impl TokenBuffer {
         self.mb_token_starts.push(self.tokens.len() as u32);
     }
 
-    /// Record a dynamic-probability bit decision.
+    /// Record a dynamic-probability bit decision (`proba_idx` in `0..1056`).
     #[inline]
     fn add_token(&mut self, bit: bool, proba_idx: u16) {
         debug_assert!(
-            proba_idx < FIXED_PROBA_BIT,
-            "proba_idx {proba_idx} overlaps FIXED_PROBA_BIT"
+            (proba_idx as usize) < NUM_TYPES * NUM_BANDS * NUM_CTX * NUM_PROBAS,
+            "proba_idx {proba_idx} out of dynamic proba range"
         );
         self.tokens.push(((bit as u16) << 15) | proba_idx);
     }
 
-    /// Record a fixed-probability bit decision.
+    /// Record a fixed-probability bit decision mapped into the unified
+    /// `flat_probas[1056 + proba]` table so emission is 100% branchless.
     #[inline]
     fn add_constant_token(&mut self, bit: bool, proba: u8) {
+        const FIXED_PROBA_BASE: u16 = (NUM_TYPES * NUM_BANDS * NUM_CTX * NUM_PROBAS) as u16;
         self.tokens
-            .push(((bit as u16) << 15) | FIXED_PROBA_BIT | (proba as u16));
+            .push(((bit as u16) << 15) | (FIXED_PROBA_BASE + u16::from(proba)));
     }
 
     pub fn len(&self) -> usize {
@@ -236,26 +236,9 @@ impl TokenBuffer {
         encoder: &mut crate::encoder::arithmetic::ArithmeticEncoder,
         probas: &TokenProbTables,
     ) {
-        // Flatten 4D probability table to 1D for direct indexing.
-        // Layout matches token_id(): probas[t][b][c][p] → flat[token_id(t,b,c) + p]
-        // This eliminates 5 integer divisions per dynamic token in the hot loop.
         let flat_probas = Self::flatten_probas(probas);
-
-        // Split loop: process dynamic tokens (majority) with minimal branching.
-        // FIXED_PROBA_BIT tokens (sign bits, category extra bits) are ~30% of tokens.
-        for &token in &self.tokens {
-            let bit = (token >> 15) != 0;
-            let raw_idx = token & 0x3FFF;
-            // For fixed-proba tokens, bit 14 is set and bits 0-7 hold the probability.
-            // For dynamic tokens, bits 0-13 hold the flat index.
-            // Branchless: use the fixed proba when FIXED_PROBA_BIT is set, else lookup.
-            let proba = if (token & FIXED_PROBA_BIT) != 0 {
-                raw_idx as u8
-            } else {
-                flat_probas[raw_idx as usize]
-            };
-            encoder.write_bool(bit, proba);
-        }
+        encoder.reserve_bytes(self.tokens.len() / 8 + 16);
+        encoder.write_tokens(&self.tokens, &flat_probas);
     }
 
     /// Emit tokens to the encoder, suppressing entire MB spans whose
@@ -281,38 +264,39 @@ impl TokenBuffer {
         );
 
         let flat_probas = Self::flatten_probas(probas);
+        encoder.reserve_bytes(self.tokens.len() / 8 + 16);
 
         let num_mbs = self.mb_token_starts.len();
-        for (mb_idx, &is_skipped) in skipped.iter().enumerate() {
-            if is_skipped {
+        let mut mb_idx = 0usize;
+        while mb_idx < num_mbs {
+            if skipped[mb_idx] {
+                mb_idx += 1;
                 continue;
             }
-            let start = self.mb_token_starts[mb_idx] as usize;
-            let end = if mb_idx + 1 < num_mbs {
-                self.mb_token_starts[mb_idx + 1] as usize
+            // Coalesce contiguous runs of non-skipped MBs into a single
+            // `write_tokens` call so (range, value, nb_bits) stay in registers.
+            let run_start = self.mb_token_starts[mb_idx] as usize;
+            let mut run_end_mb = mb_idx + 1;
+            while run_end_mb < num_mbs && !skipped[run_end_mb] {
+                run_end_mb += 1;
+            }
+            let run_end = if run_end_mb < num_mbs {
+                self.mb_token_starts[run_end_mb] as usize
             } else {
                 self.tokens.len()
             };
-
-            for &token in &self.tokens[start..end] {
-                let bit = (token >> 15) != 0;
-                let raw_idx = token & 0x3FFF;
-                let proba = if (token & FIXED_PROBA_BIT) != 0 {
-                    raw_idx as u8
-                } else {
-                    flat_probas[raw_idx as usize]
-                };
-                encoder.write_bool(bit, proba);
-            }
+            encoder.write_tokens(&self.tokens[run_start..run_end], &flat_probas);
+            mb_idx = run_end_mb;
         }
     }
 
     /// Flatten 4D probability table to match token_id() flat indexing.
-    /// TokenProbTables is [4][8][3][11] = 1056 bytes, same layout as flat array.
-    fn flatten_probas(
-        probas: &TokenProbTables,
-    ) -> [u8; NUM_TYPES * NUM_BANDS * NUM_CTX * NUM_PROBAS] {
-        let mut flat = [0u8; NUM_TYPES * NUM_BANDS * NUM_CTX * NUM_PROBAS];
+    /// Slots `0..1056` hold dynamic probabilities; slots `1056..1312` hold the
+    /// identity table `flat[1056 + p] = p` for constant-probability tokens so
+    /// emission does one unconditional load `flat[(token as usize) & 0x7FF]`.
+    fn flatten_probas(probas: &TokenProbTables) -> [u8; 2048] {
+        const FIXED_PROBA_BASE: usize = NUM_TYPES * NUM_BANDS * NUM_CTX * NUM_PROBAS;
+        let mut flat = [0u8; 2048];
         for (t, type_bands) in probas.iter().enumerate() {
             for (b, band_ctxs) in type_bands.iter().enumerate() {
                 for (c, ctx_probas) in band_ctxs.iter().enumerate() {
@@ -320,6 +304,9 @@ impl TokenBuffer {
                     flat[offset..offset + NUM_PROBAS].copy_from_slice(ctx_probas);
                 }
             }
+        }
+        for p in 0..=255usize {
+            flat[FIXED_PROBA_BASE + p] = p as u8;
         }
         flat
     }
@@ -330,10 +317,7 @@ impl TokenBuffer {
     /// updates ProbaStats for probability refinement.
     ///
     /// Returns true if the block has non-zero coefficients (for complexity tracking).
-    ///
-    /// Optimized vs libwebp's `VP8RecordCoeffTokens` (token_enc.c):
-    /// - Pre-resolves stats row `&mut [u32; 11]` per band/ctx (eliminates 4D index per call)
-    /// - Inlines magnitude tree (avoids passing &mut stats through function boundary)
+    #[inline]
     pub fn record_coeff_tokens(
         &mut self,
         stats: &mut ProbaStats,
@@ -342,26 +326,66 @@ impl TokenBuffer {
         first_coeff: usize,
         initial_ctx: usize,
     ) -> bool {
-        let cat56_idx: usize = if self.cat56_stat_node9 { 9 } else { 10 };
-        // Find last non-zero coefficient
-        let last = coeffs[first_coeff..]
-            .iter()
-            .rposition(|&c| c != 0)
-            .map(|i| (i + first_coeff) as i32)
-            .unwrap_or(-1);
+        self.record_coeff_tokens_impl::<true>(stats, coeffs, coeff_type, first_coeff, initial_ctx)
+    }
 
+    /// Record tokens without updating `ProbaStats` (used after `fast_probe`
+    /// freezes stats at method 0).
+    #[inline]
+    pub fn record_coeff_tokens_no_stats(
+        &mut self,
+        stats: &mut ProbaStats,
+        coeffs: &[i16; 16],
+        coeff_type: usize,
+        first_coeff: usize,
+        initial_ctx: usize,
+    ) -> bool {
+        self.record_coeff_tokens_impl::<false>(stats, coeffs, coeff_type, first_coeff, initial_ctx)
+    }
+
+    /// Fast 16-bit non-zero mask for a quantized 4×4 block.
+    /// LLVM compiles the 16-element loop into a single `pcmpeqw` + `pmovmskb`.
+    #[inline(always)]
+    fn block_nz_mask(coeffs: &[i16; 16], first_coeff: usize) -> u16 {
+        let mut mask = 0u16;
+        for (i, &c) in coeffs.iter().enumerate() {
+            if c != 0 {
+                mask |= 1u16 << i;
+            }
+        }
+        mask & (!0u16 << first_coeff)
+    }
+
+    fn record_coeff_tokens_impl<const UPDATE_STATS: bool>(
+        &mut self,
+        stats: &mut ProbaStats,
+        coeffs: &[i16; 16],
+        coeff_type: usize,
+        first_coeff: usize,
+        initial_ctx: usize,
+    ) -> bool {
+        let nz_mask = Self::block_nz_mask(coeffs, first_coeff);
         let mut n = first_coeff;
         let mut band = VP8_ENC_BANDS[n] as usize;
         let mut ctx = initial_ctx;
         let mut base_id = token_id(coeff_type, band, ctx);
 
-        // Node 0: Is there any non-zero coefficient? (not EOB)
-        let not_eob = last >= first_coeff as i32;
-        self.add_token(not_eob, base_id);
-        record_stat(&mut stats.stats[coeff_type][band][ctx][0], not_eob);
+        // Fast path for the common all-zero block (~60-70% of blocks at q75).
+        if nz_mask == 0 {
+            self.add_token(false, base_id);
+            if UPDATE_STATS {
+                record_stat(&mut stats.stats[coeff_type][band][ctx][0], false);
+            }
+            return false;
+        }
 
-        if !not_eob {
-            return false; // All zero
+        let last = (15 - nz_mask.leading_zeros()) as i32;
+        let cat56_idx: usize = if self.cat56_stat_node9 { 9 } else { 10 };
+
+        // Node 0: not EOB
+        self.add_token(true, base_id);
+        if UPDATE_STATS {
+            record_stat(&mut stats.stats[coeff_type][band][ctx][0], true);
         }
 
         while n < 16 {
@@ -376,7 +400,9 @@ impl TokenBuffer {
 
             // Node 1: Is this coefficient non-zero?
             self.add_token(v != 0, base_id + 1);
-            record_stat(&mut s[1], v != 0);
+            if UPDATE_STATS {
+                record_stat(&mut s[1], v != 0);
+            }
 
             if v == 0 {
                 // Zero coefficient: context = 0
@@ -388,27 +414,39 @@ impl TokenBuffer {
 
             // Node 2: Is |coeff| > 1?
             self.add_token(v > 1, base_id + 2);
-            record_stat(&mut s[2], v > 1);
+            if UPDATE_STATS {
+                record_stat(&mut s[2], v > 1);
+            }
 
             if v > 1 {
                 // Magnitude tree (nodes 3-10), all same band/ctx as s
                 self.add_token(v > 4, base_id + 3);
-                record_stat(&mut s[3], v > 4);
+                if UPDATE_STATS {
+                    record_stat(&mut s[3], v > 4);
+                }
 
                 if v <= 4 {
                     self.add_token(v != 2, base_id + 4);
-                    record_stat(&mut s[4], v != 2);
+                    if UPDATE_STATS {
+                        record_stat(&mut s[4], v != 2);
+                    }
                     if v != 2 {
                         self.add_token(v == 4, base_id + 5);
-                        record_stat(&mut s[5], v == 4);
+                        if UPDATE_STATS {
+                            record_stat(&mut s[5], v == 4);
+                        }
                     }
                 } else {
                     self.add_token(v > 10, base_id + 6);
-                    record_stat(&mut s[6], v > 10);
+                    if UPDATE_STATS {
+                        record_stat(&mut s[6], v > 10);
+                    }
 
                     if v <= 10 {
                         self.add_token(v > 6, base_id + 7);
-                        record_stat(&mut s[7], v > 6);
+                        if UPDATE_STATS {
+                            record_stat(&mut s[7], v > 6);
+                        }
 
                         if v <= 6 {
                             self.add_constant_token(v == 6, 159);
@@ -421,9 +459,13 @@ impl TokenBuffer {
                         if residue < (8 << 1) {
                             // Cat3
                             self.add_token(false, base_id + 8);
-                            record_stat(&mut s[8], false);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[8], false);
+                            }
                             self.add_token(false, base_id + 9);
-                            record_stat(&mut s[9], false);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[9], false);
+                            }
                             let r = residue - 8;
                             for i in 0..DCT_CAT_LENGTHS[2] {
                                 self.add_constant_token(
@@ -434,9 +476,13 @@ impl TokenBuffer {
                         } else if residue < (8 << 2) {
                             // Cat4
                             self.add_token(false, base_id + 8);
-                            record_stat(&mut s[8], false);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[8], false);
+                            }
                             self.add_token(true, base_id + 9);
-                            record_stat(&mut s[9], true);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[9], true);
+                            }
                             let r = residue - (8 << 1);
                             for i in 0..DCT_CAT_LENGTHS[3] {
                                 self.add_constant_token(
@@ -446,13 +492,14 @@ impl TokenBuffer {
                             }
                         } else if residue < (8 << 3) {
                             // Cat5
-                            // libwebp codes this with proba index `base_id + 10`
-                            // but records the statistic into `s + 9` on the token
-                            // path (`token_enc.c`). See `cat56_stat_node9`.
                             self.add_token(true, base_id + 8);
-                            record_stat(&mut s[8], true);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[8], true);
+                            }
                             self.add_token(false, base_id + 10);
-                            record_stat(&mut s[cat56_idx], false);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[cat56_idx], false);
+                            }
                             let r = residue - (8 << 2);
                             for i in 0..DCT_CAT_LENGTHS[4] {
                                 self.add_constant_token(
@@ -462,11 +509,14 @@ impl TokenBuffer {
                             }
                         } else {
                             // Cat6
-                            // Same proba-index/stat-index split as Cat5 above.
                             self.add_token(true, base_id + 8);
-                            record_stat(&mut s[8], true);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[8], true);
+                            }
                             self.add_token(true, base_id + 10);
-                            record_stat(&mut s[cat56_idx], true);
+                            if UPDATE_STATS {
+                                record_stat(&mut s[cat56_idx], true);
+                            }
                             let r = residue - (8 << 3);
                             for i in 0..DCT_CAT_LENGTHS[5] {
                                 self.add_constant_token(
@@ -493,7 +543,9 @@ impl TokenBuffer {
             }
             let not_eob_next = (n as i32) <= last;
             self.add_token(not_eob_next, base_id);
-            record_stat(&mut stats.stats[coeff_type][band][ctx][0], not_eob_next);
+            if UPDATE_STATS {
+                record_stat(&mut stats.stats[coeff_type][band][ctx][0], not_eob_next);
+            }
 
             if !not_eob_next {
                 return true; // EOB
@@ -501,6 +553,21 @@ impl TokenBuffer {
         }
 
         true
+    }
+
+    /// Record a single EOB token directly (used for all-zero skipped MBs).
+    #[inline(always)]
+    pub fn record_eob_token<const UPDATE_STATS: bool>(
+        &mut self,
+        stats: &mut ProbaStats,
+        coeff_type: usize,
+        band: usize,
+        ctx: usize,
+    ) {
+        self.add_token(false, token_id(coeff_type, band, ctx));
+        if UPDATE_STATS {
+            record_stat(&mut stats.stats[coeff_type][band][ctx][0], false);
+        }
     }
 }
 
@@ -614,13 +681,14 @@ impl<'a> super::Vp8Encoder<'a> {
         // traced against an instrumented libwebp — the store fires 0x at m0-2,
         // 2x at m3-6; `method >= 3` maps exactly to `rd_opt_level > RD_OPT_NONE`.)
         //
-        // zenwebp's tuned default stores at ALL methods: the extra inter-MB
-        // dithering measurably reduces banding on smooth low-q content
-        // (gradient/noise zensim +~1.6 at q10). So we only match libwebp's
-        // m0-2 no-store behavior under StrictLibwebpParity; the tuned default
-        // keeps propagating. m3-6 stores in every mode.
+        // libwebp calls StoreDiffusionErrors exclusively inside PickBestUV
+        // (method >= 3). At m2 (`pick_uv_sse` + I4-vs-I16), storing inter-MB
+        // DC diffusion errors caused mode/residual mismatch (+0.79% BD-rate
+        // across 61/75 images), while at m0-m1 it reduces smooth-gradient
+        // chroma banding at low q.
         let store = self.method >= 3
-            || self.cost_model != crate::encoder::api::CostModel::StrictLibwebpParity;
+            || (self.method <= 1
+                && self.cost_model != crate::encoder::api::CostModel::StrictLibwebpParity);
         if store {
             for (ch, errs) in [(0usize, u_errs), (1, v_errs)] {
                 let [_err0, err1, err2, err3] = errs;
@@ -937,22 +1005,57 @@ impl<'a> super::Vp8Encoder<'a> {
         stored
     }
 
-    /// Record tokens from pre-quantized coefficients (no re-quantization).
-    /// Used in the two-phase encode path for non-trellis methods.
-    pub(super) fn record_from_stored_coeffs(
+    /// Record tokens directly from references to block-result zigzag arrays
+    /// without copying 800 bytes into a `QuantizedMbCoeffs` temporary.
+    /// Uses precomputed per-block `nz_mask` bitmasks to emit EOB inline for
+    /// all-zero blocks (~60-70% of blocks) without calling `record_coeff_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_from_parts(
         &mut self,
-        macroblock_info: &MacroblockInfo,
+        is_i4: bool,
         mbx: usize,
-        stored: &QuantizedMbCoeffs,
+        y2_zigzag: &[i16; 16],
+        y1_zigzag: &[[i16; 16]; 16],
+        u_zigzag: &[[i16; 16]; 4],
+        v_zigzag: &[[i16; 16]; 4],
+        y_nz_mask: u32,
+        u_nz_mask: u8,
+        v_nz_mask: u8,
+        update_stats: bool,
     ) {
-        let is_i4 = macroblock_info.luma_mode == LumaMode::B;
-
-        let token_type_y1 = if is_i4 {
-            TokenType::I4
+        if update_stats {
+            self.record_from_parts_impl::<true>(
+                is_i4, mbx, y2_zigzag, y1_zigzag, u_zigzag, v_zigzag, y_nz_mask, u_nz_mask,
+                v_nz_mask,
+            );
         } else {
-            TokenType::I16AC
+            self.record_from_parts_impl::<false>(
+                is_i4, mbx, y2_zigzag, y1_zigzag, u_zigzag, v_zigzag, y_nz_mask, u_nz_mask,
+                v_nz_mask,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_from_parts_impl<const UPDATE_STATS: bool>(
+        &mut self,
+        is_i4: bool,
+        mbx: usize,
+        y2_zigzag: &[i16; 16],
+        y1_zigzag: &[[i16; 16]; 16],
+        u_zigzag: &[[i16; 16]; 4],
+        v_zigzag: &[[i16; 16]; 4],
+        y_nz_mask: u32,
+        u_nz_mask: u8,
+        v_nz_mask: u8,
+    ) {
+        let token_type_y1 = if is_i4 {
+            TokenType::I4 as usize
+        } else {
+            TokenType::I16AC as usize
         };
-        let first_coeff_y1 = if is_i4 { 0 } else { 1 };
+        let first_coeff_y1 = usize::from(!is_i4);
+        let band_y1 = usize::from(VP8_ENC_BANDS[first_coeff_y1]);
 
         let mut token_buf = self
             .token_buffer
@@ -961,17 +1064,27 @@ impl<'a> super::Vp8Encoder<'a> {
 
         // Y2 (DC transform) - only for I16 mode
         if !is_i4 {
-            let complexity = self.left_complexity.y2 + self.top_complexity[mbx].y2;
-            let has_coeffs = token_buf.record_coeff_tokens(
-                &mut self.proba_stats,
-                &stored.y2_zigzag,
-                TokenType::I16DC as usize,
-                0,
-                complexity.min(2) as usize,
-            );
+            let ctx = (self.left_complexity.y2 + self.top_complexity[mbx].y2).min(2) as usize;
+            let has_coeffs = if (y_nz_mask & (1 << 16)) != 0 {
+                token_buf.record_coeff_tokens_impl::<UPDATE_STATS>(
+                    &mut self.proba_stats,
+                    y2_zigzag,
+                    TokenType::I16DC as usize,
+                    0,
+                    ctx,
+                )
+            } else {
+                token_buf.record_eob_token::<UPDATE_STATS>(
+                    &mut self.proba_stats,
+                    TokenType::I16DC as usize,
+                    0,
+                    ctx,
+                );
+                false
+            };
 
-            self.left_complexity.y2 = if has_coeffs { 1 } else { 0 };
-            self.top_complexity[mbx].y2 = if has_coeffs { 1 } else { 0 };
+            self.left_complexity.y2 = u8::from(has_coeffs);
+            self.top_complexity[mbx].y2 = u8::from(has_coeffs);
         }
 
         // Y1 blocks
@@ -982,16 +1095,26 @@ impl<'a> super::Vp8Encoder<'a> {
                 let top = self.top_complexity[mbx].y[x];
                 let ctx0 = (left + top).min(2) as usize;
 
-                let has_coeffs = token_buf.record_coeff_tokens(
-                    &mut self.proba_stats,
-                    &stored.y1_zigzag[block_idx],
-                    token_type_y1 as usize,
-                    first_coeff_y1,
-                    ctx0,
-                );
+                let has_coeffs = if (y_nz_mask & (1u32 << block_idx)) != 0 {
+                    token_buf.record_coeff_tokens_impl::<UPDATE_STATS>(
+                        &mut self.proba_stats,
+                        &y1_zigzag[block_idx],
+                        token_type_y1,
+                        first_coeff_y1,
+                        ctx0,
+                    )
+                } else {
+                    token_buf.record_eob_token::<UPDATE_STATS>(
+                        &mut self.proba_stats,
+                        token_type_y1,
+                        band_y1,
+                        ctx0,
+                    );
+                    false
+                };
 
-                left = if has_coeffs { 1 } else { 0 };
-                self.top_complexity[mbx].y[x] = if has_coeffs { 1 } else { 0 };
+                left = u8::from(has_coeffs);
+                self.top_complexity[mbx].y[x] = left;
             }
             self.left_complexity.y[y] = left;
         }
@@ -1004,16 +1127,26 @@ impl<'a> super::Vp8Encoder<'a> {
                 let top = self.top_complexity[mbx].u[x];
                 let complexity = (left + top).min(2) as usize;
 
-                let has_coeffs = token_buf.record_coeff_tokens(
-                    &mut self.proba_stats,
-                    &stored.u_zigzag[block_idx],
-                    TokenType::Chroma as usize,
-                    0,
-                    complexity,
-                );
+                let has_coeffs = if (u_nz_mask & (1u8 << block_idx)) != 0 {
+                    token_buf.record_coeff_tokens_impl::<UPDATE_STATS>(
+                        &mut self.proba_stats,
+                        &u_zigzag[block_idx],
+                        TokenType::Chroma as usize,
+                        0,
+                        complexity,
+                    )
+                } else {
+                    token_buf.record_eob_token::<UPDATE_STATS>(
+                        &mut self.proba_stats,
+                        TokenType::Chroma as usize,
+                        0,
+                        complexity,
+                    );
+                    false
+                };
 
-                left = if has_coeffs { 1 } else { 0 };
-                self.top_complexity[mbx].u[x] = if has_coeffs { 1 } else { 0 };
+                left = u8::from(has_coeffs);
+                self.top_complexity[mbx].u[x] = left;
             }
             self.left_complexity.u[y] = left;
         }
@@ -1026,21 +1159,515 @@ impl<'a> super::Vp8Encoder<'a> {
                 let top = self.top_complexity[mbx].v[x];
                 let complexity = (left + top).min(2) as usize;
 
-                let has_coeffs = token_buf.record_coeff_tokens(
-                    &mut self.proba_stats,
-                    &stored.v_zigzag[block_idx],
-                    TokenType::Chroma as usize,
-                    0,
-                    complexity,
-                );
+                let has_coeffs = if (v_nz_mask & (1u8 << block_idx)) != 0 {
+                    token_buf.record_coeff_tokens_impl::<UPDATE_STATS>(
+                        &mut self.proba_stats,
+                        &v_zigzag[block_idx],
+                        TokenType::Chroma as usize,
+                        0,
+                        complexity,
+                    )
+                } else {
+                    token_buf.record_eob_token::<UPDATE_STATS>(
+                        &mut self.proba_stats,
+                        TokenType::Chroma as usize,
+                        0,
+                        complexity,
+                    );
+                    false
+                };
 
-                left = if has_coeffs { 1 } else { 0 };
-                self.top_complexity[mbx].v[x] = if has_coeffs { 1 } else { 0 };
+                left = u8::from(has_coeffs);
+                self.top_complexity[mbx].v[x] = left;
             }
             self.left_complexity.v[y] = left;
         }
 
         self.token_buffer = Some(token_buf);
+    }
+
+    /// Fast EOB-only recording for all-zero skipped macroblocks without scanning
+    /// 25 zeroed `[i16; 16]` blocks.
+    pub(super) fn record_all_zero_mb(&mut self, is_i4: bool, mbx: usize, update_stats: bool) {
+        if update_stats {
+            self.record_all_zero_mb_impl::<true>(is_i4, mbx);
+        } else {
+            self.record_all_zero_mb_impl::<false>(is_i4, mbx);
+        }
+    }
+
+    fn record_all_zero_mb_impl<const UPDATE_STATS: bool>(&mut self, is_i4: bool, mbx: usize) {
+        let token_type_y1 = if is_i4 {
+            TokenType::I4 as usize
+        } else {
+            TokenType::I16AC as usize
+        };
+        let band_y1 = usize::from(VP8_ENC_BANDS[usize::from(!is_i4)]);
+
+        let mut token_buf = self
+            .token_buffer
+            .take()
+            .expect("token buffer not initialized");
+
+        if !is_i4 {
+            let ctx = (self.left_complexity.y2 + self.top_complexity[mbx].y2).min(2) as usize;
+            token_buf.record_eob_token::<UPDATE_STATS>(
+                &mut self.proba_stats,
+                TokenType::I16DC as usize,
+                0,
+                ctx,
+            );
+            self.left_complexity.y2 = 0;
+            self.top_complexity[mbx].y2 = 0;
+        }
+
+        for y in 0usize..4 {
+            let mut left = self.left_complexity.y[y];
+            for x in 0..4 {
+                let ctx = (left + self.top_complexity[mbx].y[x]).min(2) as usize;
+                token_buf.record_eob_token::<UPDATE_STATS>(
+                    &mut self.proba_stats,
+                    token_type_y1,
+                    band_y1,
+                    ctx,
+                );
+                left = 0;
+                self.top_complexity[mbx].y[x] = 0;
+            }
+            self.left_complexity.y[y] = 0;
+        }
+
+        for y in 0usize..2 {
+            let mut left = self.left_complexity.u[y];
+            for x in 0..2 {
+                let ctx = (left + self.top_complexity[mbx].u[x]).min(2) as usize;
+                token_buf.record_eob_token::<UPDATE_STATS>(
+                    &mut self.proba_stats,
+                    TokenType::Chroma as usize,
+                    0,
+                    ctx,
+                );
+                left = 0;
+                self.top_complexity[mbx].u[x] = 0;
+            }
+            self.left_complexity.u[y] = 0;
+        }
+
+        for y in 0usize..2 {
+            let mut left = self.left_complexity.v[y];
+            for x in 0..2 {
+                let ctx = (left + self.top_complexity[mbx].v[x]).min(2) as usize;
+                token_buf.record_eob_token::<UPDATE_STATS>(
+                    &mut self.proba_stats,
+                    TokenType::Chroma as usize,
+                    0,
+                    ctx,
+                );
+                left = 0;
+                self.top_complexity[mbx].v[x] = 0;
+            }
+            self.left_complexity.v[y] = 0;
+        }
+
+        self.token_buffer = Some(token_buf);
+    }
+
+    /// Encode a single known-non-zero quantized 4×4 block directly into an
+    /// `ArithmeticEncoder` with register-hoisted `(range, value, nb_bits)`.
+    /// Bit-identical to `record_coeff_tokens` followed by `emit_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_nz_block_direct(
+        enc: &mut crate::encoder::arithmetic::ArithmeticEncoder,
+        range: &mut i32,
+        value: &mut i32,
+        nb_bits: &mut i32,
+        probs: &TokenProbTables,
+        coeffs: &[i16; 16],
+        coeff_type: usize,
+        first_coeff: usize,
+        initial_ctx: usize,
+    ) {
+        let nz_mask = TokenBuffer::block_nz_mask(coeffs, first_coeff);
+        debug_assert!(nz_mask != 0);
+        let last = (15 - nz_mask.leading_zeros()) as i32;
+
+        let mut n = first_coeff;
+        let mut band = VP8_ENC_BANDS[n] as usize;
+        let mut ctx = initial_ctx;
+
+        // Node 0: not EOB
+        enc.put_bit_regs(range, value, nb_bits, true, probs[coeff_type][band][ctx][0]);
+
+        while n < 16 {
+            let c = i32::from(coeffs[n]);
+            n += 1;
+            let sign = c < 0;
+            let v = c.unsigned_abs();
+            let p = &probs[coeff_type][band][ctx];
+
+            // Node 1: non-zero?
+            enc.put_bit_regs(range, value, nb_bits, v != 0, p[1]);
+            if v == 0 {
+                band = VP8_ENC_BANDS[n] as usize;
+                ctx = 0;
+                continue;
+            }
+
+            // Node 2: |coeff| > 1?
+            enc.put_bit_regs(range, value, nb_bits, v > 1, p[2]);
+            if v > 1 {
+                enc.put_bit_regs(range, value, nb_bits, v > 4, p[3]);
+                if v <= 4 {
+                    enc.put_bit_regs(range, value, nb_bits, v != 2, p[4]);
+                    if v != 2 {
+                        enc.put_bit_regs(range, value, nb_bits, v == 4, p[5]);
+                    }
+                } else {
+                    enc.put_bit_regs(range, value, nb_bits, v > 10, p[6]);
+                    if v <= 10 {
+                        enc.put_bit_regs(range, value, nb_bits, v > 6, p[7]);
+                        if v <= 6 {
+                            enc.put_bit_regs(range, value, nb_bits, v == 6, 159);
+                        } else {
+                            enc.put_bit_regs(range, value, nb_bits, v >= 9, 165);
+                            enc.put_bit_regs(range, value, nb_bits, (v & 1) == 0, 145);
+                        }
+                    } else {
+                        let residue = v - 3;
+                        if residue < (8 << 1) {
+                            enc.put_bit_regs(range, value, nb_bits, false, p[8]);
+                            enc.put_bit_regs(range, value, nb_bits, false, p[9]);
+                            let r = residue - 8;
+                            for i in 0..DCT_CAT_LENGTHS[2] {
+                                enc.put_bit_regs(
+                                    range,
+                                    value,
+                                    nb_bits,
+                                    (r & (1 << (2 - i))) != 0,
+                                    PROB_DCT_CAT[2][i],
+                                );
+                            }
+                        } else if residue < (8 << 2) {
+                            enc.put_bit_regs(range, value, nb_bits, false, p[8]);
+                            enc.put_bit_regs(range, value, nb_bits, true, p[9]);
+                            let r = residue - (8 << 1);
+                            for i in 0..DCT_CAT_LENGTHS[3] {
+                                enc.put_bit_regs(
+                                    range,
+                                    value,
+                                    nb_bits,
+                                    (r & (1 << (3 - i))) != 0,
+                                    PROB_DCT_CAT[3][i],
+                                );
+                            }
+                        } else if residue < (8 << 3) {
+                            enc.put_bit_regs(range, value, nb_bits, true, p[8]);
+                            enc.put_bit_regs(range, value, nb_bits, false, p[10]);
+                            let r = residue - (8 << 2);
+                            for i in 0..DCT_CAT_LENGTHS[4] {
+                                enc.put_bit_regs(
+                                    range,
+                                    value,
+                                    nb_bits,
+                                    (r & (1 << (4 - i))) != 0,
+                                    PROB_DCT_CAT[4][i],
+                                );
+                            }
+                        } else {
+                            enc.put_bit_regs(range, value, nb_bits, true, p[8]);
+                            enc.put_bit_regs(range, value, nb_bits, true, p[10]);
+                            let r = residue - (8 << 3);
+                            for i in 0..DCT_CAT_LENGTHS[5] {
+                                enc.put_bit_regs(
+                                    range,
+                                    value,
+                                    nb_bits,
+                                    (r & (1 << (10 - i))) != 0,
+                                    PROB_DCT_CAT[5][i],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            band = VP8_ENC_BANDS[n] as usize;
+            ctx = if v <= 1 { 1 } else { 2 };
+
+            // Sign bit (constant probability 128)
+            enc.put_bit_regs(range, value, nb_bits, sign, 128);
+
+            if n == 16 {
+                return;
+            }
+            let not_eob_next = (n as i32) <= last;
+            enc.put_bit_regs(
+                range,
+                value,
+                nb_bits,
+                not_eob_next,
+                probs[coeff_type][band][ctx][0],
+            );
+            if !not_eob_next {
+                return;
+            }
+        }
+    }
+
+    /// Encode a macroblock's residuals directly into `self.partitions[0]` using
+    /// already-finalized probabilities (used after `fast_probe_stat_limit` at m0
+    /// to eliminate `TokenBuffer` writes and reads on 75% of the frame).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_mb_direct(
+        &mut self,
+        is_i4: bool,
+        mbx: usize,
+        y2_zigzag: &[i16; 16],
+        y1_zigzag: &[[i16; 16]; 16],
+        u_zigzag: &[[i16; 16]; 4],
+        v_zigzag: &[[i16; 16]; 4],
+        y_nz_mask: u32,
+        u_nz_mask: u8,
+        v_nz_mask: u8,
+    ) {
+        let probs = self.updated_probs.as_ref().unwrap_or(&self.token_probs);
+        let token_type_y1 = if is_i4 {
+            TokenType::I4 as usize
+        } else {
+            TokenType::I16AC as usize
+        };
+        let first_coeff_y1 = usize::from(!is_i4);
+        let band_y1 = usize::from(VP8_ENC_BANDS[first_coeff_y1]);
+
+        let enc = &mut self.partitions[0];
+        let (mut range, mut value, mut nb_bits) = enc.load_regs();
+
+        if !is_i4 {
+            let ctx = (self.left_complexity.y2 + self.top_complexity[mbx].y2).min(2) as usize;
+            let has_coeffs = (y_nz_mask & (1 << 16)) != 0;
+            if has_coeffs {
+                Self::encode_nz_block_direct(
+                    enc,
+                    &mut range,
+                    &mut value,
+                    &mut nb_bits,
+                    probs,
+                    y2_zigzag,
+                    TokenType::I16DC as usize,
+                    0,
+                    ctx,
+                );
+            } else {
+                enc.put_bit_regs(
+                    &mut range,
+                    &mut value,
+                    &mut nb_bits,
+                    false,
+                    probs[TokenType::I16DC as usize][0][ctx][0],
+                );
+            }
+            self.left_complexity.y2 = u8::from(has_coeffs);
+            self.top_complexity[mbx].y2 = u8::from(has_coeffs);
+        }
+
+        for y in 0usize..4 {
+            let mut left = self.left_complexity.y[y];
+            for x in 0..4 {
+                let block_idx = y * 4 + x;
+                let ctx0 = (left + self.top_complexity[mbx].y[x]).min(2) as usize;
+                let has_coeffs = (y_nz_mask & (1u32 << block_idx)) != 0;
+                if has_coeffs {
+                    Self::encode_nz_block_direct(
+                        enc,
+                        &mut range,
+                        &mut value,
+                        &mut nb_bits,
+                        probs,
+                        &y1_zigzag[block_idx],
+                        token_type_y1,
+                        first_coeff_y1,
+                        ctx0,
+                    );
+                } else {
+                    enc.put_bit_regs(
+                        &mut range,
+                        &mut value,
+                        &mut nb_bits,
+                        false,
+                        probs[token_type_y1][band_y1][ctx0][0],
+                    );
+                }
+                left = u8::from(has_coeffs);
+                self.top_complexity[mbx].y[x] = left;
+            }
+            self.left_complexity.y[y] = left;
+        }
+
+        for y in 0usize..2 {
+            let mut left = self.left_complexity.u[y];
+            for x in 0..2 {
+                let block_idx = y * 2 + x;
+                let ctx = (left + self.top_complexity[mbx].u[x]).min(2) as usize;
+                let has_coeffs = (u_nz_mask & (1u8 << block_idx)) != 0;
+                if has_coeffs {
+                    Self::encode_nz_block_direct(
+                        enc,
+                        &mut range,
+                        &mut value,
+                        &mut nb_bits,
+                        probs,
+                        &u_zigzag[block_idx],
+                        TokenType::Chroma as usize,
+                        0,
+                        ctx,
+                    );
+                } else {
+                    enc.put_bit_regs(
+                        &mut range,
+                        &mut value,
+                        &mut nb_bits,
+                        false,
+                        probs[TokenType::Chroma as usize][0][ctx][0],
+                    );
+                }
+                left = u8::from(has_coeffs);
+                self.top_complexity[mbx].u[x] = left;
+            }
+            self.left_complexity.u[y] = left;
+        }
+
+        for y in 0usize..2 {
+            let mut left = self.left_complexity.v[y];
+            for x in 0..2 {
+                let block_idx = y * 2 + x;
+                let ctx = (left + self.top_complexity[mbx].v[x]).min(2) as usize;
+                let has_coeffs = (v_nz_mask & (1u8 << block_idx)) != 0;
+                if has_coeffs {
+                    Self::encode_nz_block_direct(
+                        enc,
+                        &mut range,
+                        &mut value,
+                        &mut nb_bits,
+                        probs,
+                        &v_zigzag[block_idx],
+                        TokenType::Chroma as usize,
+                        0,
+                        ctx,
+                    );
+                } else {
+                    enc.put_bit_regs(
+                        &mut range,
+                        &mut value,
+                        &mut nb_bits,
+                        false,
+                        probs[TokenType::Chroma as usize][0][ctx][0],
+                    );
+                }
+                left = u8::from(has_coeffs);
+                self.top_complexity[mbx].v[x] = left;
+            }
+            self.left_complexity.v[y] = left;
+        }
+
+        enc.store_regs(range, value, nb_bits);
+    }
+
+    /// Handle an all-zero skipped macroblock during direct emission:
+    /// when `use_skip_proba` is on (`skip_flag_active`), emit zero bits and
+    /// reset predictors (libwebp `ResetAfterSkip`); otherwise emit EOB bools.
+    pub(super) fn emit_all_zero_mb_direct(
+        &mut self,
+        is_i4: bool,
+        mbx: usize,
+        skip_flag_active: bool,
+    ) {
+        if skip_flag_active {
+            if !is_i4 {
+                self.left_complexity.y2 = 0;
+                self.top_complexity[mbx].y2 = 0;
+            }
+            self.left_complexity.y = [0; 4];
+            self.top_complexity[mbx].y = [0; 4];
+            self.left_complexity.u = [0; 2];
+            self.top_complexity[mbx].u = [0; 2];
+            self.left_complexity.v = [0; 2];
+            self.top_complexity[mbx].v = [0; 2];
+            return;
+        }
+
+        let probs = self.updated_probs.as_ref().unwrap_or(&self.token_probs);
+        let token_type_y1 = if is_i4 {
+            TokenType::I4 as usize
+        } else {
+            TokenType::I16AC as usize
+        };
+        let band_y1 = usize::from(VP8_ENC_BANDS[usize::from(!is_i4)]);
+
+        let enc = &mut self.partitions[0];
+        let (mut range, mut value, mut nb_bits) = enc.load_regs();
+
+        if !is_i4 {
+            let ctx = (self.left_complexity.y2 + self.top_complexity[mbx].y2).min(2) as usize;
+            enc.put_bit_regs(
+                &mut range,
+                &mut value,
+                &mut nb_bits,
+                false,
+                probs[TokenType::I16DC as usize][0][ctx][0],
+            );
+            self.left_complexity.y2 = 0;
+            self.top_complexity[mbx].y2 = 0;
+        }
+        for y in 0usize..4 {
+            let mut left = self.left_complexity.y[y];
+            for x in 0..4 {
+                let ctx = (left + self.top_complexity[mbx].y[x]).min(2) as usize;
+                enc.put_bit_regs(
+                    &mut range,
+                    &mut value,
+                    &mut nb_bits,
+                    false,
+                    probs[token_type_y1][band_y1][ctx][0],
+                );
+                left = 0;
+                self.top_complexity[mbx].y[x] = 0;
+            }
+            self.left_complexity.y[y] = 0;
+        }
+        for y in 0usize..2 {
+            let mut left = self.left_complexity.u[y];
+            for x in 0..2 {
+                let ctx = (left + self.top_complexity[mbx].u[x]).min(2) as usize;
+                enc.put_bit_regs(
+                    &mut range,
+                    &mut value,
+                    &mut nb_bits,
+                    false,
+                    probs[TokenType::Chroma as usize][0][ctx][0],
+                );
+                left = 0;
+                self.top_complexity[mbx].u[x] = 0;
+            }
+            self.left_complexity.u[y] = 0;
+        }
+        for y in 0usize..2 {
+            let mut left = self.left_complexity.v[y];
+            for x in 0..2 {
+                let ctx = (left + self.top_complexity[mbx].v[x]).min(2) as usize;
+                enc.put_bit_regs(
+                    &mut range,
+                    &mut value,
+                    &mut nb_bits,
+                    false,
+                    probs[TokenType::Chroma as usize][0][ctx][0],
+                );
+                left = 0;
+                self.top_complexity[mbx].v[x] = 0;
+            }
+            self.left_complexity.v[y] = 0;
+        }
+
+        enc.store_regs(range, value, nb_bits);
     }
 }
 

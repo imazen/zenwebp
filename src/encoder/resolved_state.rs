@@ -32,6 +32,7 @@ pub(crate) fn fingerprint(config: &EncoderConfig) -> u64 {
         segment_quant_overrides,
         spatial_guidance: _,
         alloc_pref: _,
+        compute_psnr: _,
     } = config.to_params();
 
     // Fixed-width fields and explicit little-endian floats make the byte

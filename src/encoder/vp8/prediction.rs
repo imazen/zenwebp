@@ -36,6 +36,10 @@ pub(super) struct LumaBlockResult {
     pub y1_from_trellis: bool,
     /// Quantized Y2 (WHT) levels in ZIGZAG order — I16 only, zeros for I4.
     pub y2_zigzag: [i16; 16],
+    /// Per-block non-zero bitmask: bits `0..16` = Y1 blocks (ignoring DC for I16),
+    /// bit `16` = Y2 block (always 0 for I4). Enables 1-instruction skip / blocky
+    /// checks and skips calling `record_coeff_tokens` on zero blocks.
+    pub nz_mask: u32,
 }
 
 /// Result from chroma block transform, containing quantized coefficients
@@ -46,6 +50,23 @@ pub(super) struct ChromaBlockResult {
     pub zigzag: [[i16; 16]; 4],
     /// The bordered prediction/reconstruction buffer.
     pub pred_block: [u8; CHROMA_BLOCK_SIZE],
+    /// Per-block non-zero bitmask (bits `0..4`).
+    pub nz_mask: u8,
+}
+
+#[inline]
+pub(super) fn compute_block_nz_mask<const N: usize>(blocks: &[[i16; 16]; N], first: usize) -> u32 {
+    let mut mask = 0u32;
+    for (i, block) in blocks.iter().enumerate() {
+        let mut acc = 0u32;
+        for &c in &block[first..] {
+            acc |= c as u32;
+        }
+        if acc != 0 {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
 }
 
 /// One-region SSE2 body of `fill_luma_blocks_from_predicted_16x16`: the
@@ -282,6 +303,7 @@ impl<'a> super::Vp8Encoder<'a> {
                     y1_zigzag: carry.levels_zz,
                     y1_from_trellis: false,
                     y2_zigzag: [0i16; 16],
+                    nz_mask: u32::from(carry.nz_mask),
                 };
             }
             if let Some(bpred_modes) = macroblock_info.luma_bpred {
@@ -302,6 +324,8 @@ impl<'a> super::Vp8Encoder<'a> {
             for (x, border_value) in self.top_border_y[mbx * 16..][..16].iter_mut().enumerate() {
                 *border_value = carry.recon[16 * LUMA_STRIDE + x + 1];
             }
+            let y1_nz = compute_block_nz_mask(&carry.y1_zigzag, 1);
+            let y2_nz = u32::from(carry.y2_zigzag.iter().any(|&c| c != 0)) << 16;
             return LumaBlockResult {
                 // Raw DCT coefficients feed only the recorder's trellis debug
                 // cross-check (`y1_from_trellis == true`), which never fires on
@@ -311,6 +335,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 y1_zigzag: carry.y1_zigzag,
                 y1_from_trellis: false,
                 y2_zigzag: carry.y2_zigzag,
+                nz_mask: y1_nz | y2_nz,
             };
         }
 
@@ -345,9 +370,13 @@ impl<'a> super::Vp8Encoder<'a> {
         // Levels in zigzag order for the recorder (avoids its re-WHT +
         // re-quantize of the same input).
         let mut y2_zigzag = [0i16; 16];
+        let mut y2_any = 0i32;
         for i in 0..16 {
-            y2_zigzag[i] = coeffs0[usize::from(ZIGZAG[i])] as i16;
+            let v = coeffs0[usize::from(ZIGZAG[i])];
+            y2_zigzag[i] = v as i16;
+            y2_any |= v;
         }
+        let y2_nz_bit = u32::from(y2_any != 0) << 16;
 
         // Y1 blocks (AC only): use trellis if enabled
         let trellis_lambda = if self.do_trellis {
@@ -383,19 +412,15 @@ impl<'a> super::Vp8Encoder<'a> {
         // record_residual_tokens_storing can reuse them instead of re-running
         // trellis on the exact same DCT input. (#35-#8)
         let mut y1_zigzag = [[0i16; 16]; 16];
-        for y in 0usize..4 {
-            for x in 0usize..4 {
-                let i = y * 4 + x;
-                let block: &[i16; 16] = luma_blocks[i * 16..][..16].try_into().unwrap();
-
-                // Apply DCT was already done, now quantize
-                let dequant_block = if let Some(lambda) = trellis_lambda {
-                    // Trellis quantization for better RD trade-off
+        let mut y1_nz_mask = 0u32;
+        if let Some(lambda) = trellis_lambda {
+            for y in 0usize..4 {
+                for x in 0usize..4 {
+                    let i = y * 4 + x;
+                    let block: &[i16; 16] = luma_blocks[i * 16..][..16].try_into().unwrap();
                     let mut work = *block;
                     let ctx0 = (u8::from(left_nz[y]) + u8::from(top_nz[x])).min(2) as usize;
                     let zigzag_slot = &mut y1_zigzag[i];
-                    // Per-block trellis dump, format-matched to TRELDBG in the
-                    // instrumented libwebp's ReconstructIntra16. (#38)
                     #[cfg(feature = "__mode_debug")]
                     let treldbg = std::env::var("TRELDBG").is_ok()
                         && std::env::var("TARGX").is_ok_and(|v| v == mbx.to_string())
@@ -421,44 +446,51 @@ impl<'a> super::Vp8Encoder<'a> {
                         let dbg_out: &[i16] = &zigzag_slot[..];
                         eprintln!("TRELI16 n={i} out={dbg_out:?} nz={}", u8::from(has_nz));
                     }
+                    if has_nz {
+                        y1_nz_mask |= 1u32 << i;
+                    }
                     top_nz[x] = has_nz;
                     left_nz[y] = has_nz;
-                    // `work` now contains dequantized values at natural indices
-                    work
-                } else {
-                    // Fused SIMD quantize+dequantize, AC only (bit-identical:
-                    // the sharpen boost is baked into the Y1 matrix, and the
-                    // nz flags below feed only the trellis branch's context).
-                    let mut quantized = [0i16; 16];
-                    let mut dq = [0i16; 16];
-                    crate::encoder::quantize::quantize_dequantize_ac_only_simd(
-                        block,
-                        y1_matrix,
-                        true,
-                        &mut quantized,
-                        &mut dq,
+                    work[0] = y2_dequant[i] as i16;
+                    let dc_only = work[1..].iter().all(|&c| c == 0);
+                    crate::common::transform::idct_add_residue_i16(
+                        &mut work,
+                        &mut y_with_border,
+                        1 + y * 4,
+                        1 + x * 4,
+                        LUMA_STRIDE,
+                        dc_only,
                     );
-                    // Zigzag levels for the recorder; slot 0 stays 0 (I16-AC).
-                    for k in 0..16 {
-                        y1_zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
-                    }
-                    dq
-                };
-
-                // Add Y2 DC component, then fused IDCT + add-residue straight
-                // into the prediction (replaces the scalar idct4x4 + staging
-                // array + separate add_residue pass). The inverse-WHT DC is
-                // i16-bounded like all coefficient-domain values.
-                let mut full_block = dequant_block;
-                full_block[0] = y2_dequant[i] as i16;
-                let dc_only = full_block[1..].iter().all(|&c| c == 0);
-                crate::common::transform::idct_add_residue_i16(
-                    &mut full_block,
+                }
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(token) = <archmage::X64V3Token as archmage::SimdToken>::summon() {
+                y1_nz_mask = quantize_reconstruct_i16_v3(
+                    token,
+                    &luma_blocks,
+                    y1_matrix,
+                    &y2_dequant,
+                    &mut y1_zigzag,
                     &mut y_with_border,
-                    1 + y * 4,
-                    1 + x * 4,
-                    LUMA_STRIDE,
-                    dc_only,
+                );
+            } else {
+                y1_nz_mask = quantize_reconstruct_i16_portable(
+                    &luma_blocks,
+                    y1_matrix,
+                    &y2_dequant,
+                    &mut y1_zigzag,
+                    &mut y_with_border,
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                y1_nz_mask = quantize_reconstruct_i16_portable(
+                    &luma_blocks,
+                    y1_matrix,
+                    &y2_dequant,
+                    &mut y1_zigzag,
+                    &mut y_with_border,
                 );
             }
         }
@@ -478,6 +510,7 @@ impl<'a> super::Vp8Encoder<'a> {
             y1_zigzag,
             y1_from_trellis: trellis_lambda.is_some(),
             y2_zigzag,
+            nz_mask: y1_nz_mask | y2_nz_bit,
         }
     }
 
@@ -663,12 +696,14 @@ impl<'a> super::Vp8Encoder<'a> {
             *border_value = y_with_border[16 * stride + x + 1];
         }
 
+        let nz_mask = compute_block_nz_mask(&y1_zigzag, 0);
         LumaBlockResult {
             coeffs: luma_blocks,
             pred_block: y_with_border,
             y1_zigzag,
             y1_from_trellis: trellis_lambda.is_some(),
             y2_zigzag: [0i16; 16],
+            nz_mask,
         }
     }
 
@@ -787,7 +822,8 @@ impl<'a> super::Vp8Encoder<'a> {
                 // stores only from PickBestUV (method >= 3); zenwebp's tuned
                 // default stores at every method.
                 let store = self.method >= 3
-                    || self.cost_model != crate::encoder::api::CostModel::StrictLibwebpParity;
+                    || (self.method <= 1
+                        && self.cost_model != crate::encoder::api::CostModel::StrictLibwebpParity);
                 if store {
                     for (ch, errs) in [(0usize, u_errs), (1, v_errs)] {
                         let [_err0, err1, err2, err3] = errs;
@@ -818,14 +854,18 @@ impl<'a> super::Vp8Encoder<'a> {
                 *v_border_value = carry.recon_v[8 * stride + x + 1];
             }
 
+            let u_nz = compute_block_nz_mask(&carry.zigzag_u, 0) as u8;
+            let v_nz = compute_block_nz_mask(&carry.zigzag_v, 0) as u8;
             return (
                 ChromaBlockResult {
                     zigzag: carry.zigzag_u,
                     pred_block: carry.recon_u,
+                    nz_mask: u_nz,
                 },
                 ChromaBlockResult {
                     zigzag: carry.zigzag_v,
                     pred_block: carry.recon_v,
+                    nz_mask: v_nz,
                 },
             );
         }
@@ -883,35 +923,41 @@ impl<'a> super::Vp8Encoder<'a> {
         let uv_matrix = &segment.uv_matrix;
         let mut u_zigzag = [[0i16; 16]; 4];
         let mut v_zigzag = [[0i16; 16]; 4];
-        for (blocks, zigzag, predicted) in [
-            (&u_blocks, &mut u_zigzag, &mut predicted_u),
-            (&v_blocks, &mut v_zigzag, &mut predicted_v),
-        ] {
-            for i in 0usize..4 {
-                let block: &[i16; 16] = blocks[i * 16..][..16].try_into().unwrap();
-                let mut quantized = [0i16; 16];
-                let mut dequantized = [0i16; 16];
-                crate::encoder::quantize::quantize_dequantize_block_simd(
-                    block,
-                    uv_matrix,
-                    false,
-                    &mut quantized,
-                    &mut dequantized,
-                );
-                for k in 0..16 {
-                    zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
-                }
-                let (x, y) = (i % 2, i / 2);
-                let dc_only = dequantized[1..].iter().all(|&c| c == 0);
-                crate::common::transform::idct_add_residue_i16(
-                    &mut dequantized,
-                    predicted,
-                    1 + y * 4,
-                    1 + x * 4,
-                    stride,
-                    dc_only,
-                );
-            }
+        let (u_nz, v_nz);
+        #[cfg(target_arch = "x86_64")]
+        if let Some(token) = <archmage::X64V3Token as archmage::SimdToken>::summon() {
+            (u_nz, v_nz) = quantize_reconstruct_chroma_v3(
+                token,
+                &u_blocks,
+                &v_blocks,
+                uv_matrix,
+                &mut u_zigzag,
+                &mut v_zigzag,
+                &mut predicted_u,
+                &mut predicted_v,
+            );
+        } else {
+            (u_nz, v_nz) = quantize_reconstruct_chroma_portable(
+                &u_blocks,
+                &v_blocks,
+                uv_matrix,
+                &mut u_zigzag,
+                &mut v_zigzag,
+                &mut predicted_u,
+                &mut predicted_v,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            (u_nz, v_nz) = quantize_reconstruct_chroma_portable(
+                &u_blocks,
+                &v_blocks,
+                uv_matrix,
+                &mut u_zigzag,
+                &mut v_zigzag,
+                &mut predicted_u,
+                &mut predicted_v,
+            );
         }
 
         // set borders
@@ -938,11 +984,214 @@ impl<'a> super::Vp8Encoder<'a> {
             ChromaBlockResult {
                 zigzag: u_zigzag,
                 pred_block: predicted_u,
+                nz_mask: u_nz,
             },
             ChromaBlockResult {
                 zigzag: v_zigzag,
                 pred_block: predicted_v,
+                nz_mask: v_nz,
             },
         )
     }
+}
+
+/// Hoisted x86_64 AVX2/SSE2 quantize + zigzag + IDCT-add for all 16 I16 Y1
+/// sub-blocks (replaces 32 per-MB `incant!` dispatches with 1 `#[arcane]` entry).
+/// Returns the 16-bit AC non-zero mask across all 16 Y1 blocks.
+#[cfg(target_arch = "x86_64")]
+#[archmage::arcane]
+fn quantize_reconstruct_i16_v3(
+    token: archmage::X64V3Token,
+    luma_blocks: &[i16; 16 * 16],
+    y1_matrix: &crate::encoder::quantize::VP8Matrix,
+    y2_dequant: &[i32; 16],
+    y1_zigzag: &mut [[i16; 16]; 16],
+    y_with_border: &mut [u8; LUMA_BLOCK_SIZE],
+) -> u32 {
+    let mut nz_mask = 0u32;
+    for y in 0usize..4 {
+        for x in 0usize..4 {
+            let i = y * 4 + x;
+            let block: &[i16; 16] = luma_blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dq = [0i16; 16];
+            let has_any = crate::encoder::quantize::quantize_dequantize_block_sse2(
+                token,
+                block,
+                y1_matrix,
+                true,
+                &mut quantized,
+                &mut dq,
+            );
+            quantized[0] = 0;
+            let ac_nz = has_any && quantized[1..].iter().any(|&c| c != 0);
+            if ac_nz {
+                nz_mask |= 1u32 << i;
+                for k in 1..16 {
+                    y1_zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+            }
+            dq[0] = y2_dequant[i] as i16;
+            crate::common::transform::idct_add_residue_i16_sse2_inner(
+                token,
+                &mut dq,
+                y_with_border.as_mut_slice(),
+                1 + y * 4,
+                1 + x * 4,
+                LUMA_STRIDE,
+                !ac_nz,
+            );
+        }
+    }
+    nz_mask
+}
+
+fn quantize_reconstruct_i16_portable(
+    luma_blocks: &[i16; 16 * 16],
+    y1_matrix: &crate::encoder::quantize::VP8Matrix,
+    y2_dequant: &[i32; 16],
+    y1_zigzag: &mut [[i16; 16]; 16],
+    y_with_border: &mut [u8; LUMA_BLOCK_SIZE],
+) -> u32 {
+    let mut nz_mask = 0u32;
+    for y in 0usize..4 {
+        for x in 0usize..4 {
+            let i = y * 4 + x;
+            let block: &[i16; 16] = luma_blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dq = [0i16; 16];
+            crate::encoder::quantize::quantize_dequantize_ac_only_simd(
+                block,
+                y1_matrix,
+                true,
+                &mut quantized,
+                &mut dq,
+            );
+            let ac_nz = quantized[1..].iter().any(|&c| c != 0);
+            if ac_nz {
+                nz_mask |= 1u32 << i;
+                for k in 1..16 {
+                    y1_zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+            }
+            dq[0] = y2_dequant[i] as i16;
+            crate::common::transform::idct_add_residue_i16(
+                &mut dq,
+                y_with_border,
+                1 + y * 4,
+                1 + x * 4,
+                LUMA_STRIDE,
+                !ac_nz,
+            );
+        }
+    }
+    nz_mask
+}
+
+/// Hoisted x86_64 AVX2/SSE2 quantize + zigzag + IDCT-add for all 8 chroma
+/// sub-blocks (replaces 16 per-MB `incant!` dispatches with 1 `#[arcane]` entry).
+/// Returns `(u_nz_mask, v_nz_mask)`.
+#[cfg(target_arch = "x86_64")]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn quantize_reconstruct_chroma_v3(
+    token: archmage::X64V3Token,
+    u_blocks: &[i16; 4 * 16],
+    v_blocks: &[i16; 4 * 16],
+    uv_matrix: &crate::encoder::quantize::VP8Matrix,
+    u_zigzag: &mut [[i16; 16]; 4],
+    v_zigzag: &mut [[i16; 16]; 4],
+    predicted_u: &mut [u8; CHROMA_BLOCK_SIZE],
+    predicted_v: &mut [u8; CHROMA_BLOCK_SIZE],
+) -> (u8, u8) {
+    let mut masks = [0u8; 2];
+    for (plane_idx, (blocks, zigzag, predicted)) in [
+        (u_blocks, u_zigzag, predicted_u),
+        (v_blocks, v_zigzag, predicted_v),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for i in 0usize..4 {
+            let block: &[i16; 16] = blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dequantized = [0i16; 16];
+            let has_nz = crate::encoder::quantize::quantize_dequantize_block_sse2(
+                token,
+                block,
+                uv_matrix,
+                false,
+                &mut quantized,
+                &mut dequantized,
+            );
+            if has_nz {
+                masks[plane_idx] |= 1u8 << i;
+                for k in 0..16 {
+                    zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+                let (x, y) = (i % 2, i / 2);
+                let dc_only = dequantized[1..].iter().all(|&c| c == 0);
+                crate::common::transform::idct_add_residue_i16_sse2_inner(
+                    token,
+                    &mut dequantized,
+                    predicted.as_mut_slice(),
+                    1 + y * 4,
+                    1 + x * 4,
+                    CHROMA_STRIDE,
+                    dc_only,
+                );
+            }
+        }
+    }
+    (masks[0], masks[1])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantize_reconstruct_chroma_portable(
+    u_blocks: &[i16; 4 * 16],
+    v_blocks: &[i16; 4 * 16],
+    uv_matrix: &crate::encoder::quantize::VP8Matrix,
+    u_zigzag: &mut [[i16; 16]; 4],
+    v_zigzag: &mut [[i16; 16]; 4],
+    predicted_u: &mut [u8; CHROMA_BLOCK_SIZE],
+    predicted_v: &mut [u8; CHROMA_BLOCK_SIZE],
+) -> (u8, u8) {
+    let mut masks = [0u8; 2];
+    for (plane_idx, (blocks, zigzag, predicted)) in [
+        (u_blocks, u_zigzag, predicted_u),
+        (v_blocks, v_zigzag, predicted_v),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for i in 0usize..4 {
+            let block: &[i16; 16] = blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dequantized = [0i16; 16];
+            let has_nz = crate::encoder::quantize::quantize_dequantize_block_simd(
+                block,
+                uv_matrix,
+                false,
+                &mut quantized,
+                &mut dequantized,
+            );
+            if has_nz {
+                masks[plane_idx] |= 1u8 << i;
+                for k in 0..16 {
+                    zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+                let (x, y) = (i % 2, i / 2);
+                let dc_only = dequantized[1..].iter().all(|&c| c == 0);
+                crate::common::transform::idct_add_residue_i16(
+                    &mut dequantized,
+                    predicted,
+                    1 + y * 4,
+                    1 + x * 4,
+                    CHROMA_STRIDE,
+                    dc_only,
+                );
+            }
+        }
+    }
+    (masks[0], masks[1])
 }

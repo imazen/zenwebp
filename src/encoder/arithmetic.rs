@@ -39,6 +39,82 @@ const K_NEW_RANGE: [u8; 128] = [
   241, 243, 245, 247, 249, 251, 253, 127,
 ];
 
+/// Precompiled VP8 probability-tree code for O(1) header encoding without
+/// per-symbol linear scans over the tree array.
+#[derive(Clone, Copy)]
+pub(crate) struct TreeCode {
+    /// Number of bits to emit (`1..=8`).
+    pub len: u8,
+    /// Bit sequence in MSB-first emission order (bit `0` is emitted first).
+    pub bits: u8,
+    /// Probability index for each bit position (`0..len`).
+    pub prob_idx: [u8; 8],
+}
+
+/// Compile a static VP8 tree (`[i8; T]`) into an O(1) lookup table for
+/// values `0..N` at compile time. Produces identical bits to `write_with_tree`.
+pub(crate) const fn compile_tree<const T: usize, const N: usize>(tree: &[i8; T]) -> [TreeCode; N] {
+    let mut table = [TreeCode {
+        len: 0,
+        bits: 0,
+        prob_idx: [0; 8],
+    }; N];
+    let mut val = 0usize;
+    while val < N {
+        let target = -(val as i8);
+        let mut cur = 0usize;
+        while cur < T && tree[cur] != target {
+            cur += 1;
+        }
+        let mut rev_bits = [0u8; 8];
+        let mut rev_prob = [0u8; 8];
+        let mut count = 0usize;
+        loop {
+            if cur == 0 {
+                rev_bits[count] = 0;
+                rev_prob[count] = 0;
+                count += 1;
+                break;
+            }
+            if cur == 1 {
+                rev_bits[count] = 1;
+                rev_prob[count] = 0;
+                count += 1;
+                break;
+            }
+            let bit = (cur & 1) as u8;
+            if bit != 0 {
+                cur -= 1;
+            }
+            rev_bits[count] = bit;
+            rev_prob[count] = (cur / 2) as u8;
+            count += 1;
+            let parent_val = cur as i8;
+            let mut p = 0usize;
+            while p < T && tree[p] != parent_val {
+                p += 1;
+            }
+            cur = p;
+        }
+        let mut bits = 0u8;
+        let mut prob_idx = [0u8; 8];
+        let mut i = 0usize;
+        while i < count {
+            let src = count - 1 - i;
+            bits |= rev_bits[src] << i;
+            prob_idx[i] = rev_prob[src];
+            i += 1;
+        }
+        table[val] = TreeCode {
+            len: count as u8,
+            bits,
+            prob_idx,
+        };
+        val += 1;
+    }
+    table
+}
+
 pub(crate) struct ArithmeticEncoder {
     /// Output byte buffer.
     buf: Vec<u8>,
@@ -86,6 +162,117 @@ impl ArithmeticEncoder {
         self.value = 0;
         self.run = 0;
         self.nb_bits = -8;
+    }
+
+    /// Reserve additional output byte capacity up front to avoid reallocations
+    /// in hot token-emission loops.
+    #[inline]
+    pub(crate) fn reserve_bytes(&mut self, additional: usize) {
+        self.buf.reserve(additional);
+    }
+
+    /// Cold flush helper taking `(value, nb_bits)` by value so LLVM never
+    /// address-takes or stack-spills them in the hot token-emission loop.
+    #[cold]
+    #[inline(never)]
+    fn flush_regs(&mut self, mut value: i32, mut nb_bits: i32) -> (i32, i32) {
+        let s = 8 + nb_bits;
+        let bits = value >> s;
+        value -= bits << s;
+        nb_bits -= 8;
+        if (bits & 0xff) != 0xff {
+            if (bits & 0x100) != 0
+                && let Some(last) = self.buf.last_mut()
+            {
+                *last += 1;
+            }
+            if self.run > 0 {
+                let fill = if (bits & 0x100) != 0 { 0x00u8 } else { 0xFFu8 };
+                self.buf.resize(self.buf.len() + self.run as usize, fill);
+                self.run = 0;
+            }
+            self.buf.push((bits & 0xff) as u8);
+        } else {
+            self.run += 1;
+        }
+        (value, nb_bits)
+    }
+
+    /// Register-cached arithmetic coding cursor for direct MB residual emission
+    /// (zero `TokenBuffer` writes/reads and zero struct-field spills per bit).
+    #[inline(always)]
+    pub(crate) fn put_bit_regs(
+        &mut self,
+        range: &mut i32,
+        value: &mut i32,
+        nb_bits: &mut i32,
+        bit: bool,
+        proba: u8,
+    ) {
+        let split = (*range * i32::from(proba)) >> 8;
+        let mask = -i32::from(bit);
+        *value += (split + 1) & mask;
+        *range = if bit { *range - split - 1 } else { split };
+        if *range < 127 {
+            let idx = (*range as usize) & 0x7F;
+            let shift = K_NORM[idx];
+            *range = i32::from(K_NEW_RANGE[idx]);
+            *value <<= shift;
+            *nb_bits += i32::from(shift);
+            if *nb_bits > 0 {
+                (*value, *nb_bits) = self.flush_regs(*value, *nb_bits);
+            }
+        }
+    }
+
+    /// Snapshot register state `(range, value, nb_bits)` before a direct-emit loop.
+    #[inline(always)]
+    pub(crate) fn load_regs(&self) -> (i32, i32, i32) {
+        (self.range, self.value, self.nb_bits)
+    }
+
+    /// Store register state `(range, value, nb_bits)` back after a direct-emit loop.
+    #[inline(always)]
+    pub(crate) fn store_regs(&mut self, range: i32, value: i32, nb_bits: i32) {
+        self.range = range;
+        self.value = value;
+        self.nb_bits = nb_bits;
+    }
+
+    /// Emit a slice of recorded VP8 residual tokens directly with register-hoisted
+    /// arithmetic coder state and branchless unified probability lookup.
+    ///
+    /// Dynamic tokens index `flat_probas[0..1056]`, constant-proba tokens index
+    /// `flat_probas[1056..1312]` (where `flat_probas[1056 + p] == p`), so every
+    /// token takes a single unconditional table load with zero branches or
+    /// bounds checks.
+    pub(crate) fn write_tokens(&mut self, tokens: &[u16], flat_probas: &[u8; 2048]) {
+        let mut range = self.range;
+        let mut value = self.value;
+        let mut nb_bits = self.nb_bits;
+
+        for &token in tokens {
+            let bit = (token >> 15) != 0;
+            let proba = flat_probas[(token as usize) & 0x7FF];
+            let split = (range * i32::from(proba)) >> 8;
+            let mask = -i32::from(bit);
+            value += (split + 1) & mask;
+            range = if bit { range - split - 1 } else { split };
+            if range < 127 {
+                let idx = (range as usize) & 0x7F;
+                let shift = K_NORM[idx];
+                range = i32::from(K_NEW_RANGE[idx]);
+                value <<= shift;
+                nb_bits += i32::from(shift);
+                if nb_bits > 0 {
+                    (value, nb_bits) = self.flush_regs(value, nb_bits);
+                }
+            }
+        }
+
+        self.range = range;
+        self.value = value;
+        self.nb_bits = nb_bits;
     }
 
     /// Flush accumulated bits to the output buffer.
@@ -163,6 +350,21 @@ impl ArithmeticEncoder {
         }
     }
 
+    /// Emit a symbol using a precompiled [`TreeCode`] table (O(1), zero scans).
+    #[inline]
+    pub(crate) fn write_tree_code(&mut self, code: TreeCode, probabilities: &[u8]) {
+        let len = usize::from(code.len);
+        let mut bits = code.bits;
+        for i in 0..len {
+            self.write_bool(
+                (bits & 1) != 0,
+                probabilities[usize::from(code.prob_idx[i])],
+            );
+            bits >>= 1;
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn write_with_tree(&mut self, tree: &[i8], probabilities: &[u8], value: i8) {
         self.write_with_tree_start_index(tree, probabilities, value, 0);
     }
@@ -248,7 +450,7 @@ mod tests {
 
     fn convert_buffer_for_decoding(buffer: &[u8]) -> Vec<[u8; 4]> {
         let mut new_buf = vec![[0u8; 4]; buffer.len().div_ceil(4)];
-        new_buf.as_mut_slice().as_flattened_mut()[..buffer.len()].copy_from_slice(buffer);
+        new_buf.as_flattened_mut()[..buffer.len()].copy_from_slice(buffer);
         new_buf
     }
 

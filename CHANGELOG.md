@@ -87,6 +87,34 @@ contracts, and streamlines internal features and CI test binaries.
 
 ### Performance
 
+- **VP8 lossy encoder overhaul across all methods `m0`–`m6`:** Every lossy mode
+  `m0`–`m6` now beats `libwebp` `main` (`7dbad401`) in both speed (**1.08×–1.42×**,
+  up from `0.53×` at `m0`, `0.81×` at `m1`, `0.97×` at `m2`, and `1.02×–1.09×`
+  at `m3`–`m6`) and 5-metric perceptual BD-rate (**-1.65% to -4.86% Mean5** on
+  the 75-image study):
+  - **AVX2 analysis pass (`src/encoder/analysis/`):** 2-block-at-once
+    `ftransform2_bins_v3`, zero-word fast path + 2-way interleaved histogram
+    accumulation, AVX2 `histogram_from_two_distributions_v3`, and token-hoisted
+    `analyze_image_loop_v3` cut histogram analysis by `~4.7×` (`105 → 22.5 ms`).
+  - **Entropy coder & zero-buffer `m0` direct emission (`src/encoder/arithmetic.rs`, `vp8/residuals.rs`, `vp8/header.rs`):**
+    Register-hoisted `write_tokens` with by-value `flush_regs` and unified
+    `[u8; 2048]` `flat_probas`, `256` tokens/MB initial capacity, precompiled
+    `const fn compile_tree` header coding, and zero-buffer direct arithmetic
+    coding after the `m0` `fast_probe` boundary (bit-exact under
+    `StrictLibwebpParity`, taking `m0_parity` to `1.12×` and `m1_parity` to
+    `1.25×` of `libwebp`).
+  - **Mode selection & reconstruction (`src/encoder/vp8/`):** Carried
+    `I4WinnerCarry` out of `pick_intra4_sse` (skipping duplicate transform and
+    prediction), hoisted AVX2 tokens across 16-block I16 / 8-block chroma
+    reconstruction and SSE mode loops, added precomputed `nz_mask`, gated
+    unused `LevelCosts`/mid-row refreshes at `m0`–`m2`, and skipped unused
+    per-MB PSNR SSE when `target_psnr == 0`.
+  - **Quality fixes (`m0`–`m3`):** Gated `store_max_edge_active()` to
+    `method >= 3` (fixing pre-quant `SSE(src, pred)` loop-filter over-bumping
+    at `m0`–`m2`), disabled mismatched inter-MB chroma DC diffusion at `m2`,
+    extended `use_perceptual_dc_quant()` to `m0`–`m6` and
+    `use_clean_loop_filter()` to `m2`–`m6`, and switched `m0` from full-RD
+    `pick_best_uv` to `pick_uv_sse` + `FastMBAnalyze` + `fast_probe`.
 - **Cached `#[attune]` SIMD RMW alpha dispatch (`apply_alpha_to_strided_output`):**
   Added safe runtime-dispatched AVX2 (8 px/iter), SSE2 (4 px/iter), NEON
   (`vld4q_u8`/`vst4q_u8`, 16 px/iter), WASM SIMD128 (4 px/iter), and scalar
