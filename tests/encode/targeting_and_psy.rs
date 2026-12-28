@@ -2259,8 +2259,13 @@ mod patch_rdo_tests {
         );
         assert_eq!(
             metric_cd.counters.eval_calls.load(Ordering::Relaxed),
+            0,
+            "calibration runs via shared PatchSession, not &mut WarmReference::evaluate"
+        );
+        assert_eq!(
+            metric_cd.counters.reset_calls.load(Ordering::Relaxed),
             2,
-            "empirical calibration must score q_lo and q_hi once each"
+            "empirical calibration must reset PatchSession for q_hi and baseline once each"
         );
         assert_eq!(
             metric_cd.counters.apply_calls.load(Ordering::Relaxed) as u64,
@@ -2328,12 +2333,12 @@ mod patch_rdo_tests {
         let metric_shared = WeightedPatchMetric::new();
         let ref_view =
             FrameView::from(PixelView::from_bytes(&rgb, w, h, &formats::RGB8_SRGB).unwrap());
-        let mut prepared: PreparedReference<_> =
+        let prepared: PreparedReference<_> =
             prepare_reference(&metric_shared, &ref_view, EvalOpts::new()).unwrap();
 
         let res_exh = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
             .encode_with_prepared_patch_rdo(
-                &mut prepared,
+                &prepared,
                 &PatchRdoConfig::new().with_strategy(PatchRdoStrategy::Exhaustive),
             )
             .unwrap();
@@ -2381,7 +2386,7 @@ mod patch_rdo_tests {
         //    since wqual = 100 - werr has identical negated gradient and identical mu!
         let res_higher = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
             .encode_with_prepared_patch_rdo(
-                &mut prepared,
+                &prepared,
                 &PatchRdoConfig::new().with_score_key("wqual"),
             )
             .unwrap();
@@ -2406,13 +2411,18 @@ mod patch_rdo_tests {
             0,
             "explicit rate_lambda must skip calibration evaluations"
         );
+        assert_eq!(
+            metric_expl.counters.reset_calls.load(Ordering::Relaxed),
+            0,
+            "explicit rate_lambda must skip calibration session resets"
+        );
         assert_eq!(res_expl.bytes(), res_cd.bytes());
 
         // 5. Lambda-only race (race_segments=false) keeps segment_changes == 0;
         //    race_intra_modes=true and include_segment_cost=false also work cleanly.
         let res_lam = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
             .encode_with_prepared_patch_rdo(
-                &mut prepared,
+                &prepared,
                 &PatchRdoConfig::new().with_race_segments(false),
             )
             .unwrap();
@@ -2421,7 +2431,7 @@ mod patch_rdo_tests {
 
         let res_i4 = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
             .encode_with_prepared_patch_rdo(
-                &mut prepared,
+                &prepared,
                 &PatchRdoConfig::new()
                     .with_race_intra_modes(true)
                     .with_include_segment_cost(false),
@@ -2962,5 +2972,709 @@ mod patch_rdo_tests {
             res.bytes().len(),
             stock.len()
         );
+    }
+
+    /// Verify `StagedPatchSession` (`as_staged_mut` + `stage_patch` + `commit_staged`)
+    /// eliminates re-probing / `apply_patch` on commit across both `CoordinateDescent`
+    /// and `Exhaustive` strategies, matches the fallback `probe_patch + apply_patch`
+    /// path bit-for-bit, and handles single-candidate macroblocks cleanly.
+    #[test]
+    fn patch_rdo_staged_session_avoids_reprobing_winner_and_matches_fallback() {
+        use zenwebp::zenpsy_api::{StageDecision, StagedPatchSession};
+
+        #[derive(Default)]
+        struct StagedCounters {
+            stage_calls: AtomicUsize,
+            commit_staged_calls: AtomicUsize,
+            discard_staged_calls: AtomicUsize,
+            probe_calls: AtomicUsize,
+            apply_calls: AtomicUsize,
+        }
+
+        struct StagedWeightedMetric {
+            inner: WeightedPatchMetric,
+            staged: Arc<StagedCounters>,
+        }
+
+        struct PreparedStagedWeighted {
+            inner: PreparedWeightedPatch,
+            staged: Arc<StagedCounters>,
+        }
+
+        struct StagedSlot {
+            region: PixelRect,
+            pixels: Vec<u8>,
+            delta_sum: f64,
+        }
+
+        struct StagedWeightedSession<'a> {
+            inner: WeightedPatchSession<'a>,
+            staged: Arc<StagedCounters>,
+            slot: Option<StagedSlot>,
+        }
+
+        impl Metric for StagedWeightedMetric {
+            type Output = WeightedOut;
+            fn id(&self) -> MetricId {
+                MetricId::new("staged-weighted-patch-mock", implementation!(1))
+            }
+            fn score_specs(&self) -> &[ScoreSpec] {
+                self.inner.score_specs()
+            }
+            fn evaluate(
+                &mut self,
+                reference: &FrameView<'_>,
+                candidate: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                self.inner.evaluate(reference, candidate, opts)
+            }
+        }
+
+        impl WarmReference for PreparedStagedWeighted {
+            type Output = WeightedOut;
+            fn is_deterministic(&self) -> bool {
+                true
+            }
+            fn evaluate(
+                &mut self,
+                candidate: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                self.inner.evaluate(candidate, opts)
+            }
+        }
+
+        impl PrepareReference for StagedWeightedMetric {
+            type Prepared = PreparedStagedWeighted;
+            fn warm_reference(
+                &self,
+                reference: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Prepared> {
+                Ok(PreparedStagedWeighted {
+                    inner: self.inner.warm_reference(reference, opts)?,
+                    staged: Arc::clone(&self.staged),
+                })
+            }
+        }
+
+        impl PreparePatchSession for PreparedStagedWeighted {
+            type Session<'a>
+                = StagedWeightedSession<'a>
+            where
+                Self: 'a;
+
+            fn warm_patch_session<'a>(
+                &'a self,
+                baseline: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Session<'a>> {
+                Ok(StagedWeightedSession {
+                    inner: self.inner.warm_patch_session(baseline, opts)?,
+                    staged: Arc::clone(&self.staged),
+                    slot: None,
+                })
+            }
+        }
+
+        impl PatchSession for StagedWeightedSession<'_> {
+            type Output = WeightedOut;
+
+            fn is_deterministic(&self) -> bool {
+                true
+            }
+
+            fn with_current(
+                &self,
+                consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+            ) -> MetricResult<()> {
+                self.inner.with_current(consumer)
+            }
+
+            fn reset_candidate(
+                &mut self,
+                baseline: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                self.slot = None;
+                self.inner.reset_candidate(baseline, opts)
+            }
+
+            fn probe_patch(
+                &mut self,
+                region: PixelRect,
+                patch: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                self.staged.probe_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.probe_patch(region, patch, opts)
+            }
+
+            fn apply_patch(
+                &mut self,
+                region: PixelRect,
+                patch: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                self.slot = None;
+                self.staged.apply_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.apply_patch(region, patch, opts)
+            }
+
+            fn as_staged(&self) -> Option<&dyn StagedPatchSession<Output = Self::Output>> {
+                Some(self)
+            }
+
+            fn as_staged_mut(
+                &mut self,
+            ) -> Option<&mut dyn StagedPatchSession<Output = Self::Output>> {
+                Some(self)
+            }
+        }
+
+        impl StagedPatchSession for StagedWeightedSession<'_> {
+            fn has_staged(&self) -> bool {
+                self.slot.is_some()
+            }
+
+            fn stage_patch(
+                &mut self,
+                region: PixelRect,
+                patch: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+                decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<StageDecision>,
+            ) -> MetricResult<StageDecision> {
+                opts.checkpoint()?;
+                self.staged.stage_calls.fetch_add(1, Ordering::Relaxed);
+                let delta_sum = self.inner.patch_delta_sum(region, patch)?;
+                let out = self
+                    .inner
+                    .output_for_sum(self.inner.running_sum + delta_sum);
+                let decision = decide(&EvaluationRef::new(&out))?;
+                if decision == StageDecision::KeepAsBest {
+                    let FrameView::Packed(p) = patch else {
+                        return fail(MetricError::new(ErrorKind::UnsupportedInput));
+                    };
+                    let bpp = self.inner.parent.bpp;
+                    let row_bytes = (region.width as usize) * bpp;
+                    let mut pixels = Vec::with_capacity(row_bytes * (region.height as usize));
+                    for py in 0..region.height {
+                        pixels.extend_from_slice(&p.row(py)[..row_bytes]);
+                    }
+                    self.slot = Some(StagedSlot {
+                        region,
+                        pixels,
+                        delta_sum,
+                    });
+                }
+                Ok(decision)
+            }
+
+            fn commit_staged(&mut self) -> MetricResult<()> {
+                let Some(slot) = self.slot.take() else {
+                    return fail(MetricError::new(ErrorKind::InvalidConfig));
+                };
+                self.staged
+                    .commit_staged_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                let bpp = self.inner.parent.bpp;
+                let w = self.inner.parent.width as usize;
+                let row_bytes = (slot.region.width as usize) * bpp;
+                for py in 0..slot.region.height {
+                    let fy = (slot.region.y + py) as usize;
+                    let dst_start = (fy * w + slot.region.x as usize) * bpp;
+                    let src_start = (py as usize) * row_bytes;
+                    self.inner.live_bytes[dst_start..dst_start + row_bytes]
+                        .copy_from_slice(&slot.pixels[src_start..src_start + row_bytes]);
+                }
+                self.inner.running_sum += slot.delta_sum;
+                Ok(())
+            }
+
+            fn discard_staged(&mut self) {
+                self.staged
+                    .discard_staged_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                self.slot = None;
+            }
+        }
+
+        let (w, h) = (96u32, 80u32);
+        let rgb = make_mixed_contrast_rgb(w, h);
+        let num_mb = ((w / 16) * (h / 16)) as usize;
+        let cfg = LossyConfig::new().with_quality(68.0).with_method(6);
+
+        for strategy in [
+            PatchRdoStrategy::CoordinateDescent,
+            PatchRdoStrategy::Exhaustive,
+        ] {
+            let rdo_cfg = PatchRdoConfig::new().with_strategy(strategy);
+            let fallback_metric = WeightedPatchMetric::new();
+            let fallback_res = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+                .encode_with_patch_rdo(&fallback_metric, &rdo_cfg)
+                .unwrap();
+
+            let staged_counters = Arc::new(StagedCounters::default());
+            let staged_metric = StagedWeightedMetric {
+                inner: WeightedPatchMetric::new(),
+                staged: Arc::clone(&staged_counters),
+            };
+            let staged_res = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+                .encode_with_patch_rdo(&staged_metric, &rdo_cfg)
+                .unwrap();
+
+            assert_eq!(
+                staged_res.bytes(),
+                fallback_res.bytes(),
+                "staged and fallback paths must produce identical WebP bytes for {strategy:?}"
+            );
+            assert_eq!(staged_res.patch_probes(), fallback_res.patch_probes());
+            assert_eq!(staged_res.segment_changes(), fallback_res.segment_changes());
+            assert_eq!(
+                staged_counters.stage_calls.load(Ordering::Relaxed) as u64,
+                staged_res.patch_probes(),
+                "every candidate probe must route through stage_patch"
+            );
+            assert_eq!(
+                staged_counters.commit_staged_calls.load(Ordering::Relaxed),
+                num_mb,
+                "every macroblock winner must commit via commit_staged without re-probing"
+            );
+            assert_eq!(
+                staged_counters.probe_calls.load(Ordering::Relaxed),
+                0,
+                "staged path must not call probe_patch"
+            );
+            assert_eq!(
+                staged_counters.apply_calls.load(Ordering::Relaxed),
+                0,
+                "staged path must not re-evaluate winner via apply_patch"
+            );
+
+            let zen_dec = zenwebp::decoder::decode_rgb(staged_res.bytes())
+                .unwrap()
+                .into_vec::<u8>()
+                .unwrap();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (lib_dec, lw, lh) = webpx::decode_rgb(staged_res.bytes()).unwrap();
+                assert_eq!((lw, lh), (w, h));
+                assert_eq!(zen_dec, lib_dec);
+            }
+        }
+
+        // Single-candidate macroblocks (1 segment, lambda racing off) skip probing
+        // and commit directly via apply_patch with zero wasted commit_staged calls.
+        let single_cfg = LossyConfig::new()
+            .with_quality(68.0)
+            .with_method(4)
+            .with_segments(1);
+        let single_counters = Arc::new(StagedCounters::default());
+        let single_metric = StagedWeightedMetric {
+            inner: WeightedPatchMetric::new(),
+            staged: Arc::clone(&single_counters),
+        };
+        let single_res = EncodeRequest::lossy(&single_cfg, &rgb, PixelLayout::Rgb8, w, h)
+            .encode_with_patch_rdo(
+                &single_metric,
+                &PatchRdoConfig::new().with_race_lambda(false),
+            )
+            .unwrap();
+        assert_eq!(single_res.patch_probes(), 0);
+        assert_eq!(
+            single_counters.commit_staged_calls.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(single_counters.apply_calls.load(Ordering::Relaxed), num_mb);
+    }
+
+    /// Verify `supports_patch_session() == false` fails fast before calibration
+    /// trials or `warm_patch_session`.
+    #[test]
+    fn patch_rdo_supports_patch_session_false_fails_fast() {
+        struct UnsupportedPatchMetric {
+            inner: WeightedPatchMetric,
+            warm_session_calls: Arc<AtomicUsize>,
+        }
+        struct PreparedUnsupported {
+            inner: PreparedWeightedPatch,
+            warm_session_calls: Arc<AtomicUsize>,
+        }
+
+        impl Metric for UnsupportedPatchMetric {
+            type Output = WeightedOut;
+            fn id(&self) -> MetricId {
+                MetricId::new("no-patch-profile", implementation!(1))
+            }
+            fn score_specs(&self) -> &[ScoreSpec] {
+                self.inner.score_specs()
+            }
+            fn evaluate(
+                &mut self,
+                r: &FrameView<'_>,
+                c: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                self.inner.evaluate(r, c, opts)
+            }
+        }
+        impl WarmReference for PreparedUnsupported {
+            type Output = WeightedOut;
+            fn evaluate(
+                &mut self,
+                c: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                self.inner.evaluate(c, opts)
+            }
+        }
+        impl PrepareReference for UnsupportedPatchMetric {
+            type Prepared = PreparedUnsupported;
+            fn warm_reference(
+                &self,
+                r: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Prepared> {
+                Ok(PreparedUnsupported {
+                    inner: self.inner.warm_reference(r, opts)?,
+                    warm_session_calls: Arc::clone(&self.warm_session_calls),
+                })
+            }
+        }
+        impl PreparePatchSession for PreparedUnsupported {
+            type Session<'a>
+                = WeightedPatchSession<'a>
+            where
+                Self: 'a;
+
+            fn supports_patch_session(&self) -> bool {
+                false
+            }
+
+            fn warm_patch_session<'a>(
+                &'a self,
+                baseline: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Session<'a>> {
+                self.warm_session_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.warm_patch_session(baseline, opts)
+            }
+        }
+
+        let (w, h) = (64u32, 64u32);
+        let rgb = make_textured_rgb(w, h);
+        let cfg = LossyConfig::new().with_quality(70.0).with_method(4);
+        let warm_session_calls = Arc::new(AtomicUsize::new(0));
+        let metric = UnsupportedPatchMetric {
+            inner: WeightedPatchMetric::new(),
+            warm_session_calls: Arc::clone(&warm_session_calls),
+        };
+        let err = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+            .encode_with_patch_rdo(&metric, &PatchRdoConfig::new())
+            .unwrap_err();
+        assert!(matches!(err.error(), EncodeError::Metric(_)));
+        assert_eq!(
+            metric.inner.counters.eval_calls.load(Ordering::Relaxed),
+            0,
+            "fail-fast check must skip calibration evaluations"
+        );
+        assert_eq!(
+            warm_session_calls.load(Ordering::Relaxed),
+            0,
+            "fail-fast check must reject before warm_patch_session"
+        );
+    }
+
+    /// Verify default `score_key == None` selects `Evaluation::rdo_score()`
+    /// (preferring `LinearEnergy` / non-`Max` over a flat-gradient `SpatialPooling::Max`
+    /// headline score).
+    #[test]
+    fn patch_rdo_rdo_score_skips_spatial_pooling_max() {
+        use zenwebp::zenpsy_api::{ScoreScale, SpatialPooling};
+
+        static MAX_DEAD_SPEC: ScoreSpec = ScoreSpec::new("max_dead", Direction::Lower)
+            .with_perfect(0.0)
+            .with_spatial_pooling(SpatialPooling::Max);
+        static LINEAR_E_SPEC: ScoreSpec = ScoreSpec::new("linear_e", Direction::Lower)
+            .with_perfect(0.0)
+            .with_scale(ScoreScale::LinearEnergy)
+            .with_spatial_pooling(SpatialPooling::Mean);
+
+        struct MaxAndLinearOut {
+            linear_e: f64,
+        }
+        impl Evaluation for MaxAndLinearOut {
+            fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+                [
+                    Score::new(&MAX_DEAD_SPEC, 10.0), // constant flat-gradient Max score
+                    Score::new(&LINEAR_E_SPEC, self.linear_e),
+                ]
+                .into_iter()
+            }
+        }
+
+        struct MaxAndLinearMetric(WeightedPatchMetric);
+        struct PreparedMaxAndLinear(PreparedWeightedPatch);
+        struct SessionMaxAndLinear<'a>(WeightedPatchSession<'a>);
+
+        impl Metric for MaxAndLinearMetric {
+            type Output = MaxAndLinearOut;
+            fn id(&self) -> MetricId {
+                MetricId::new("max-and-linear", implementation!(1))
+            }
+            fn score_specs(&self) -> &[ScoreSpec] {
+                static SPECS: [ScoreSpec; 2] = [
+                    ScoreSpec::new("max_dead", Direction::Lower)
+                        .with_perfect(0.0)
+                        .with_spatial_pooling(SpatialPooling::Max),
+                    ScoreSpec::new("linear_e", Direction::Lower)
+                        .with_perfect(0.0)
+                        .with_scale(ScoreScale::LinearEnergy)
+                        .with_spatial_pooling(SpatialPooling::Mean),
+                ];
+                &SPECS
+            }
+            fn evaluate(
+                &mut self,
+                r: &FrameView<'_>,
+                c: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(MaxAndLinearOut {
+                    linear_e: self.0.evaluate(r, c, opts)?.werr,
+                })
+            }
+        }
+        impl WarmReference for PreparedMaxAndLinear {
+            type Output = MaxAndLinearOut;
+            fn is_deterministic(&self) -> bool {
+                true
+            }
+            fn evaluate(
+                &mut self,
+                c: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(MaxAndLinearOut {
+                    linear_e: self.0.evaluate(c, opts)?.werr,
+                })
+            }
+        }
+        impl PrepareReference for MaxAndLinearMetric {
+            type Prepared = PreparedMaxAndLinear;
+            fn warm_reference(
+                &self,
+                r: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Prepared> {
+                Ok(PreparedMaxAndLinear(self.0.warm_reference(r, opts)?))
+            }
+        }
+        impl PreparePatchSession for PreparedMaxAndLinear {
+            type Session<'a>
+                = SessionMaxAndLinear<'a>
+            where
+                Self: 'a;
+            fn warm_patch_session<'a>(
+                &'a self,
+                b: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Session<'a>> {
+                Ok(SessionMaxAndLinear(self.0.warm_patch_session(b, opts)?))
+            }
+        }
+        impl PatchSession for SessionMaxAndLinear<'_> {
+            type Output = MaxAndLinearOut;
+            fn is_deterministic(&self) -> bool {
+                true
+            }
+            fn with_current(
+                &self,
+                consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+            ) -> MetricResult<()> {
+                let out = MaxAndLinearOut {
+                    linear_e: self.0.output_for_sum(self.0.running_sum).werr,
+                };
+                consumer(&EvaluationRef::new(&out))
+            }
+            fn reset_candidate(
+                &mut self,
+                b: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(MaxAndLinearOut {
+                    linear_e: self.0.reset_candidate(b, opts)?.werr,
+                })
+            }
+            fn probe_patch(
+                &mut self,
+                region: PixelRect,
+                patch: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(MaxAndLinearOut {
+                    linear_e: self.0.probe_patch(region, patch, opts)?.werr,
+                })
+            }
+            fn apply_patch(
+                &mut self,
+                region: PixelRect,
+                patch: &FrameView<'_>,
+                opts: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(MaxAndLinearOut {
+                    linear_e: self.0.apply_patch(region, patch, opts)?.werr,
+                })
+            }
+        }
+
+        let (w, h) = (96u32, 80u32);
+        let rgb = make_mixed_contrast_rgb(w, h);
+        let cfg = LossyConfig::new().with_quality(68.0).with_method(6);
+
+        let m_auto = MaxAndLinearMetric(WeightedPatchMetric::new());
+        let res_auto = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+            .encode_with_patch_rdo(&m_auto, &PatchRdoConfig::new())
+            .unwrap();
+
+        let m_explicit = MaxAndLinearMetric(WeightedPatchMetric::new());
+        let res_explicit = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+            .encode_with_patch_rdo(
+                &m_explicit,
+                &PatchRdoConfig::new().with_score_key("linear_e"),
+            )
+            .unwrap();
+
+        assert!(
+            res_auto.segment_changes() > 0,
+            "rdo_score() must bypass flat-gradient SpatialPooling::Max score"
+        );
+        assert_eq!(res_auto.bytes(), res_explicit.bytes());
+    }
+
+    /// Verify scale-free calibration fallback (no arbitrary 1e-4 constant on flat
+    /// metrics) and fail-fast dimension checking on shared `&PreparedReference`.
+    #[test]
+    fn patch_rdo_scale_free_fallback_and_prepared_dim_check() {
+        static FLAT_SPEC: ScoreSpec = ScoreSpec::new("flat", Direction::Lower).with_perfect(0.0);
+        struct FlatOut;
+        impl Evaluation for FlatOut {
+            fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+                core::iter::once(Score::new(&FLAT_SPEC, 0.0))
+            }
+        }
+        struct FlatMetric;
+        struct FlatPrepared;
+        struct FlatSession;
+        impl Metric for FlatMetric {
+            type Output = FlatOut;
+            fn id(&self) -> MetricId {
+                MetricId::new("flat-zero-mock", implementation!(1))
+            }
+            fn score_specs(&self) -> &[ScoreSpec] {
+                core::slice::from_ref(&FLAT_SPEC)
+            }
+            fn evaluate(
+                &mut self,
+                _: &FrameView<'_>,
+                _: &FrameView<'_>,
+                _: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(FlatOut)
+            }
+        }
+        impl WarmReference for FlatPrepared {
+            type Output = FlatOut;
+            fn evaluate(
+                &mut self,
+                _: &FrameView<'_>,
+                _: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(FlatOut)
+            }
+        }
+        impl PrepareReference for FlatMetric {
+            type Prepared = FlatPrepared;
+            fn warm_reference(
+                &self,
+                _: &FrameView<'_>,
+                _: EvalOpts<'_>,
+            ) -> MetricResult<Self::Prepared> {
+                Ok(FlatPrepared)
+            }
+        }
+        impl PreparePatchSession for FlatPrepared {
+            type Session<'a>
+                = FlatSession
+            where
+                Self: 'a;
+            fn warm_patch_session<'a>(
+                &'a self,
+                _: &FrameView<'_>,
+                _: EvalOpts<'_>,
+            ) -> MetricResult<Self::Session<'a>> {
+                Ok(FlatSession)
+            }
+        }
+        impl PatchSession for FlatSession {
+            type Output = FlatOut;
+            fn with_current(
+                &self,
+                c: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+            ) -> MetricResult<()> {
+                c(&EvaluationRef::new(&FlatOut))
+            }
+            fn reset_candidate(
+                &mut self,
+                _: &FrameView<'_>,
+                _: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(FlatOut)
+            }
+            fn probe_patch(
+                &mut self,
+                _: PixelRect,
+                _: &FrameView<'_>,
+                _: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(FlatOut)
+            }
+            fn apply_patch(
+                &mut self,
+                _: PixelRect,
+                _: &FrameView<'_>,
+                _: EvalOpts<'_>,
+            ) -> MetricResult<Self::Output> {
+                Ok(FlatOut)
+            }
+        }
+
+        let (w, h) = (64u32, 48u32);
+        let rgb = make_textured_rgb(w, h);
+        let cfg = LossyConfig::new().with_quality(70.0).with_method(6);
+
+        // Flat zero-loss metric must cleanly skip RDO (0 probes, rate_lambda == 0.0)
+        // rather than inventing an arbitrary 1e-4 fallback.
+        let res_flat = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+            .encode_with_patch_rdo(&FlatMetric, &PatchRdoConfig::new())
+            .unwrap();
+        assert_eq!(res_flat.patch_probes(), 0);
+        assert_eq!(res_flat.rate_lambda(), 0.0);
+        let stock = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+            .encode()
+            .unwrap();
+        assert_eq!(res_flat.bytes(), stock.as_slice());
+
+        // Prepared reference with mismatched dimensions must fail fast before encoding.
+        let small_rgb = make_textured_rgb(32, 32);
+        let small_view = FrameView::from(
+            PixelView::from_bytes(&small_rgb, 32, 32, &formats::RGB8_SRGB).unwrap(),
+        );
+        let prep_small = prepare_reference(&FlatMetric, &small_view, EvalOpts::new()).unwrap();
+        let err = EncodeRequest::lossy(&cfg, &rgb, PixelLayout::Rgb8, w, h)
+            .encode_with_prepared_patch_rdo(&prep_small, &PatchRdoConfig::new())
+            .unwrap_err();
+        assert!(matches!(err.error(), EncodeError::Metric(_)));
     }
 }

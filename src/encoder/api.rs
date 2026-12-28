@@ -2064,10 +2064,16 @@ impl<'a> EncodeRequest<'a> {
     /// Encode a lossy VP8 WebP image with per-macroblock (`16×16`) patch-session
     /// RDO against a caller-owned [`zenpsy_api::PreparedReference`], reusing
     /// precomputed reference state across multiple qualities or encodes.
+    ///
+    /// Takes a shared `&PreparedReference<P>` so one prepared reference can be
+    /// reused across concurrent or sequential encodes without `&mut` borrow
+    /// contention. Fails fast before any encoding if `prepared` does not
+    /// support patch sessions or if its bound dimensions do not match the
+    /// request.
     #[track_caller]
     pub fn encode_with_prepared_patch_rdo<P>(
         self,
-        prepared: &mut zenpsy_api::PreparedReference<P>,
+        prepared: &zenpsy_api::PreparedReference<P>,
         config: &super::patch_rdo::PatchRdoConfig,
     ) -> EncodeResult<super::patch_rdo::PatchRdoResult>
     where

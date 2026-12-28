@@ -30,8 +30,9 @@ use alloc::vec::Vec;
 use whereat::{ResultAtExt, at};
 use zenpixels::{PixelRect, PixelView, formats};
 use zenpsy_api::{
-    Direction, EvalOpts, EvaluationRef, FrameView, MetricResult, PatchSession, PreparePatchSession,
-    PrepareReference, PreparedPatchSession, PreparedReference,
+    Direction, ErrorKind, EvalOpts, EvaluationRef, FrameView, MetricError, MetricResult,
+    PatchSession, PreparePatchSession, PrepareReference, PreparedPatchSession, PreparedReference,
+    StageDecision,
 };
 
 use super::alpha::{alpha_levels_for_quality, quantize_levels};
@@ -191,14 +192,16 @@ impl PatchRdoConfig {
     }
 
     /// Select a named scalar score from a multi-score [`zenpsy_api::Evaluation`]
-    /// instead of [`zenpsy_api::Evaluation::primary_score`].
+    /// instead of [`zenpsy_api::Evaluation::rdo_score`] (which prefers
+    /// `LinearEnergy`, then non-`Max` scores, before `primary_score`).
     #[must_use]
     pub fn with_score_key(mut self, key: impl Into<Cow<'static, str>>) -> Self {
         self.score_key = Some(key.into());
         self
     }
 
-    /// Configured named score key, or `None` for the metric's primary score.
+    /// Configured named score key, or `None` to select automatically via
+    /// [`zenpsy_api::Evaluation::rdo_score`].
     #[must_use]
     pub fn score_key(&self) -> Option<&str> {
         self.score_key.as_deref()
@@ -291,8 +294,9 @@ impl PatchRdoResult {
         &self.stats
     }
 
-    /// Total number of speculative [`PatchSession::with_probe_patch`] evaluations
-    /// performed across all macroblocks.
+    /// Total number of speculative patch evaluations
+    /// ([`zenpsy_api::StagedPatchSession::stage_patch`] or
+    /// [`PatchSession::with_probe_patch`]) performed across all macroblocks.
     #[must_use]
     pub const fn patch_probes(&self) -> u64 {
         self.patch_probes
@@ -337,14 +341,21 @@ pub(crate) struct MbPatchCandidate {
 /// Crate-internal callback bridged from `Vp8Encoder` to a live
 /// [`PreparedPatchSession`].
 pub(crate) trait MbPatchOracle {
+    /// Reset per-macroblock candidate state (and discard any stale staged
+    /// candidate) before probing candidates for a new macroblock.
+    fn begin_mb(&mut self);
+
     /// Speculatively evaluate `candidates` at macroblock `(mbx, mby)` and return
-    /// `(best_index, best_lagrangian_cost)` without mutating committed session state.
+    /// `(phase_best_index, improved_mb_best)` without mutating committed session
+    /// state. `improved_mb_best` is `true` iff a candidate in `candidates`
+    /// initialized or strictly beat the current macroblock's best Lagrangian
+    /// cost across all phases since [`Self::begin_mb`].
     fn probe_candidates(
         &mut self,
         mbx: usize,
         mby: usize,
         candidates: &[MbPatchCandidate],
-    ) -> EncodeResult<(usize, f64)>;
+    ) -> EncodeResult<(usize, bool)>;
 
     /// Commit the winning macroblock candidate into the live patch session.
     fn commit_candidate(
@@ -438,12 +449,13 @@ fn to_distortion(val: f64, dir: Direction) -> f64 {
     }
 }
 
-/// Extract `(score_value, direction)` for the requested (or primary) score key
-/// from a borrowed [`EvaluationRef`].
-fn extract_eval_score(
+/// Extract `(score_value, direction, perfect)` for the requested score key (or
+/// [`EvaluationRef::rdo_score`] when `requested_key` is `None`) from a borrowed
+/// [`EvaluationRef`].
+fn extract_eval_score_with_perfect(
     view: &EvaluationRef<'_>,
     requested_key: Option<&str>,
-) -> EncodeResult<(f64, Direction)> {
+) -> EncodeResult<(f64, Direction, Option<f64>)> {
     let score = match requested_key {
         Some(key) => view.score(key).ok_or_else(|| {
             at!(EncodeError::Metric(format!(
@@ -451,7 +463,7 @@ fn extract_eval_score(
             )))
         })?,
         None => view
-            .primary_score()
+            .rdo_score()
             .ok_or_else(|| at!(EncodeError::Metric("metric emitted no scores".into())))?,
     };
     let direction = score.spec.direction();
@@ -461,7 +473,18 @@ fn extract_eval_score(
             score.spec.key()
         ))));
     }
-    Ok((score.value, direction))
+    Ok((score.value, direction, score.spec.perfect()))
+}
+
+/// Extract `(score_value, direction)` for the requested score key (or
+/// [`EvaluationRef::rdo_score`] when `requested_key` is `None`) from a borrowed
+/// [`EvaluationRef`].
+fn extract_eval_score(
+    view: &EvaluationRef<'_>,
+    requested_key: Option<&str>,
+) -> EncodeResult<(f64, Direction)> {
+    let (val, dir, _) = extract_eval_score_with_perfect(view, requested_key)?;
+    Ok((val, dir))
 }
 
 /// Build the exact alpha plane that the emitted WebP `ALPH` chunk represents
@@ -554,15 +577,29 @@ struct SessionPatchOracle<'a, S: PatchSession> {
     height: u32,
     probes: u64,
     seg_changes: u32,
+    mb_has_any: bool,
+    mb_best_cost: f64,
+    mb_best_bits: f64,
+    mb_staged_winner: bool,
 }
 
 impl<S: PatchSession> MbPatchOracle for SessionPatchOracle<'_, S> {
+    fn begin_mb(&mut self) {
+        self.mb_has_any = false;
+        self.mb_best_cost = f64::INFINITY;
+        self.mb_best_bits = f64::INFINITY;
+        self.mb_staged_winner = false;
+        if let Some(staged) = self.session.as_staged_mut() {
+            staged.discard_staged();
+        }
+    }
+
     fn probe_candidates(
         &mut self,
         mbx: usize,
         mby: usize,
         candidates: &[MbPatchCandidate],
-    ) -> EncodeResult<(usize, f64)> {
+    ) -> EncodeResult<(usize, bool)> {
         if candidates.is_empty() {
             return Err(at!(EncodeError::Metric(
                 "patch RDO received zero macroblock candidates".into()
@@ -577,45 +614,137 @@ impl<S: PatchSession> MbPatchOracle for SessionPatchOracle<'_, S> {
         let opts = EvalOpts::new().with_pulse(&stop_pulse);
         let mut scratch = [0u8; 16 * 16 * 4];
 
-        let mut best_idx = 0usize;
-        let mut best_cost = f64::INFINITY;
-        let mut best_bits = f64::INFINITY;
+        let mut phase_best_idx = 0usize;
+        let mut phase_best_cost = f64::INFINITY;
+        let mut phase_best_bits = f64::INFINITY;
+        let mut improved_mb_best = false;
 
-        for (i, cand) in candidates.iter().enumerate() {
-            self.stop.check().map_err(|e| at!(EncodeError::from(e)))?;
-            let (slice, fmt) = pack_candidate_patch(cand, mbx, mby, self.alpha_plane, &mut scratch);
-            let pv = PixelView::from_bytes(slice, vw, vh, fmt)
-                .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
-            let fv = FrameView::from(pv);
+        let score_key = self.score_key;
+        let mu = self.mu;
+        let alpha_plane = self.alpha_plane;
+        let stop = self.stop;
 
-            let mut extracted: Option<EncodeResult<(f64, Direction)>> = None;
-            self.session
-                .with_probe_patch(rect, &fv, opts, &mut |ev| -> MetricResult<()> {
-                    extracted = Some(extract_eval_score(ev, self.score_key));
-                    Ok(())
-                })
-                .map_err(map_metric_error)?;
-            let (val, dir) = extracted.unwrap_or_else(|| {
-                Err(at!(EncodeError::Metric("metric emitted no scores".into())))
-            })?;
-            let dist = to_distortion(val, dir);
-            self.probes = self.probes.saturating_add(1);
-            let bits = f64::from(cand.rate_q8) / 256.0;
-            let cost = if dist.is_finite() {
-                dist + self.mu * bits
-            } else {
-                // Non-finite score (e.g. +inf PSNR on a lossless block): treat as
-                // strongly preferred when Direction::Higher (dist = -inf), rejected
-                // when Direction::Lower (dist = +inf).
-                dist
-            };
-            if cost < best_cost || (cost == best_cost && bits < best_bits) {
-                best_cost = cost;
-                best_bits = bits;
-                best_idx = i;
+        if let Some(staged) = self.session.as_staged_mut() {
+            let mut mb_has_any = self.mb_has_any;
+            let mut mb_best_cost = self.mb_best_cost;
+            let mut mb_best_bits = self.mb_best_bits;
+            let mut mb_staged_winner = self.mb_staged_winner;
+            let mut probes = self.probes;
+
+            for (i, cand) in candidates.iter().enumerate() {
+                stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+                let (slice, fmt) = pack_candidate_patch(cand, mbx, mby, alpha_plane, &mut scratch);
+                let pv = PixelView::from_bytes(slice, vw, vh, fmt)
+                    .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+                let fv = FrameView::from(pv);
+                let bits = f64::from(cand.rate_q8) / 256.0;
+
+                let mut extract_err: Option<whereat::At<EncodeError>> = None;
+                let stage_res =
+                    staged.stage_patch(rect, &fv, opts, &mut |ev| -> MetricResult<StageDecision> {
+                        match extract_eval_score(ev, score_key) {
+                            Ok((val, dir)) => {
+                                let dist = to_distortion(val, dir);
+                                let cost = if dist.is_finite() {
+                                    dist + mu * bits
+                                } else {
+                                    // Non-finite score (e.g. +inf PSNR on a lossless block):
+                                    // strongly preferred when Direction::Higher (-inf),
+                                    // rejected when Direction::Lower (+inf).
+                                    dist
+                                };
+                                if i == 0
+                                    || cost < phase_best_cost
+                                    || (cost == phase_best_cost && bits < phase_best_bits)
+                                {
+                                    phase_best_cost = cost;
+                                    phase_best_bits = bits;
+                                    phase_best_idx = i;
+                                }
+                                let beats_mb = !mb_has_any
+                                    || cost < mb_best_cost
+                                    || (cost == mb_best_cost && bits < mb_best_bits);
+                                if beats_mb {
+                                    mb_has_any = true;
+                                    mb_best_cost = cost;
+                                    mb_best_bits = bits;
+                                    improved_mb_best = true;
+                                    mb_staged_winner = true;
+                                    Ok(StageDecision::KeepAsBest)
+                                } else {
+                                    Ok(StageDecision::Discard)
+                                }
+                            }
+                            Err(err) => {
+                                extract_err = Some(err);
+                                Ok(StageDecision::Discard)
+                            }
+                        }
+                    });
+                if let Some(err) = extract_err {
+                    self.mb_has_any = mb_has_any;
+                    self.mb_best_cost = mb_best_cost;
+                    self.mb_best_bits = mb_best_bits;
+                    self.mb_staged_winner = mb_staged_winner;
+                    self.probes = probes;
+                    return Err(err);
+                }
+                stage_res.map_err(map_metric_error)?;
+                probes = probes.saturating_add(1);
+            }
+
+            self.mb_has_any = mb_has_any;
+            self.mb_best_cost = mb_best_cost;
+            self.mb_best_bits = mb_best_bits;
+            self.mb_staged_winner = mb_staged_winner;
+            self.probes = probes;
+        } else {
+            for (i, cand) in candidates.iter().enumerate() {
+                self.stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+                let (slice, fmt) =
+                    pack_candidate_patch(cand, mbx, mby, self.alpha_plane, &mut scratch);
+                let pv = PixelView::from_bytes(slice, vw, vh, fmt)
+                    .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+                let fv = FrameView::from(pv);
+
+                let mut extracted: Option<EncodeResult<(f64, Direction)>> = None;
+                self.session
+                    .with_probe_patch(rect, &fv, opts, &mut |ev| -> MetricResult<()> {
+                        extracted = Some(extract_eval_score(ev, self.score_key));
+                        Ok(())
+                    })
+                    .map_err(map_metric_error)?;
+                let (val, dir) = extracted.unwrap_or_else(|| {
+                    Err(at!(EncodeError::Metric("metric emitted no scores".into())))
+                })?;
+                let dist = to_distortion(val, dir);
+                self.probes = self.probes.saturating_add(1);
+                let bits = f64::from(cand.rate_q8) / 256.0;
+                let cost = if dist.is_finite() {
+                    dist + self.mu * bits
+                } else {
+                    dist
+                };
+                if i == 0
+                    || cost < phase_best_cost
+                    || (cost == phase_best_cost && bits < phase_best_bits)
+                {
+                    phase_best_cost = cost;
+                    phase_best_bits = bits;
+                    phase_best_idx = i;
+                }
+                let beats_mb = !self.mb_has_any
+                    || cost < self.mb_best_cost
+                    || (cost == self.mb_best_cost && bits < self.mb_best_bits);
+                if beats_mb {
+                    self.mb_has_any = true;
+                    self.mb_best_cost = cost;
+                    self.mb_best_bits = bits;
+                    improved_mb_best = true;
+                }
             }
         }
-        Ok((best_idx, best_cost))
+        Ok((phase_best_idx, improved_mb_best))
     }
 
     fn commit_candidate(
@@ -625,19 +754,28 @@ impl<S: PatchSession> MbPatchOracle for SessionPatchOracle<'_, S> {
         winner: &MbPatchCandidate,
     ) -> EncodeResult<()> {
         self.stop.check().map_err(|e| at!(EncodeError::from(e)))?;
-        let vw = u32::from(winner.valid_w);
-        let vh = u32::from(winner.valid_h);
-        let rect = PixelRect::new((mbx * 16) as u32, (mby * 16) as u32, vw, vh);
-        let stop_pulse = how_far::StopOnly::borrowed(self.stop);
-        let opts = EvalOpts::new().with_pulse(&stop_pulse);
-        let mut scratch = [0u8; 16 * 16 * 4];
-        let (slice, fmt) = pack_candidate_patch(winner, mbx, mby, self.alpha_plane, &mut scratch);
-        let pv = PixelView::from_bytes(slice, vw, vh, fmt)
-            .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
-        let fv = FrameView::from(pv);
-        self.session
-            .with_apply_patch(rect, &fv, opts, &mut |_| Ok(()))
-            .map_err(map_metric_error)?;
+        if self.mb_staged_winner
+            && let Some(staged) = self.session.as_staged_mut()
+        {
+            staged.commit_staged().map_err(map_metric_error)?;
+            self.mb_staged_winner = false;
+        } else {
+            let vw = u32::from(winner.valid_w);
+            let vh = u32::from(winner.valid_h);
+            let rect = PixelRect::new((mbx * 16) as u32, (mby * 16) as u32, vw, vh);
+            let stop_pulse = how_far::StopOnly::borrowed(self.stop);
+            let opts = EvalOpts::new().with_pulse(&stop_pulse);
+            let mut scratch = [0u8; 16 * 16 * 4];
+            let (slice, fmt) =
+                pack_candidate_patch(winner, mbx, mby, self.alpha_plane, &mut scratch);
+            let pv = PixelView::from_bytes(slice, vw, vh, fmt)
+                .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+            let fv = FrameView::from(pv);
+            self.session
+                .with_apply_patch(rect, &fv, opts, &mut |_| Ok(()))
+                .map_err(map_metric_error)?;
+            self.mb_staged_winner = false;
+        }
 
         let mb_idx = mby * self.mb_w + mbx;
         if mb_idx < self.stock_seg_map.len() && winner.seg_id != self.stock_seg_map[mb_idx] {
@@ -662,6 +800,10 @@ impl<S: PatchSession> MbPatchOracle for SessionPatchOracle<'_, S> {
             .reset_candidate(&fv, opts)
             .map_err(map_metric_error)?;
         self.seg_changes = 0;
+        self.mb_has_any = false;
+        self.mb_best_cost = f64::INFINITY;
+        self.mb_best_bits = f64::INFINITY;
+        self.mb_staged_winner = false;
         Ok(())
     }
 }
@@ -690,17 +832,17 @@ where
     let reference = ref_pixels.frame_view(input.width, input.height)?;
     let stop_pulse = how_far::StopOnly::borrowed(stop);
     let prep_opts = EvalOpts::new().with_pulse(&stop_pulse);
-    let mut prepared =
+    let prepared =
         zenpsy_api::prepare_reference(metric, &reference, prep_opts).map_err(map_metric_error)?;
 
-    encode_with_prepared_patch_rdo(input, &mut prepared, config, stop, progress)
+    encode_with_prepared_patch_rdo(input, &prepared, config, stop, progress)
 }
 
 /// Entry point for [`EncodeRequest::encode_with_prepared_patch_rdo`](super::api::EncodeRequest::encode_with_prepared_patch_rdo).
 #[track_caller]
 pub(crate) fn encode_with_prepared_patch_rdo<P>(
     input: PsyEncodeInput<'_>,
-    prepared: &mut PreparedReference<P>,
+    prepared: &PreparedReference<P>,
     config: &PatchRdoConfig,
     stop: &dyn enough::Stop,
     progress: &dyn EncodeProgress,
@@ -714,6 +856,27 @@ where
         )));
     }
     stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+
+    // Fail fast before alpha compression, YUV/segmentation prep, or trial
+    // encodes when the prepared reference does not support PatchSession for
+    // its active profile/configuration or was bound to different dimensions.
+    if !prepared.supports_patch_session() {
+        return Err(map_metric_error(whereat::at(
+            MetricError::new(ErrorKind::UnsupportedRequest)
+                .with_message("prepared reference does not support patch sessions"),
+        )));
+    }
+    let bound = prepared.bound_frame_spec();
+    if bound.size() != (input.width, input.height) {
+        return Err(map_metric_error(whereat::at(
+            MetricError::new(ErrorKind::DimensionMismatch).with_message(format!(
+                "prepared reference size {:?} does not match encode request ({}, {})",
+                bound.size(),
+                input.width,
+                input.height
+            )),
+        )));
+    }
 
     let ref_has_alpha = input.color.has_alpha() && !input.force_opaque;
 
@@ -815,10 +978,41 @@ where
     let baseline_packed = base_trial.recon_packed;
     let baseline_seg_map = base_trial.segment_map;
 
-    // Phase 1b: Calibrate empirical marginal Lagrangian slope `mu = ΔD / ΔR`
-    // unless caller supplied an explicit `rate_lambda`.
-    let (mu, calibrated_direction) = if let Some(explicit) = config.rate_lambda {
-        (explicit * config.rate_lambda_scale, None)
+    // Phase 1b + Phase 2 setup: open the checked PatchSession through `&PreparedReference`
+    // and calibrate empirical marginal Lagrangian slope `mu = ΔD / ΔR` through the
+    // exact same session evaluator (using `reset_candidate` + `with_current`) unless
+    // the caller supplied an explicit `rate_lambda`.
+    fn make_fv<'b>(
+        buf: &'b [u8],
+        width: u32,
+        height: u32,
+        fmt: &'static zenpixels::PixelFormat,
+    ) -> EncodeResult<FrameView<'b>> {
+        let pv = PixelView::from_bytes(buf, width, height, fmt)
+            .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
+        Ok(FrameView::from(pv))
+    }
+    let read_current =
+        |session: &PreparedPatchSession<P::Session<'_>>| -> EncodeResult<(f64, Direction, Option<f64>)> {
+            let mut extracted: Option<EncodeResult<(f64, Direction, Option<f64>)>> = None;
+            session
+                .with_current(&mut |ev| -> MetricResult<()> {
+                    extracted = Some(extract_eval_score_with_perfect(ev, config.score_key()));
+                    Ok(())
+                })
+                .map_err(map_metric_error)?;
+            extracted
+                .unwrap_or_else(|| Err(at!(EncodeError::Metric("metric emitted no scores".into()))))
+        };
+
+    let (session, mu) = if let Some(explicit) = config.rate_lambda {
+        let base_fv = make_fv(&baseline_packed, input.width, input.height, fmt)?;
+        let session = prepared
+            .prepare_patch_session(&base_fv, eval_opts)
+            .map_err(map_metric_error)?;
+        // Validate score key & direction from session's committed baseline.
+        let _ = read_current(&session)?;
+        (session, explicit * config.rate_lambda_scale)
     } else {
         let (q_lo, q_hi) = if q <= 5 {
             (1u8, q.saturating_add(12).min(98))
@@ -833,58 +1027,124 @@ where
         let p_hi = ScaledProgress::for_pass(progress, 2, 10);
         let trial_hi = frame.encode_trial_with_recon(q_hi, alpha_plane.as_deref(), stop, &p_hi)?;
 
-        let score_frame = |prepared: &mut PreparedReference<P>,
-                           buf: &[u8]|
-         -> EncodeResult<(f64, Direction)> {
-            let pv = PixelView::from_bytes(buf, input.width, input.height, fmt)
-                .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
-            let fv = FrameView::from(pv);
-            let mut extracted: Option<EncodeResult<(f64, Direction)>> = None;
-            prepared
-                .with_evaluation(&fv, eval_opts, &mut |ev| -> MetricResult<()> {
-                    extracted = Some(extract_eval_score(ev, config.score_key()));
-                    Ok(())
-                })
-                .map_err(map_metric_error)?;
-            extracted
-                .unwrap_or_else(|| Err(at!(EncodeError::Metric("metric emitted no scores".into()))))
-        };
-
-        let (val_lo, dir_lo) = score_frame(prepared, &trial_lo.recon_packed)?;
-        let (val_hi, dir_hi) = score_frame(prepared, &trial_hi.recon_packed)?;
-        let dir = if dir_lo == dir_hi { dir_lo } else { dir_hi };
-        let d_dist = to_distortion(val_lo, dir) - to_distortion(val_hi, dir);
-        let d_bits = (trial_hi.vp8_frame.len() as f64 - trial_lo.vp8_frame.len() as f64) * 8.0;
-        let mu_base = if d_bits >= 8.0 && d_dist.is_finite() && d_dist > 1e-9 {
-            d_dist / d_bits
-        } else {
-            1e-4
-        };
-        (mu_base * config.rate_lambda_scale, Some(dir))
-    };
-
-    // Phase 2: Open checked PatchSession on baseline reconstruction and run
-    // per-MB `16×16` search inside VP8's encode loop.
-    let base_view = PixelView::from_bytes(&baseline_packed, input.width, input.height, fmt)
-        .map_err(|e| at!(EncodeError::InvalidBufferSize(format!("{e}"))))?;
-    let base_fv = FrameView::from(base_view);
-    let session = prepared
-        .prepare_patch_session(&base_fv, eval_opts)
-        .map_err(map_metric_error)?;
-
-    // Validate score key & direction from session's committed baseline when
-    // explicit `rate_lambda` bypassed calibration passes.
-    if calibrated_direction.is_none() {
-        let mut extracted: Option<EncodeResult<(f64, Direction)>> = None;
-        session
-            .with_current(&mut |ev| -> MetricResult<()> {
-                extracted = Some(extract_eval_score(ev, config.score_key()));
-                Ok(())
-            })
+        let lo_fv = make_fv(&trial_lo.recon_packed, input.width, input.height, fmt)?;
+        let mut session = prepared
+            .prepare_patch_session(&lo_fv, eval_opts)
             .map_err(map_metric_error)?;
-        let _ = extracted
-            .unwrap_or_else(|| Err(at!(EncodeError::Metric("metric emitted no scores".into()))))?;
-    }
+        let (val_lo, dir_lo, _) = read_current(&session)?;
+
+        let hi_fv = make_fv(&trial_hi.recon_packed, input.width, input.height, fmt)?;
+        session
+            .reset_candidate(&hi_fv, eval_opts)
+            .map_err(map_metric_error)?;
+        let (val_hi, dir_hi, _) = read_current(&session)?;
+
+        let eval_bracket = |v_lo: f64,
+                            d_lo: Direction,
+                            b_lo: usize,
+                            v_hi: f64,
+                            d_hi: Direction,
+                            b_hi: usize|
+         -> Option<f64> {
+            let dir = if d_lo == d_hi { d_lo } else { d_hi };
+            let d_dist = to_distortion(v_lo, dir) - to_distortion(v_hi, dir);
+            let d_bits = (b_hi as f64 - b_lo as f64) * 8.0;
+            if d_bits >= 8.0 && d_dist.is_finite() && d_dist > 1e-12 {
+                Some(d_dist / d_bits)
+            } else {
+                None
+            }
+        };
+
+        let mut mu_base = eval_bracket(
+            val_lo,
+            dir_lo,
+            trial_lo.vp8_frame.len(),
+            val_hi,
+            dir_hi,
+            trial_hi.vp8_frame.len(),
+        );
+
+        // Scale-free fallback: if the narrow q±6 bracket is flat or non-monotonic,
+        // try a full-range bracket (1..=100).
+        if mu_base.is_none() && (q_lo, q_hi) != (1, 100) {
+            let wide_lo = frame.encode_trial_with_recon(1, alpha_plane.as_deref(), stop, &p_lo)?;
+            let wide_hi =
+                frame.encode_trial_with_recon(100, alpha_plane.as_deref(), stop, &p_hi)?;
+            let wlo_fv = make_fv(&wide_lo.recon_packed, input.width, input.height, fmt)?;
+            session
+                .reset_candidate(&wlo_fv, eval_opts)
+                .map_err(map_metric_error)?;
+            let (wv_lo, wd_lo, _) = read_current(&session)?;
+            let whi_fv = make_fv(&wide_hi.recon_packed, input.width, input.height, fmt)?;
+            session
+                .reset_candidate(&whi_fv, eval_opts)
+                .map_err(map_metric_error)?;
+            let (wv_hi, wd_hi, _) = read_current(&session)?;
+            mu_base = eval_bracket(
+                wv_lo,
+                wd_lo,
+                wide_lo.vp8_frame.len(),
+                wv_hi,
+                wd_hi,
+                wide_hi.vp8_frame.len(),
+            );
+        }
+
+        let base_fv = make_fv(&baseline_packed, input.width, input.height, fmt)?;
+        session
+            .reset_candidate(&base_fv, eval_opts)
+            .map_err(map_metric_error)?;
+
+        // If even the wide bracket is flat (e.g. tiny image with constant VP8
+        // size or flat metric), derive a scale-free fallback from the baseline's
+        // own distortion vs perfect when available and non-zero, or skip RDO
+        // cleanly and emit the baseline encode instead of using an arbitrary
+        // scale-dependent constant.
+        if mu_base.is_none() {
+            let (val_base, dir_base, perfect_opt) = read_current(&session)?;
+            if let Some(perfect) = perfect_opt {
+                let base_loss =
+                    (to_distortion(val_base, dir_base) - to_distortion(perfect, dir_base)).max(0.0);
+                let base_bits = (base_trial.vp8_frame.len() as f64 * 8.0).max(64.0);
+                if base_loss.is_finite() && base_loss > 1e-12 {
+                    mu_base = Some(base_loss / (base_bits * 4.0));
+                }
+            }
+        }
+
+        let Some(mu_base) = mu_base else {
+            drop(session);
+            let (vp8_frame, mut stats) = frame.encode_trial(q, None, stop, progress)?;
+            let mut webp = crate::decoder::alloc_util::alloc_with_capacity(
+                input.params.alloc_pref,
+                false,
+                vp8_frame.len().saturating_add(64),
+            )
+            .map_err(alloc_failed_error)?;
+            stats.coded_size = write_webp_container(
+                &mut webp,
+                input.width,
+                input.height,
+                b"VP8 ",
+                &vp8_frame,
+                pre_encoded_alpha.as_deref(),
+                lossy_with_alpha,
+                input.icc_profile,
+                input.exif_metadata,
+                input.xmp_metadata,
+            );
+            return Ok(PatchRdoResult {
+                webp,
+                stats,
+                patch_probes: 0,
+                segment_changes: 0,
+                rate_lambda: 0.0,
+            });
+        };
+
+        (session, mu_base * config.rate_lambda_scale)
+    };
 
     let mb_w = (input.width as usize).div_ceil(16);
     let mut oracle = SessionPatchOracle {
@@ -900,6 +1160,10 @@ where
         height: input.height,
         probes: 0,
         seg_changes: 0,
+        mb_has_any: false,
+        mb_best_cost: f64::INFINITY,
+        mb_best_bits: f64::INFINITY,
+        mb_staged_winner: false,
     };
 
     let p_main = ScaledProgress::new(progress, 30, 99);

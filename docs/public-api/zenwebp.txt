@@ -476,7 +476,7 @@ pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmR
 pub fn EncodeRequest<'a>::encode_to_prepared_metric_with_veto<P: zenpsy_api::metric::WarmReference, V: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget, &mut zenpsy_api::metric::PreparedReference<V>, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_patch_rdo<M>(self, &M, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized, <M as zenpsy_api::metric::PrepareReference>::Prepared: zenpsy_api::patch::PreparePatchSession
-pub fn EncodeRequest<'a>::encode_with_prepared_patch_rdo<P>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where P: zenpsy_api::patch::PreparePatchSession
+pub fn EncodeRequest<'a>::encode_with_prepared_patch_rdo<P>(self, &zenpsy_api::metric::PreparedReference<P>, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where P: zenpsy_api::patch::PreparePatchSession
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossless_view(&'a config::LosslessConfig, zenpixels::pixel::view::PixelView<'a>) -> Self
@@ -990,7 +990,7 @@ pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmR
 pub fn EncodeRequest<'a>::encode_to_prepared_metric_with_veto<P: zenpsy_api::metric::WarmReference, V: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget, &mut zenpsy_api::metric::PreparedReference<V>, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::encode_with_patch_rdo<M>(self, &M, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized, <M as zenpsy_api::metric::PrepareReference>::Prepared: zenpsy_api::patch::PreparePatchSession
-pub fn EncodeRequest<'a>::encode_with_prepared_patch_rdo<P>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where P: zenpsy_api::patch::PreparePatchSession
+pub fn EncodeRequest<'a>::encode_with_prepared_patch_rdo<P>(self, &zenpsy_api::metric::PreparedReference<P>, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where P: zenpsy_api::patch::PreparePatchSession
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossless_view(&'a config::LosslessConfig, zenpixels::pixel::view::PixelView<'a>) -> Self

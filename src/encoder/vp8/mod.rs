@@ -2505,6 +2505,7 @@ impl<'a> Vp8Encoder<'a> {
             }
         };
 
+        oracle.begin_mb();
         let (info, i4_c, i16_c, uv_c, win_seg, win_lam) = if search.strategy
             == PatchRdoStrategy::CoordinateDescent
             && segs.len() > 1
@@ -2521,7 +2522,7 @@ impl<'a> Vp8Encoder<'a> {
             for &seg_id in segs {
                 eval_pair(self, seg_id, lam0, &mut seg_cands, &mut seg_metas);
             }
-            let (win_s, best_cost) = oracle.probe_candidates(mbx, mby, &seg_cands)?;
+            let (win_s, _) = oracle.probe_candidates(mbx, mby, &seg_cands)?;
             let win_s = win_s.min(seg_metas.len() - 1);
             let mut win_cand = seg_cands.swap_remove(win_s);
             let mut win_meta = seg_metas.swap_remove(win_s);
@@ -2536,8 +2537,8 @@ impl<'a> Vp8Encoder<'a> {
                 }
             }
             if !lam_cands.is_empty() {
-                let (win_l, lam_cost) = oracle.probe_candidates(mbx, mby, &lam_cands)?;
-                if lam_cost < best_cost {
+                let (win_l, improved) = oracle.probe_candidates(mbx, mby, &lam_cands)?;
+                if improved {
                     let win_l = win_l.min(lam_metas.len() - 1);
                     win_cand = lam_cands.swap_remove(win_l);
                     win_meta = lam_metas.swap_remove(win_l);
@@ -3739,10 +3740,6 @@ impl<'a> Vp8Encoder<'a> {
     }
 }
 
-/// Prepared lossy VP8 frame that holds MB-aligned YUV planes and quality-independent
-/// segment analysis across multiple quality search trials (`target_size`,
-/// `target_psnr`, and `zenpsy-api` `PsyTarget`).
-///
 /// Output of [`PreparedLossyFrame::encode_trial_with_recon`].
 pub(crate) struct ReconTrialOutput {
     pub(crate) vp8_frame: Vec<u8>,
@@ -3750,6 +3747,10 @@ pub(crate) struct ReconTrialOutput {
     pub(crate) segment_map: Vec<u8>,
 }
 
+/// Prepared lossy VP8 frame that holds MB-aligned YUV planes and quality-independent
+/// segment analysis across multiple quality search trials (`target_size`,
+/// `target_psnr`, and `zenpsy-api` `PsyTarget`).
+///
 /// RGB→YUV (including SharpYUV), transparent-area cleanup, and DCT susceptibility +
 /// k-means segmentation run ONCE; every subsequent trial moves the YUV planes into
 /// `Vp8Encoder` with zero clones and reconfigures only the 4-segment quantizers.
