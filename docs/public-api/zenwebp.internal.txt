@@ -17,8 +17,9 @@
 #   struct fields                             296
 #   enum variants                             103
 #   re-exports                                  5
-#   trait roster entries (type × trait)       219
-#   auto-trait-complete types                  34
+#   trait roster entries (type × trait)       220
+#   auto-trait-complete types                  20
+#   auto-trait exceptions                      15
 #
 # per-module pub lines:
 #   (root)                           77
@@ -934,10 +935,11 @@ pub sweep::SweepPlan::q_coarsenings: u32
 pub sweep::SweepVariant::Lossless(sweep::LosslessVariant)
 pub sweep::SweepVariant::Lossy(sweep::LossyVariant)
 
-## trait impls (56 types)
+## trait impls (57 types)
 
 CostModel: TrivialClone
 ImageMetadata<'a>: TrivialClone
+PatchRdoStrategy: TrivialClone
 PixelLayout: TrivialClone
 Preset: TrivialClone
 common::types::ChromaMode: Clone, Copy, Debug, Default, Eq, PartialEq, TrivialClone
@@ -995,4 +997,19 @@ sweep::SweepVariant: Clone, Debug, Forget, Move
 
 ## auto traits
 
-34 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+20 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+EncodeRequest<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+common::types::Frame: !Freeze !Send !Sync !Unpin !UnwindSafe
+encoder::cost::Residual<'a>: !Freeze !Send !Unpin !UnwindSafe
+encoder::vp8l::transforms::ColorIndexTransform: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::DroppedAxis: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::LosslessAxes: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::LossyAxes: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::LossyVariant: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::NamedLossyProbe: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::QualityGrid: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::SweepAxes: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::SweepBuilder: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::SweepCell: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::SweepPlan: !Freeze !Send !Sync !Unpin !UnwindSafe
+sweep::SweepVariant: !Freeze !Send !Sync !Unpin !UnwindSafe

@@ -216,6 +216,7 @@ pub(super) struct I16WinnerCarry {
 /// behaviour matches the final pass's (see the `carriable` gate) — the
 /// final pass then skips its full predict/DCT/diffuse/quantize/IDCT
 /// recompute and only replays the error-store side effect.
+#[derive(Clone)]
 pub(super) struct UvWinnerCarry {
     pub recon_u: [u8; CHROMA_BLOCK_SIZE],
     pub recon_v: [u8; CHROMA_BLOCK_SIZE],
@@ -1020,6 +1021,25 @@ impl<'a> super::Vp8Encoder<'a> {
         bool,
         Option<alloc::boxed::Box<I16WinnerCarry>>,
     ) {
+        let (m, s, d, y2, bl, c, _) = self.pick_best_intra16_inner::<false>(mbx, mby, None);
+        (m, s, d, y2, bl, c)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn pick_best_intra16_inner<const WANT_PROBE: bool>(
+        &self,
+        mbx: usize,
+        mby: usize,
+        mut probe_recon: Option<&mut [u8; LUMA_BLOCK_SIZE]>,
+    ) -> (
+        LumaMode,
+        u64,
+        u32,
+        [i16; 16],
+        bool,
+        Option<alloc::boxed::Box<I16WinnerCarry>>,
+        u32,
+    ) {
         // Check for debug mode
         #[cfg(feature = "__mode_debug")]
         let debug_i16 = std::env::var("MB_DEBUG")
@@ -1043,14 +1063,14 @@ impl<'a> super::Vp8Encoder<'a> {
 
         // Fast path for method 0-1: DC mode only with SSE-based scoring
         // This avoids the full RD evaluation loop for maximum speed
-        if self.method <= 1 {
+        if !WANT_PROBE && self.method <= 1 {
             // m0/m1 are RD_OPT_NONE, where libwebp uses RefineUsingDistortion and
             // never calls PickBestIntra16 — so StoreMaxDelta never fires either
             // (it lives at the end of that function). `store_max_edge_active()`
             // gates on method >= 3 under parity to match, so the Y2/blocky
             // carriers are unused here.
             let (mode, score, d) = self.pick_intra16_fast_dc(mbx, mby);
-            return (mode, score, d, [0i16; 16], false, None);
+            return (mode, score, d, [0i16; 16], false, None, 0);
         }
 
         // The 4 modes to try for 16x16 luma prediction (order matches FIXED_COSTS_I16)
@@ -1381,6 +1401,9 @@ impl<'a> super::Vp8Encoder<'a> {
                         }
                     }
                 }
+                if WANT_PROBE && let Some(dst) = probe_recon.as_deref_mut() {
+                    *dst = reconstructed;
+                }
             }
         }
 
@@ -1417,6 +1440,7 @@ impl<'a> super::Vp8Encoder<'a> {
             best_y2_zz,
             best_i16_blocky,
             carry,
+            u32::from(best_mode_cost) + best_coeff_cost,
         )
     }
 
@@ -1769,6 +1793,24 @@ impl<'a> super::Vp8Encoder<'a> {
         u64,
         Option<alloc::boxed::Box<I4WinnerCarry>>,
     )> {
+        self.pick_best_intra4_inner::<false>(mbx, mby, i16_score, false, None)
+            .map(|(m, s, c, _)| (m, s, c))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn pick_best_intra4_inner<const WANT_PROBE: bool>(
+        &self,
+        mbx: usize,
+        mby: usize,
+        i16_score: u64,
+        no_bail: bool,
+        probe_recon: Option<&mut [u8; LUMA_BLOCK_SIZE]>,
+    ) -> Option<(
+        [IntraMode; 16],
+        u64,
+        Option<alloc::boxed::Box<I4WinnerCarry>>,
+        u32,
+    )> {
         // Check for debug mode
         #[cfg(feature = "__mode_debug")]
         let debug_i4 = std::env::var("MB_DEBUG")
@@ -1884,6 +1926,7 @@ impl<'a> super::Vp8Encoder<'a> {
 
         // Track total mode cost for header bit limiting
         let mut total_mode_cost = 0u32;
+        let mut total_coeff_cost = 0u32;
         // Maximum I4 header bits (partition-0 safeness factor).
         //
         // libwebp (`webp_enc.c`): `max_i4_header_bits = 256*16*16 *
@@ -2312,6 +2355,9 @@ impl<'a> super::Vp8Encoder<'a> {
 
                 let best_mode_cost = mode_costs[best_mode_idx];
                 total_mode_cost += u32::from(best_mode_cost);
+                if WANT_PROBE {
+                    total_coeff_cost += best_coeff_cost;
+                }
 
                 // Recalculate the block score with lambda_mode for accumulation
                 // (matching libwebp's SetRDScore(lambda_mode, &rd_i4) before AddScore).
@@ -2369,7 +2415,7 @@ impl<'a> super::Vp8Encoder<'a> {
                 running_score += block_score_for_comparison;
 
                 // Early-exit: if I4 already exceeds I16, bail out
-                if running_score >= i16_score {
+                if !(WANT_PROBE && no_bail) && running_score >= i16_score {
                     return None;
                 }
 
@@ -2409,6 +2455,9 @@ impl<'a> super::Vp8Encoder<'a> {
         // Package the winner carry for the final pass (non-trellis only:
         // trellis levels are context-dependent and the final pass owns the
         // authoritative context chain there).
+        if WANT_PROBE && let Some(dst) = probe_recon {
+            *dst = y_with_border;
+        }
         let carry = if carry_ok && !self.do_trellis {
             let nz_mask = super::prediction::compute_block_nz_mask(&carry_levels, 0) as u16;
             Some(alloc::boxed::Box::new(I4WinnerCarry {
@@ -2419,7 +2468,12 @@ impl<'a> super::Vp8Encoder<'a> {
         } else {
             None
         };
-        Some((best_modes, running_score, carry))
+        Some((
+            best_modes,
+            running_score,
+            carry,
+            H_INTRA4_BIT_COST as u32 + total_mode_cost + total_coeff_cost,
+        ))
     }
 
     /// libwebp `RefineUsingDistortion` UV arm (refine_uv_mode, m1/m2): pick
@@ -2520,6 +2574,17 @@ impl<'a> super::Vp8Encoder<'a> {
         mbx: usize,
         mby: usize,
     ) -> (ChromaMode, Option<alloc::boxed::Box<UvWinnerCarry>>) {
+        let (m, c, _) = self.pick_best_uv_inner::<false>(mbx, mby, None);
+        (m, c)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(super) fn pick_best_uv_inner<const WANT_PROBE: bool>(
+        &self,
+        mbx: usize,
+        mby: usize,
+        mut probe_uv: Option<&mut ([u8; CHROMA_BLOCK_SIZE], [u8; CHROMA_BLOCK_SIZE])>,
+    ) -> (ChromaMode, Option<alloc::boxed::Box<UvWinnerCarry>>, u32) {
         // The carry is valid only when the final pass would reproduce this
         // loop's diffusion exactly: either diffusion is off entirely, or the
         // RD loop diffused (parity || m3+) AND the final pass applies a
@@ -2530,6 +2595,7 @@ impl<'a> super::Vp8Encoder<'a> {
             || ((carry_parity || self.method >= 3)
                 && !(carry_parity && self.do_trellis && !self.do_trellis_i4_mode));
         let mut carry: Option<alloc::boxed::Box<UvWinnerCarry>> = None;
+        let mut best_bits_q8 = 0u32;
         let mbw = usize::from(self.macroblock_width);
         let chroma_width = mbw * 8;
 
@@ -2886,6 +2952,13 @@ impl<'a> super::Vp8Encoder<'a> {
                 best_rd_score = rd_score;
                 best_mode = mode;
                 best_lib_rank = UV_LIB_RANK[mode_idx];
+                if WANT_PROBE {
+                    best_bits_q8 = u32::from(mode_cost) + coeff_cost;
+                    if let Some(dst) = probe_uv.as_deref_mut() {
+                        dst.0 = reconstructed_u;
+                        dst.1 = reconstructed_v;
+                    }
+                }
                 if carriable {
                     match carry.as_mut() {
                         Some(c) => {
@@ -2918,7 +2991,7 @@ impl<'a> super::Vp8Encoder<'a> {
             eprintln!("  ZENUV mb({mbx},{mby}) WIN mode={best_mode:?} score={best_rd_score}");
         }
 
-        (best_mode, carry)
+        (best_mode, carry, best_bits_q8)
     }
 
     /// m6-only (RD_OPT_TRELLIS_ALL) I16-AC trellis arm of the I16 RD loop,
