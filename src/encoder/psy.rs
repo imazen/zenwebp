@@ -385,7 +385,7 @@ fn finalize_masking_alpha(
 fn compute_masking_stats(src: &[u8], stride: usize) -> (u64, u32, u32, u32) {
     incant!(
         compute_masking_stats_dispatch(src, stride),
-        [v3, neon, scalar]
+        [v3, neon, wasm128, scalar]
     )
 }
 
@@ -691,6 +691,118 @@ fn compute_masking_stats_dispatch_neon(
                 vaddq_s16(vabsq_s16(h2), vabsq_s16(h3)),
             );
             let (ac0, ac1) = sum2_groups_s16(_token, ac_vec);
+
+            total_ac_energy += (ac0 + ac1) as u64;
+            min_block_activity = min_block_activity.min(ac0).min(ac1);
+            max_edge_strength = max_edge_strength.max(h0_e.max(v0_e)).max(h1_e.max(v1_e));
+        }
+    }
+
+    (
+        total_ac_energy,
+        total_luminance,
+        max_edge_strength,
+        min_block_activity,
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+fn hadamard4_horiz_wasm(_token: Wasm128Token, t: v128, sign_hi32: v128, sign_odd: v128) -> v128 {
+    let s = i16x8_shuffle::<2, 3, 0, 1, 6, 7, 4, 5>(t, t);
+    let u = i16x8_add(t, i16x8_mul(s, sign_hi32));
+    let v = i16x8_shuffle::<1, 0, 3, 2, 5, 4, 7, 6>(u, u);
+    i16x8_add(u, i16x8_mul(v, sign_odd))
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+fn sum2_groups_i16_wasm(_token: Wasm128Token, v: v128) -> (u32, u32) {
+    let p = i32x4_extadd_pairwise_i16x8(v);
+    let lo = (i32x4_extract_lane::<0>(p) + i32x4_extract_lane::<1>(p)) as u32;
+    let hi = (i32x4_extract_lane::<2>(p) + i32x4_extract_lane::<3>(p)) as u32;
+    (lo, hi)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+fn row_vdiff_wasm(_token: Wasm128Token, r: v128) -> v128 {
+    let shifted = i16x8_shuffle::<1, 2, 3, 3, 5, 6, 7, 7>(r, r);
+    i16x8_abs(i16x8_sub(shifted, r))
+}
+
+/// WASM SIMD128 fused masking stats: processes two 4x4 blocks at a time in
+/// 128-bit registers, bit-exact with scalar.
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn compute_masking_stats_dispatch_wasm128(
+    _token: Wasm128Token,
+    src: &[u8],
+    stride: usize,
+) -> (u64, u32, u32, u32) {
+    assert!(src.len() >= 15 * stride + 16);
+
+    let sign_hi32 = i16x8(1, 1, -1, -1, 1, 1, -1, -1);
+    let sign_odd = i16x8(1, -1, 1, -1, 1, -1, 1, -1);
+    let ac_mask = i16x8(0, -1, -1, -1, 0, -1, -1, -1);
+
+    let mut total_ac_energy = 0u64;
+    let mut total_luminance = 0u32;
+    let mut max_edge_strength = 0u32;
+    let mut min_block_activity = u32::MAX;
+
+    for by in 0..4 {
+        let row_base = by * 4 * stride;
+        for half in 0..2 {
+            let off = row_base + half * 8;
+            let load8 = |o: usize| -> v128 {
+                let w = u64::from_ne_bytes(src[o..o + 8].try_into().unwrap());
+                u16x8_extend_low_u8x16(u64x2(w, 0))
+            };
+            let r0 = load8(off);
+            let r1 = load8(off + stride);
+            let r2 = load8(off + stride * 2);
+            let r3 = load8(off + stride * 3);
+
+            // Horizontal edges (vertical gradients)
+            let hsum = i16x8_add(
+                i16x8_add(i16x8_abs(i16x8_sub(r1, r0)), i16x8_abs(i16x8_sub(r2, r1))),
+                i16x8_abs(i16x8_sub(r3, r2)),
+            );
+            let (h0_e, h1_e) = sum2_groups_i16_wasm(_token, hsum);
+
+            // Vertical edges (horizontal gradients)
+            let vsum = i16x8_add(
+                i16x8_add(row_vdiff_wasm(_token, r0), row_vdiff_wasm(_token, r1)),
+                i16x8_add(row_vdiff_wasm(_token, r2), row_vdiff_wasm(_token, r3)),
+            );
+            let (v0_e, v1_e) = sum2_groups_i16_wasm(_token, vsum);
+
+            // 4x4 Walsh-Hadamard (vertical then horizontal)
+            let a0 = i16x8_add(r0, r2);
+            let a1 = i16x8_add(r1, r3);
+            let a2 = i16x8_sub(r1, r3);
+            let a3 = i16x8_sub(r0, r2);
+
+            let t0 = i16x8_add(a0, a1);
+            let t1 = i16x8_add(a3, a2);
+            let t2 = i16x8_sub(a3, a2);
+            let t3 = i16x8_sub(a0, a1);
+
+            let h0 = hadamard4_horiz_wasm(_token, t0, sign_hi32, sign_odd);
+            let h1 = hadamard4_horiz_wasm(_token, t1, sign_hi32, sign_odd);
+            let h2 = hadamard4_horiz_wasm(_token, t2, sign_hi32, sign_odd);
+            let h3 = hadamard4_horiz_wasm(_token, t3, sign_hi32, sign_odd);
+
+            let lum0 = (i16x8_extract_lane::<0>(h0) as u32) >> 4;
+            let lum1 = (i16x8_extract_lane::<4>(h0) as u32) >> 4;
+            total_luminance += lum0 + lum1;
+
+            let ac_vec = i16x8_add(
+                i16x8_add(v128_and(i16x8_abs(h0), ac_mask), i16x8_abs(h1)),
+                i16x8_add(i16x8_abs(h2), i16x8_abs(h3)),
+            );
+            let (ac0, ac1) = sum2_groups_i16_wasm(_token, ac_vec);
 
             total_ac_energy += (ac0 + ac1) as u64;
             min_block_activity = min_block_activity.min(ac0).min(ac1);

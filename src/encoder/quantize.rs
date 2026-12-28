@@ -644,8 +644,147 @@ pub(crate) fn quantize_dequantize_luma16_ac(
 ) -> u16 {
     incant!(
         quantize_dequantize_luma16_ac_dispatch(luma_blocks, matrix, quant_zz, dequant),
-        [v3, neon, wasm128, scalar]
+        [v4, v3, neon, wasm128, scalar]
     )
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn quantize_dequantize_luma16_ac_dispatch_v4(
+    _token: X64V4Token,
+    luma_blocks: &[i16; 16 * 16],
+    matrix: &VP8Matrix,
+    quant_zz: &mut [[i16; 16]; 16],
+    dequant: &mut [[i16; 16]; 16],
+) -> u16 {
+    use super::tables::VP8_ZIGZAG;
+
+    let max_coeff = _mm512_set1_epi16(MAX_LEVEL as i16);
+    let zero = _mm512_setzero_si512();
+    let dc_zero_256 = _mm256_setr_epi16(
+        0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    );
+    let dc_zero_mask = _mm512_broadcast_i64x4(dc_zero_256);
+
+    let iq_256 = _mm256_setr_epi16(
+        0,
+        matrix.iq[1] as i16,
+        matrix.iq[2] as i16,
+        matrix.iq[3] as i16,
+        matrix.iq[4] as i16,
+        matrix.iq[5] as i16,
+        matrix.iq[6] as i16,
+        matrix.iq[7] as i16,
+        matrix.iq[8] as i16,
+        matrix.iq[9] as i16,
+        matrix.iq[10] as i16,
+        matrix.iq[11] as i16,
+        matrix.iq[12] as i16,
+        matrix.iq[13] as i16,
+        matrix.iq[14] as i16,
+        matrix.iq[15] as i16,
+    );
+    let iq = _mm512_broadcast_i64x4(iq_256);
+
+    let sh_256 = _mm256_setr_epi16(
+        0,
+        matrix.sharpen[1] as i16,
+        matrix.sharpen[2] as i16,
+        matrix.sharpen[3] as i16,
+        matrix.sharpen[4] as i16,
+        matrix.sharpen[5] as i16,
+        matrix.sharpen[6] as i16,
+        matrix.sharpen[7] as i16,
+        matrix.sharpen[8] as i16,
+        matrix.sharpen[9] as i16,
+        matrix.sharpen[10] as i16,
+        matrix.sharpen[11] as i16,
+        matrix.sharpen[12] as i16,
+        matrix.sharpen[13] as i16,
+        matrix.sharpen[14] as i16,
+        matrix.sharpen[15] as i16,
+    );
+    let sharpen = _mm512_broadcast_i64x4(sh_256);
+
+    let (b0, b1, b2, b3) = split4_ref(&matrix.bias);
+    let bias_lo_256 =
+        _mm256_set_m128i(simd_mem::_mm_loadu_si128(b2), simd_mem::_mm_loadu_si128(b0));
+    let bias_hi_256 =
+        _mm256_set_m128i(simd_mem::_mm_loadu_si128(b3), simd_mem::_mm_loadu_si128(b1));
+    let bias_lo = _mm512_broadcast_i64x4(bias_lo_256);
+    let bias_hi = _mm512_broadcast_i64x4(bias_hi_256);
+
+    let q_256 = simd_mem::_mm256_loadu_si256(&matrix.q);
+    let q_vec = _mm512_broadcast_i64x4(q_256);
+
+    let mut nz_mask = 0u16;
+    let mut tmp_q = [0i16; 32];
+    let mut tmp_dq = [0i16; 32];
+
+    for pair in 0..8 {
+        let b0_idx = pair * 2;
+        let base = b0_idx * 16;
+        let inp = _mm512_and_si512(
+            simd_mem::_mm512_loadu_si512(
+                <&[i16; 32]>::try_from(&luma_blocks[base..base + 32]).unwrap(),
+            ),
+            dc_zero_mask,
+        );
+        let neg_mask = _mm512_cmpgt_epi16_mask(zero, inp);
+        let coeff = _mm512_add_epi16(_mm512_abs_epi16(inp), sharpen);
+
+        let prod_h = _mm512_mulhi_epu16(coeff, iq);
+        let prod_l = _mm512_mullo_epi16(coeff, iq);
+
+        let out_lo = _mm512_srai_epi32::<QFIX>(_mm512_add_epi32(
+            _mm512_unpacklo_epi16(prod_l, prod_h),
+            bias_lo,
+        ));
+        let out_hi = _mm512_srai_epi32::<QFIX>(_mm512_add_epi32(
+            _mm512_unpackhi_epi16(prod_l, prod_h),
+            bias_hi,
+        ));
+
+        let mag = _mm512_min_epi16(_mm512_packs_epi32(out_lo, out_hi), max_coeff);
+        let neg = _mm512_sub_epi16(zero, mag);
+        let qout = _mm512_and_si512(_mm512_mask_mov_epi16(mag, neg_mask, neg), dc_zero_mask);
+
+        let nz_bits = _mm512_cmpneq_epi16_mask(qout, zero);
+        if nz_bits != 0 {
+            let dq = _mm512_mullo_epi16(qout, q_vec);
+            simd_mem::_mm512_storeu_si512(&mut tmp_q, qout);
+            simd_mem::_mm512_storeu_si512(&mut tmp_dq, dq);
+
+            if (nz_bits & 0xffff) != 0 {
+                nz_mask |= 1u16 << b0_idx;
+                dequant[b0_idx].copy_from_slice(&tmp_dq[..16]);
+                let dst_zz = &mut quant_zz[b0_idx];
+                dst_zz[0] = 0;
+                for n in 1..16 {
+                    dst_zz[n] = tmp_q[VP8_ZIGZAG[n]];
+                }
+            } else {
+                quant_zz[b0_idx] = [0i16; 16];
+            }
+
+            if (nz_bits >> 16) != 0 {
+                let b1_idx = b0_idx + 1;
+                nz_mask |= 1u16 << b1_idx;
+                dequant[b1_idx].copy_from_slice(&tmp_dq[16..]);
+                let dst_zz = &mut quant_zz[b1_idx];
+                dst_zz[0] = 0;
+                for n in 1..16 {
+                    dst_zz[n] = tmp_q[16 + VP8_ZIGZAG[n]];
+                }
+            } else {
+                quant_zz[b0_idx + 1] = [0i16; 16];
+            }
+        } else {
+            quant_zz[b0_idx] = [0i16; 16];
+            quant_zz[b0_idx + 1] = [0i16; 16];
+        }
+    }
+    nz_mask
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -659,131 +798,90 @@ fn quantize_dequantize_luma16_ac_dispatch_v3(
 ) -> u16 {
     use super::tables::VP8_ZIGZAG;
 
-    let max_coeff = _mm_set1_epi16(MAX_LEVEL as i16);
-    let zero = _mm_setzero_si128();
-    // Zero lane 0 (DC) in-register so we never copy each 16-i16 input block.
-    let dc_zero_mask = _mm_set_epi16(-1, -1, -1, -1, -1, -1, -1, 0);
+    let max_coeff = _mm256_set1_epi16(MAX_LEVEL as i16);
+    let zero = _mm256_setzero_si256();
+    let dc_zero_mask = _mm256_setr_epi16(
+        0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    );
 
-    // Hoist all matrix vectors ONCE across all 16 blocks.
-    let iq0 = _mm_set_epi16(
-        matrix.iq[7] as i16,
-        matrix.iq[6] as i16,
-        matrix.iq[5] as i16,
-        matrix.iq[4] as i16,
-        matrix.iq[3] as i16,
-        matrix.iq[2] as i16,
+    let iq = _mm256_setr_epi16(
+        0,
         matrix.iq[1] as i16,
-        0,
-    );
-    let iq8 = _mm_set_epi16(
-        matrix.iq[15] as i16,
-        matrix.iq[14] as i16,
-        matrix.iq[13] as i16,
-        matrix.iq[12] as i16,
-        matrix.iq[11] as i16,
-        matrix.iq[10] as i16,
-        matrix.iq[9] as i16,
+        matrix.iq[2] as i16,
+        matrix.iq[3] as i16,
+        matrix.iq[4] as i16,
+        matrix.iq[5] as i16,
+        matrix.iq[6] as i16,
+        matrix.iq[7] as i16,
         matrix.iq[8] as i16,
+        matrix.iq[9] as i16,
+        matrix.iq[10] as i16,
+        matrix.iq[11] as i16,
+        matrix.iq[12] as i16,
+        matrix.iq[13] as i16,
+        matrix.iq[14] as i16,
+        matrix.iq[15] as i16,
     );
-    let sharpen0 = _mm_set_epi16(
-        matrix.sharpen[7] as i16,
-        matrix.sharpen[6] as i16,
-        matrix.sharpen[5] as i16,
-        matrix.sharpen[4] as i16,
-        matrix.sharpen[3] as i16,
-        matrix.sharpen[2] as i16,
-        matrix.sharpen[1] as i16,
+    let sharpen = _mm256_setr_epi16(
         0,
-    );
-    let sharpen8 = _mm_set_epi16(
-        matrix.sharpen[15] as i16,
-        matrix.sharpen[14] as i16,
-        matrix.sharpen[13] as i16,
-        matrix.sharpen[12] as i16,
-        matrix.sharpen[11] as i16,
-        matrix.sharpen[10] as i16,
-        matrix.sharpen[9] as i16,
+        matrix.sharpen[1] as i16,
+        matrix.sharpen[2] as i16,
+        matrix.sharpen[3] as i16,
+        matrix.sharpen[4] as i16,
+        matrix.sharpen[5] as i16,
+        matrix.sharpen[6] as i16,
+        matrix.sharpen[7] as i16,
         matrix.sharpen[8] as i16,
+        matrix.sharpen[9] as i16,
+        matrix.sharpen[10] as i16,
+        matrix.sharpen[11] as i16,
+        matrix.sharpen[12] as i16,
+        matrix.sharpen[13] as i16,
+        matrix.sharpen[14] as i16,
+        matrix.sharpen[15] as i16,
     );
     let (b0, b1, b2, b3) = split4_ref(&matrix.bias);
-    let bias_00 = simd_mem::_mm_loadu_si128(b0);
-    let bias_04 = simd_mem::_mm_loadu_si128(b1);
-    let bias_08 = simd_mem::_mm_loadu_si128(b2);
-    let bias_12 = simd_mem::_mm_loadu_si128(b3);
-    let (q0_arr, q8_arr) = split2_ref(&matrix.q);
-    let q0 = simd_mem::_mm_loadu_si128(q0_arr);
-    let q8 = simd_mem::_mm_loadu_si128(q8_arr);
+    let bias_lo = _mm256_set_m128i(simd_mem::_mm_loadu_si128(b2), simd_mem::_mm_loadu_si128(b0));
+    let bias_hi = _mm256_set_m128i(simd_mem::_mm_loadu_si128(b3), simd_mem::_mm_loadu_si128(b1));
+    let q_vec = simd_mem::_mm256_loadu_si256(&matrix.q);
 
     let mut nz_mask = 0u16;
     let mut tmp_q = [0i16; 16];
 
     for b in 0..16 {
         let base = b * 16;
-        let in0 = _mm_and_si128(
-            simd_mem::_mm_loadu_si128(<&[i16; 8]>::try_from(&luma_blocks[base..base + 8]).unwrap()),
-            dc_zero_mask,
-        );
-        let in8 = simd_mem::_mm_loadu_si128(
-            <&[i16; 8]>::try_from(&luma_blocks[base + 8..base + 16]).unwrap(),
-        );
-
-        let sign0 = _mm_cmpgt_epi16(zero, in0);
-        let sign8 = _mm_cmpgt_epi16(zero, in8);
-        let coeff0 = _mm_add_epi16(_mm_sub_epi16(_mm_xor_si128(in0, sign0), sign0), sharpen0);
-        let coeff8 = _mm_add_epi16(_mm_sub_epi16(_mm_xor_si128(in8, sign8), sign8), sharpen8);
-
-        let coeff_iq0_h = _mm_mulhi_epu16(coeff0, iq0);
-        let coeff_iq0_l = _mm_mullo_epi16(coeff0, iq0);
-        let coeff_iq8_h = _mm_mulhi_epu16(coeff8, iq8);
-        let coeff_iq8_l = _mm_mullo_epi16(coeff8, iq8);
-
-        let out_00 = _mm_srai_epi32(
-            _mm_add_epi32(_mm_unpacklo_epi16(coeff_iq0_l, coeff_iq0_h), bias_00),
-            QFIX as i32,
-        );
-        let out_04 = _mm_srai_epi32(
-            _mm_add_epi32(_mm_unpackhi_epi16(coeff_iq0_l, coeff_iq0_h), bias_04),
-            QFIX as i32,
-        );
-        let out_08 = _mm_srai_epi32(
-            _mm_add_epi32(_mm_unpacklo_epi16(coeff_iq8_l, coeff_iq8_h), bias_08),
-            QFIX as i32,
-        );
-        let out_12 = _mm_srai_epi32(
-            _mm_add_epi32(_mm_unpackhi_epi16(coeff_iq8_l, coeff_iq8_h), bias_12),
-            QFIX as i32,
-        );
-
-        let qout0 = _mm_and_si128(
-            _mm_sub_epi16(
-                _mm_xor_si128(
-                    _mm_min_epi16(_mm_packs_epi32(out_00, out_04), max_coeff),
-                    sign0,
-                ),
-                sign0,
+        let inp = _mm256_and_si256(
+            simd_mem::_mm256_loadu_si256(
+                <&[i16; 16]>::try_from(&luma_blocks[base..base + 16]).unwrap(),
             ),
             dc_zero_mask,
         );
-        let qout8 = _mm_sub_epi16(
-            _mm_xor_si128(
-                _mm_min_epi16(_mm_packs_epi32(out_08, out_12), max_coeff),
-                sign8,
-            ),
-            sign8,
+        let sign = _mm256_cmpgt_epi16(zero, inp);
+        let coeff = _mm256_add_epi16(_mm256_abs_epi16(inp), sharpen);
+
+        let prod_h = _mm256_mulhi_epu16(coeff, iq);
+        let prod_l = _mm256_mullo_epi16(coeff, iq);
+
+        let out_lo = _mm256_srai_epi32::<{ QFIX as i32 }>(_mm256_add_epi32(
+            _mm256_unpacklo_epi16(prod_l, prod_h),
+            bias_lo,
+        ));
+        let out_hi = _mm256_srai_epi32::<{ QFIX as i32 }>(_mm256_add_epi32(
+            _mm256_unpackhi_epi16(prod_l, prod_h),
+            bias_hi,
+        ));
+
+        let mag = _mm256_min_epi16(_mm256_packs_epi32(out_lo, out_hi), max_coeff);
+        let qout = _mm256_and_si256(
+            _mm256_sub_epi16(_mm256_xor_si256(mag, sign), sign),
+            dc_zero_mask,
         );
 
-        let packed = _mm_packs_epi16(qout0, qout8);
-        if _mm_movemask_epi8(_mm_cmpeq_epi8(packed, zero)) != 0xffff {
+        if _mm256_testz_si256(qout, qout) == 0 {
             nz_mask |= 1u16 << b;
-            let dq0 = _mm_mullo_epi16(qout0, q0);
-            let dq8 = _mm_mullo_epi16(qout8, q8);
-            let (ds_lo, ds_hi) = split2_mut(&mut dequant[b]);
-            simd_mem::_mm_storeu_si128(ds_lo, dq0);
-            simd_mem::_mm_storeu_si128(ds_hi, dq8);
-
-            let (qs_lo, qs_hi) = split2_mut(&mut tmp_q);
-            simd_mem::_mm_storeu_si128(qs_lo, qout0);
-            simd_mem::_mm_storeu_si128(qs_hi, qout8);
+            let dq = _mm256_mullo_epi16(qout, q_vec);
+            simd_mem::_mm256_storeu_si256(&mut dequant[b], dq);
+            simd_mem::_mm256_storeu_si256(&mut tmp_q, qout);
             let dst_zz = &mut quant_zz[b];
             dst_zz[0] = 0;
             for n in 1..16 {
@@ -797,34 +895,128 @@ fn quantize_dequantize_luma16_ac_dispatch_v3(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[arcane]
 fn quantize_dequantize_luma16_ac_dispatch_neon(
-    token: NeonToken,
+    _token: NeonToken,
     luma_blocks: &[i16; 16 * 16],
     matrix: &VP8Matrix,
     quant_zz: &mut [[i16; 16]; 16],
     dequant: &mut [[i16; 16]; 16],
 ) -> u16 {
     use super::tables::VP8_ZIGZAG;
+    use archmage::intrinsics::aarch64 as simd_mem_neon;
+    use core::arch::aarch64::*;
+
+    let max_coeff = vdupq_n_s16(MAX_LEVEL as i16);
+    let (sh_lo, sh_hi) = crate::common::h16(&matrix.sharpen);
+    let sh0 = vreinterpretq_s16_u16(simd_mem_neon::vld1q_u16(sh_lo));
+    let sh8 = vreinterpretq_s16_u16(simd_mem_neon::vld1q_u16(sh_hi));
+
+    let iq0 = simd_mem_neon::vld1q_u16(&[
+        matrix.iq[0] as u16,
+        matrix.iq[1] as u16,
+        matrix.iq[2] as u16,
+        matrix.iq[3] as u16,
+        matrix.iq[4] as u16,
+        matrix.iq[5] as u16,
+        matrix.iq[6] as u16,
+        matrix.iq[7] as u16,
+    ]);
+    let iq8 = simd_mem_neon::vld1q_u16(&[
+        matrix.iq[8] as u16,
+        matrix.iq[9] as u16,
+        matrix.iq[10] as u16,
+        matrix.iq[11] as u16,
+        matrix.iq[12] as u16,
+        matrix.iq[13] as u16,
+        matrix.iq[14] as u16,
+        matrix.iq[15] as u16,
+    ]);
+    let iq0_lo = vget_low_u16(iq0);
+    let iq0_hi = vget_high_u16(iq0);
+    let iq8_lo = vget_low_u16(iq8);
+    let iq8_hi = vget_high_u16(iq8);
+
+    let (bb0, bb1, bb2, bb3) = crate::common::q16(&matrix.bias);
+    let bias0 = simd_mem_neon::vld1q_u32(bb0);
+    let bias4 = simd_mem_neon::vld1q_u32(bb1);
+    let bias8 = simd_mem_neon::vld1q_u32(bb2);
+    let bias12 = simd_mem_neon::vld1q_u32(bb3);
+
+    let (mq_lo, mq_hi) = crate::common::h16(&matrix.q);
+    let q0 = vreinterpretq_s16_u16(simd_mem_neon::vld1q_u16(mq_lo));
+    let q8 = vreinterpretq_s16_u16(simd_mem_neon::vld1q_u16(mq_hi));
+
     let mut nz_mask = 0u16;
     let mut tmp_q = [0i16; 16];
+
     for b in 0..16 {
-        let mut blk: [i16; 16] = luma_blocks[b * 16..][..16].try_into().unwrap();
-        blk[0] = 0;
-        let has_nz = crate::common::simd_neon::quantize_dequantize_block_neon(
-            token,
-            &blk,
-            matrix,
-            true,
-            &mut tmp_q,
-            &mut dequant[b],
+        let base = b * 16;
+        let in0_raw =
+            simd_mem_neon::vld1q_s16(<&[i16; 8]>::try_from(&luma_blocks[base..base + 8]).unwrap());
+        let in0 = vsetq_lane_s16::<0>(0, in0_raw);
+        let in8 = simd_mem_neon::vld1q_s16(
+            <&[i16; 8]>::try_from(&luma_blocks[base + 8..base + 16]).unwrap(),
         );
-        if has_nz && tmp_q[1..].iter().any(|&c| c != 0) {
+
+        let sign0 = vshrq_n_s16::<15>(in0);
+        let sign8 = vshrq_n_s16::<15>(in8);
+        let coeff0 = vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(in0), sh0));
+        let coeff8 = vreinterpretq_u16_s16(vaddq_s16(vabsq_s16(in8), sh8));
+
+        let out0 = vshrq_n_u32::<{ QFIX as i32 as u32 as _ }>(vaddq_u32(
+            vmull_u16(vget_low_u16(coeff0), iq0_lo),
+            bias0,
+        ));
+        let out4 = vshrq_n_u32::<{ QFIX as i32 as u32 as _ }>(vaddq_u32(
+            vmull_u16(vget_high_u16(coeff0), iq0_hi),
+            bias4,
+        ));
+        let out8 = vshrq_n_u32::<{ QFIX as i32 as u32 as _ }>(vaddq_u32(
+            vmull_u16(vget_low_u16(coeff8), iq8_lo),
+            bias8,
+        ));
+        let out12 = vshrq_n_u32::<{ QFIX as i32 as u32 as _ }>(vaddq_u32(
+            vmull_u16(vget_high_u16(coeff8), iq8_hi),
+            bias12,
+        ));
+
+        let mut qout0 = vminq_s16(
+            vcombine_s16(
+                vmovn_s32(vreinterpretq_s32_u32(out0)),
+                vmovn_s32(vreinterpretq_s32_u32(out4)),
+            ),
+            max_coeff,
+        );
+        let mut qout8 = vminq_s16(
+            vcombine_s16(
+                vmovn_s32(vreinterpretq_s32_u32(out8)),
+                vmovn_s32(vreinterpretq_s32_u32(out12)),
+            ),
+            max_coeff,
+        );
+        // Zero lane 0 (DC is carried by Y2).
+        qout0 = vsetq_lane_s16::<0>(0, qout0);
+
+        let or_abs = vorrq_s16(qout0, qout8);
+        if vmaxvq_u16(vreinterpretq_u16_s16(or_abs)) != 0 {
             nz_mask |= 1u16 << b;
-            dequant[b][0] = 0;
-            quant_zz[b][0] = 0;
+            qout0 = vsubq_s16(veorq_s16(qout0, sign0), sign0);
+            qout8 = vsubq_s16(veorq_s16(qout8, sign8), sign8);
+
+            let dq0 = vmulq_s16(qout0, q0);
+            let dq8 = vmulq_s16(qout8, q8);
+            let (ds_lo, ds_hi) = crate::common::h16_mut(&mut dequant[b]);
+            simd_mem_neon::vst1q_s16(ds_lo, dq0);
+            simd_mem_neon::vst1q_s16(ds_hi, dq8);
+
+            let (qs_lo, qs_hi) = crate::common::h16_mut(&mut tmp_q);
+            simd_mem_neon::vst1q_s16(qs_lo, qout0);
+            simd_mem_neon::vst1q_s16(qs_hi, qout8);
+            let dst_zz = &mut quant_zz[b];
+            dst_zz[0] = 0;
             for n in 1..16 {
-                quant_zz[b][n] = tmp_q[VP8_ZIGZAG[n]];
+                dst_zz[n] = tmp_q[VP8_ZIGZAG[n]];
             }
         } else {
             quant_zz[b] = [0i16; 16];
@@ -834,34 +1026,102 @@ fn quantize_dequantize_luma16_ac_dispatch_neon(
 }
 
 #[cfg(target_arch = "wasm32")]
-#[inline(always)]
+#[arcane]
 fn quantize_dequantize_luma16_ac_dispatch_wasm128(
-    token: Wasm128Token,
+    _token: Wasm128Token,
     luma_blocks: &[i16; 16 * 16],
     matrix: &VP8Matrix,
     quant_zz: &mut [[i16; 16]; 16],
     dequant: &mut [[i16; 16]; 16],
 ) -> u16 {
     use super::tables::VP8_ZIGZAG;
+    use archmage::intrinsics::wasm32 as simd_mem_wasm;
+    use core::arch::wasm32::*;
+
+    let max_coeff = i16x8_splat(MAX_LEVEL as i16);
+    let (sh_lo, sh_hi) = crate::common::h16(&matrix.sharpen);
+    let sh0 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u16; 8], [u8; 16]>(sh_lo));
+    let sh8 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u16; 8], [u8; 16]>(sh_hi));
+
+    let iq0 = u16x8(
+        matrix.iq[0] as u16,
+        matrix.iq[1] as u16,
+        matrix.iq[2] as u16,
+        matrix.iq[3] as u16,
+        matrix.iq[4] as u16,
+        matrix.iq[5] as u16,
+        matrix.iq[6] as u16,
+        matrix.iq[7] as u16,
+    );
+    let iq8 = u16x8(
+        matrix.iq[8] as u16,
+        matrix.iq[9] as u16,
+        matrix.iq[10] as u16,
+        matrix.iq[11] as u16,
+        matrix.iq[12] as u16,
+        matrix.iq[13] as u16,
+        matrix.iq[14] as u16,
+        matrix.iq[15] as u16,
+    );
+
+    let (bb0, bb1, bb2, bb3) = crate::common::q16(&matrix.bias);
+    let bias0 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(bb0));
+    let bias4 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(bb1));
+    let bias8 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(bb2));
+    let bias12 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(bb3));
+
+    let (mq_lo, mq_hi) = crate::common::h16(&matrix.q);
+    let q0 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u16; 8], [u8; 16]>(mq_lo));
+    let q8 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[u16; 8], [u8; 16]>(mq_hi));
+
     let mut nz_mask = 0u16;
     let mut tmp_q = [0i16; 16];
+
     for b in 0..16 {
-        let mut blk: [i16; 16] = luma_blocks[b * 16..][..16].try_into().unwrap();
-        blk[0] = 0;
-        let has_nz = crate::common::simd_wasm::quantize_dequantize_block_wasm(
-            token,
-            &blk,
-            matrix,
-            true,
-            &mut tmp_q,
-            &mut dequant[b],
+        let base = b * 16;
+        let in0_raw = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[i16; 8], [u8; 16]>(
+            <&[i16; 8]>::try_from(&luma_blocks[base..base + 8]).unwrap(),
+        ));
+        let in0 = i16x8_replace_lane::<0>(in0_raw, 0);
+        let in8 = simd_mem_wasm::v128_load(bytemuck::cast_ref::<[i16; 8], [u8; 16]>(
+            <&[i16; 8]>::try_from(&luma_blocks[base + 8..base + 16]).unwrap(),
+        ));
+
+        let sign0 = i16x8_shr(in0, 15);
+        let sign8 = i16x8_shr(in8, 15);
+        let coeff0 = i16x8_add(i16x8_abs(in0), sh0);
+        let coeff8 = i16x8_add(i16x8_abs(in8), sh8);
+
+        let out0 = u32x4_shr(i32x4_add(u32x4_extmul_low_u16x8(coeff0, iq0), bias0), QFIX);
+        let out4 = u32x4_shr(i32x4_add(u32x4_extmul_high_u16x8(coeff0, iq0), bias4), QFIX);
+        let out8 = u32x4_shr(i32x4_add(u32x4_extmul_low_u16x8(coeff8, iq8), bias8), QFIX);
+        let out12 = u32x4_shr(
+            i32x4_add(u32x4_extmul_high_u16x8(coeff8, iq8), bias12),
+            QFIX,
         );
-        if has_nz && tmp_q[1..].iter().any(|&c| c != 0) {
+
+        let mut qout0 =
+            i16x8_replace_lane::<0>(i16x8_min(i16x8_narrow_i32x4(out0, out4), max_coeff), 0);
+        let mut qout8 = i16x8_min(i16x8_narrow_i32x4(out8, out12), max_coeff);
+
+        if v128_any_true(v128_or(qout0, qout8)) {
             nz_mask |= 1u16 << b;
-            dequant[b][0] = 0;
-            quant_zz[b][0] = 0;
+            qout0 = i16x8_sub(v128_xor(qout0, sign0), sign0);
+            qout8 = i16x8_sub(v128_xor(qout8, sign8), sign8);
+
+            let dq0 = i16x8_mul(qout0, q0);
+            let dq8 = i16x8_mul(qout8, q8);
+            let (ds_lo, ds_hi) = crate::common::h16_mut(&mut dequant[b]);
+            simd_mem_wasm::v128_store(bytemuck::cast_mut::<[i16; 8], [u8; 16]>(ds_lo), dq0);
+            simd_mem_wasm::v128_store(bytemuck::cast_mut::<[i16; 8], [u8; 16]>(ds_hi), dq8);
+
+            let (qs_lo, qs_hi) = crate::common::h16_mut(&mut tmp_q);
+            simd_mem_wasm::v128_store(bytemuck::cast_mut::<[i16; 8], [u8; 16]>(qs_lo), qout0);
+            simd_mem_wasm::v128_store(bytemuck::cast_mut::<[i16; 8], [u8; 16]>(qs_hi), qout8);
+            let dst_zz = &mut quant_zz[b];
+            dst_zz[0] = 0;
             for n in 1..16 {
-                quant_zz[b][n] = tmp_q[VP8_ZIGZAG[n]];
+                dst_zz[n] = tmp_q[VP8_ZIGZAG[n]];
             }
         } else {
             quant_zz[b] = [0i16; 16];

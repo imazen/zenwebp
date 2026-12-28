@@ -355,8 +355,54 @@ pub(crate) fn apply_alpha_to_strided_output(
     let data = &alpha_chunk.data[..width * height];
     attuned!(
         dispatch_alpha_rows_impl(data, width, height, output, dst_stride, alpha_offset),
-        [_v3, _v1, _neon, _wasm128, _scalar]
+        [_v4(cfg(avx512)), _v3, _v1, _neon, _wasm128, _scalar]
     );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn dispatch_alpha_rows_impl_v4_t(
+    _token: X64V4Token,
+    data: &[u8],
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    use archmage::intrinsics::x86_64 as simd_mem;
+    use core::arch::x86_64::*;
+
+    let shift_hi = alpha_offset == 3;
+    // Byte mask selecting byte 3 (RGBA/BGRA) or byte 0 (ARGB) in every 4-byte pixel across 16 pixels.
+    let byte_mask: u64 = if shift_hi {
+        0x8888_8888_8888_8888
+    } else {
+        0x1111_1111_1111_1111
+    };
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        let (src_chunks, src_rem) = src_row.as_chunks::<16>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<64>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let mut a_vec = _mm512_cvtepu8_epi32(simd_mem::_mm_loadu_si128(sc));
+            if shift_hi {
+                a_vec = _mm512_slli_epi32::<24>(a_vec);
+            }
+            let d = simd_mem::_mm512_loadu_si512(&*dc);
+            let out = _mm512_mask_mov_epi8(d, byte_mask, a_vec);
+            simd_mem::_mm512_storeu_si512(dc, out);
+        }
+        for (px, &a) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
 }
 
 #[attune(_v3_t, import_intrinsics)]

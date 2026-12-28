@@ -585,7 +585,123 @@ pub(crate) fn analyze_image_cancellable(
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = <archmage::NeonToken as archmage::SimdToken>::summon() {
+        uv_alpha_sum = analyze_image_loop_neon(
+            token,
+            &mut it,
+            y_src,
+            u_src,
+            v_src,
+            y_stride,
+            uv_stride,
+            method,
+            sns_strength,
+            cost_model,
+            quality,
+            collect_mode_hints,
+            stop,
+            &mut mb_mode_hints,
+            &mut mb_uv_hints,
+            &mut mb_alphas,
+            &mut mb_masking,
+            &mut mb_min_activity,
+            &mut alpha_histogram,
+        )?;
+    } else {
+        loop {
+            if let Some(s) = stop
+                && (mb_idx & 15) == 0
+            {
+                s.check()?;
+            }
+            mb_idx += 1;
+
+            it.import(y_src, u_src, v_src, y_stride, uv_stride);
+
+            if collect_mode_hints {
+                let hint = fast_mb_analyze(&it.yuv_in[Y_OFF_ENC..], BPS, quality);
+                mb_mode_hints.push(hint);
+            }
+
+            let (alpha, uv_alpha, uv_mode, masking, min_act) =
+                analyze_macroblock_with_masking(&mut it, method, sns_strength, cost_model);
+            if collect_mode_hints {
+                mb_uv_hints.push(uv_mode as u8);
+            }
+            mb_alphas.push(alpha);
+            mb_masking.push(masking);
+            mb_min_activity.push(min_act);
+            alpha_histogram[alpha as usize] += 1;
+            uv_alpha_sum += uv_alpha as i64;
+
+            if !it.next() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if let Some(token) = <archmage::Wasm128Token as archmage::SimdToken>::summon() {
+        uv_alpha_sum = analyze_image_loop_wasm128(
+            token,
+            &mut it,
+            y_src,
+            u_src,
+            v_src,
+            y_stride,
+            uv_stride,
+            method,
+            sns_strength,
+            cost_model,
+            quality,
+            collect_mode_hints,
+            stop,
+            &mut mb_mode_hints,
+            &mut mb_uv_hints,
+            &mut mb_alphas,
+            &mut mb_masking,
+            &mut mb_min_activity,
+            &mut alpha_histogram,
+        )?;
+    } else {
+        loop {
+            if let Some(s) = stop
+                && (mb_idx & 15) == 0
+            {
+                s.check()?;
+            }
+            mb_idx += 1;
+
+            it.import(y_src, u_src, v_src, y_stride, uv_stride);
+
+            if collect_mode_hints {
+                let hint = fast_mb_analyze(&it.yuv_in[Y_OFF_ENC..], BPS, quality);
+                mb_mode_hints.push(hint);
+            }
+
+            let (alpha, uv_alpha, uv_mode, masking, min_act) =
+                analyze_macroblock_with_masking(&mut it, method, sns_strength, cost_model);
+            if collect_mode_hints {
+                mb_uv_hints.push(uv_mode as u8);
+            }
+            mb_alphas.push(alpha);
+            mb_masking.push(masking);
+            mb_min_activity.push(min_act);
+            alpha_histogram[alpha as usize] += 1;
+            uv_alpha_sum += uv_alpha as i64;
+
+            if !it.next() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "wasm32"
+    )))]
     loop {
         if let Some(s) = stop
             && (mb_idx & 15) == 0
@@ -700,6 +816,180 @@ fn analyze_image_loop_v3(
             it.analyze_best_intra16_mode_v3(token).0
         };
         let (best_uv_alpha, uv_mode) = it.analyze_best_uv_mode_v3(token);
+
+        let mixed = (3 * best_alpha + best_uv_alpha + 2) >> 2;
+        let (alpha_pre, masking, min_act) = if use_masking {
+            let (masking, min_act) =
+                crate::encoder::psy::compute_masking_and_min_activity(&it.yuv_in[Y_OFF_ENC..], BPS);
+            (
+                crate::encoder::psy::blend_masking_alpha(mixed, masking, method),
+                masking,
+                min_act,
+            )
+        } else {
+            (mixed, 128, 128)
+        };
+        let alpha = final_alpha_value(alpha_pre);
+
+        if collect_mode_hints {
+            mb_uv_hints.push(uv_mode as u8);
+        }
+        mb_alphas.push(alpha);
+        mb_masking.push(masking);
+        mb_min_activity.push(min_act);
+        alpha_histogram[alpha as usize] += 1;
+        uv_alpha_sum += best_uv_alpha as i64;
+
+        if !it.next() {
+            break;
+        }
+    }
+
+    Ok(uv_alpha_sum)
+}
+
+/// Hoisted NEON analysis loop: enters `#[arcane]` once per image instead of
+/// 6× per macroblock (`pred_luma16_tm`, `pred_chroma8_tm`, 4× `collect_histogram`).
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn analyze_image_loop_neon(
+    token: archmage::NeonToken,
+    it: &mut AnalysisIterator,
+    y_src: &[u8],
+    u_src: &[u8],
+    v_src: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    method: u8,
+    sns_strength: u8,
+    cost_model: crate::encoder::api::CostModel,
+    quality: i32,
+    collect_mode_hints: bool,
+    stop: Option<&dyn enough::Stop>,
+    mb_mode_hints: &mut Vec<MbModeHint>,
+    mb_uv_hints: &mut Vec<u8>,
+    mb_alphas: &mut Vec<u8>,
+    mb_masking: &mut Vec<u8>,
+    mb_min_activity: &mut Vec<u8>,
+    alpha_histogram: &mut [u32; 256],
+) -> Result<i64, enough::StopReason> {
+    let use_fast = method == 0
+        || (method <= 1 && cost_model == crate::encoder::api::CostModel::StrictLibwebpParity);
+    let use_masking = method >= 4
+        && sns_strength > 0
+        && cost_model == crate::encoder::api::CostModel::ZenwebpDefault;
+    let mut uv_alpha_sum: i64 = 0;
+    let mut mb_idx = 0usize;
+
+    loop {
+        if let Some(s) = stop
+            && (mb_idx & 15) == 0
+        {
+            s.check()?;
+        }
+        mb_idx += 1;
+
+        it.import(y_src, u_src, v_src, y_stride, uv_stride);
+
+        if collect_mode_hints {
+            let hint = fast_mb_analyze(&it.yuv_in[Y_OFF_ENC..], BPS, quality);
+            mb_mode_hints.push(hint);
+        }
+
+        let best_alpha = if use_fast {
+            0
+        } else {
+            it.analyze_best_intra16_mode_neon(token).0
+        };
+        let (best_uv_alpha, uv_mode) = it.analyze_best_uv_mode_neon(token);
+
+        let mixed = (3 * best_alpha + best_uv_alpha + 2) >> 2;
+        let (alpha_pre, masking, min_act) = if use_masking {
+            let (masking, min_act) =
+                crate::encoder::psy::compute_masking_and_min_activity(&it.yuv_in[Y_OFF_ENC..], BPS);
+            (
+                crate::encoder::psy::blend_masking_alpha(mixed, masking, method),
+                masking,
+                min_act,
+            )
+        } else {
+            (mixed, 128, 128)
+        };
+        let alpha = final_alpha_value(alpha_pre);
+
+        if collect_mode_hints {
+            mb_uv_hints.push(uv_mode as u8);
+        }
+        mb_alphas.push(alpha);
+        mb_masking.push(masking);
+        mb_min_activity.push(min_act);
+        alpha_histogram[alpha as usize] += 1;
+        uv_alpha_sum += best_uv_alpha as i64;
+
+        if !it.next() {
+            break;
+        }
+    }
+
+    Ok(uv_alpha_sum)
+}
+
+/// Hoisted WASM128 analysis loop: enters `#[arcane]` once per image instead of
+/// 6× per macroblock (`pred_luma16_tm`, `pred_chroma8_tm`, 4× `collect_histogram`).
+#[cfg(target_arch = "wasm32")]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn analyze_image_loop_wasm128(
+    token: archmage::Wasm128Token,
+    it: &mut AnalysisIterator,
+    y_src: &[u8],
+    u_src: &[u8],
+    v_src: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    method: u8,
+    sns_strength: u8,
+    cost_model: crate::encoder::api::CostModel,
+    quality: i32,
+    collect_mode_hints: bool,
+    stop: Option<&dyn enough::Stop>,
+    mb_mode_hints: &mut Vec<MbModeHint>,
+    mb_uv_hints: &mut Vec<u8>,
+    mb_alphas: &mut Vec<u8>,
+    mb_masking: &mut Vec<u8>,
+    mb_min_activity: &mut Vec<u8>,
+    alpha_histogram: &mut [u32; 256],
+) -> Result<i64, enough::StopReason> {
+    let use_fast = method == 0
+        || (method <= 1 && cost_model == crate::encoder::api::CostModel::StrictLibwebpParity);
+    let use_masking = method >= 4
+        && sns_strength > 0
+        && cost_model == crate::encoder::api::CostModel::ZenwebpDefault;
+    let mut uv_alpha_sum: i64 = 0;
+    let mut mb_idx = 0usize;
+
+    loop {
+        if let Some(s) = stop
+            && (mb_idx & 15) == 0
+        {
+            s.check()?;
+        }
+        mb_idx += 1;
+
+        it.import(y_src, u_src, v_src, y_stride, uv_stride);
+
+        if collect_mode_hints {
+            let hint = fast_mb_analyze(&it.yuv_in[Y_OFF_ENC..], BPS, quality);
+            mb_mode_hints.push(hint);
+        }
+
+        let best_alpha = if use_fast {
+            0
+        } else {
+            it.analyze_best_intra16_mode_wasm128(token).0
+        };
+        let (best_uv_alpha, uv_mode) = it.analyze_best_uv_mode_wasm128(token);
 
         let mixed = (3 * best_alpha + best_uv_alpha + 2) >> 2;
         let (alpha_pre, masking, min_act) = if use_masking {

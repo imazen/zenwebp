@@ -23,15 +23,15 @@ use super::api::DecodeError;
 use super::internal_error::InternalDecodeError;
 
 /// BITS can be any multiple of 8 from 8 to 56 (inclusive).
-#[cfg(target_pointer_width = "64")]
+#[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
 const BITS: i32 = 56;
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
 const BITS: i32 = 24;
 
 /// Number of bytes to read at once (BITS / 8)
-#[cfg(target_pointer_width = "64")]
+#[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
 const BYTES_PER_LOAD: usize = 7;
-#[cfg(not(target_pointer_width = "64"))]
+#[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
 const BYTES_PER_LOAD: usize = 3;
 
 /// VP8 Boolean Arithmetic Decoder for header/mode parsing.
@@ -170,7 +170,7 @@ impl<'a> VP8SliceBitReader<'a> {
     fn load_new_bytes(&mut self) {
         let tail = &self.data[self.pos..];
         if tail.len() >= 8 {
-            #[cfg(target_pointer_width = "64")]
+            #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
             {
                 let chunk: [u8; 8] = tail[..8].try_into().unwrap();
                 let bits = u64::from_be_bytes(chunk) >> 8;
@@ -178,7 +178,7 @@ impl<'a> VP8SliceBitReader<'a> {
                 self.bits += BITS;
                 self.pos += BYTES_PER_LOAD;
             }
-            #[cfg(not(target_pointer_width = "64"))]
+            #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
             {
                 let mut in_bits: u64 = 0;
                 for i in 0..3 {
@@ -189,7 +189,7 @@ impl<'a> VP8SliceBitReader<'a> {
                 self.pos += BYTES_PER_LOAD;
             }
         } else if tail.len() >= BYTES_PER_LOAD {
-            #[cfg(target_pointer_width = "64")]
+            #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
             {
                 let mut in_bits: u64 = 0;
                 for &byte in tail.iter().take(7) {
@@ -197,7 +197,7 @@ impl<'a> VP8SliceBitReader<'a> {
                 }
                 self.value = in_bits | (self.value << BITS);
             }
-            #[cfg(not(target_pointer_width = "64"))]
+            #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
             {
                 let mut in_bits: u64 = 0;
                 for i in 0..3 {
@@ -228,13 +228,13 @@ impl<'a> VP8SliceBitReader<'a> {
         if value > split {
             let r = range - split;
             self.value = self.value.wrapping_sub((u64::from(split) + 1) << pos);
-            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            let shift = (r.leading_zeros() as i32) - 24;
             self.bits = pos - shift;
             self.range = (r << shift).wrapping_sub(1);
             true
         } else {
             let r = split + 1;
-            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            let shift = (r.leading_zeros() as i32) - 24;
             self.bits = pos - shift;
             self.range = (r << shift).wrapping_sub(1);
             false
@@ -339,7 +339,7 @@ impl VP8BitReaderState {
         // Bootstrap: load initial bytes using the same logic as ActivePartitionReader.
         let tail = &data[state.pos..];
         if tail.len() >= 8 {
-            #[cfg(target_pointer_width = "64")]
+            #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
             {
                 let chunk: [u8; 8] = tail[..8].try_into().unwrap();
                 let bits = u64::from_be_bytes(chunk) >> 8;
@@ -347,7 +347,7 @@ impl VP8BitReaderState {
                 state.bits += BITS;
                 state.pos += BYTES_PER_LOAD;
             }
-            #[cfg(not(target_pointer_width = "64"))]
+            #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
             {
                 let mut in_bits: u64 = 0;
                 for i in 0..3 {
@@ -358,7 +358,7 @@ impl VP8BitReaderState {
                 state.pos += BYTES_PER_LOAD;
             }
         } else if tail.len() >= BYTES_PER_LOAD {
-            #[cfg(target_pointer_width = "64")]
+            #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
             {
                 let mut in_bits: u64 = 0;
                 for &byte in tail.iter().take(7) {
@@ -366,7 +366,7 @@ impl VP8BitReaderState {
                 }
                 state.value = in_bits | (state.value << BITS);
             }
-            #[cfg(not(target_pointer_width = "64"))]
+            #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
             {
                 let mut in_bits: u64 = 0;
                 for i in 0..3 {
@@ -568,7 +568,7 @@ fn load_tail_slow(
 ) -> (usize, u64, i32, bool) {
     let tail = &data[pos..];
     if tail.len() >= BYTES_PER_LOAD {
-        #[cfg(target_pointer_width = "64")]
+        #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
         {
             let mut in_bits: u64 = 0;
             for &byte in tail.iter().take(7) {
@@ -576,7 +576,7 @@ fn load_tail_slow(
             }
             value = in_bits | (value << BITS);
         }
-        #[cfg(not(target_pointer_width = "64"))]
+        #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
         {
             let mut in_bits: u64 = 0;
             for i in 0..3 {
@@ -620,7 +620,7 @@ impl<'a> LocalBitReader<'a> {
         if let Some(tail) = self.data.get(self.pos..)
             && tail.len() >= 8
         {
-            #[cfg(target_pointer_width = "64")]
+            #[cfg(any(target_pointer_width = "64", target_arch = "wasm32"))]
             {
                 let chunk: [u8; 8] = tail[..8].try_into().unwrap();
                 let bits = u64::from_be_bytes(chunk) >> 8;
@@ -628,7 +628,7 @@ impl<'a> LocalBitReader<'a> {
                 self.bits += BITS;
                 self.pos += BYTES_PER_LOAD;
             }
-            #[cfg(not(target_pointer_width = "64"))]
+            #[cfg(not(any(target_pointer_width = "64", target_arch = "wasm32")))]
             {
                 let mut in_bits: u64 = 0;
                 for i in 0..3 {
@@ -661,13 +661,13 @@ impl<'a> LocalBitReader<'a> {
         if value > split {
             let r = range - split;
             self.value = self.value.wrapping_sub((u64::from(split) + 1) << pos);
-            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            let shift = (r.leading_zeros() as i32) - 24;
             self.bits = pos - shift;
             self.range = (r << shift).wrapping_sub(1);
             true
         } else {
             let r = split + 1;
-            let shift = ((r | 1).leading_zeros() as i32) - 24;
+            let shift = (r.leading_zeros() as i32) - 24;
             self.bits = pos - shift;
             self.range = (r << shift).wrapping_sub(1);
             false
@@ -689,7 +689,7 @@ impl<'a> LocalBitReader<'a> {
         let r = if bit { range - split } else { split + 1 };
         let new_val = self.value.wrapping_sub(bigsplit);
         self.value = if bit { new_val } else { self.value };
-        let shift = ((r | 1).leading_zeros() as i32) - 24;
+        let shift = (r.leading_zeros() as i32) - 24;
         self.bits = pos - shift;
         self.range = (r << shift).wrapping_sub(1);
         i32::from(bit)

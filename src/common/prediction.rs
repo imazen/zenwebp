@@ -261,7 +261,7 @@ pub(crate) fn add_residue_i16<const N: usize>(
 ) {
     incant!(
         add_residue_i16_dispatch(pblock.as_mut_slice(), rblock, y0, x0, stride),
-        [v3, neon, scalar]
+        [v3, neon, wasm128, scalar]
     );
 }
 
@@ -279,20 +279,63 @@ fn add_residue_i16_dispatch_v3(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[inline(always)]
+#[arcane]
 fn add_residue_i16_dispatch_neon(
-    token: NeonToken,
+    _token: NeonToken,
     pblock: &mut [u8],
     rblock: &[i16; 16],
     y0: usize,
     x0: usize,
     stride: usize,
 ) {
-    let mut wide = [0i32; 16];
-    for (d, &v) in wide.iter_mut().zip(rblock.iter()) {
-        *d = i32::from(v);
+    use archmage::intrinsics::aarch64 as simd_mem;
+    use core::arch::aarch64::*;
+
+    let base = y0 * stride + x0;
+    let region = &mut pblock[base..base + 3 * stride + 4];
+    let (r_lo, r_hi) = crate::common::h16(rblock);
+    let r01 = simd_mem::vld1q_s16(r_lo);
+    let r23 = simd_mem::vld1q_s16(r_hi);
+
+    for (res, o0, o1) in [(r01, 0, stride), (r23, stride * 2, stride * 3)] {
+        let p0 = u32::from_ne_bytes(region[o0..o0 + 4].try_into().unwrap());
+        let p1 = u32::from_ne_bytes(region[o1..o1 + 4].try_into().unwrap());
+        let pair = vreinterpret_u8_u64(vdup_n_u64(u64::from(p0) | (u64::from(p1) << 32)));
+        let sum = vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(pair)), res);
+        let packed = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(sum)));
+        region[o0..o0 + 4].copy_from_slice(&(packed as u32).to_ne_bytes());
+        region[o1..o1 + 4].copy_from_slice(&((packed >> 32) as u32).to_ne_bytes());
     }
-    crate::common::transform::add_residue_neon(token, pblock, &wide, y0, x0, stride);
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn add_residue_i16_dispatch_wasm128(
+    _token: Wasm128Token,
+    pblock: &mut [u8],
+    rblock: &[i16; 16],
+    y0: usize,
+    x0: usize,
+    stride: usize,
+) {
+    use archmage::intrinsics::wasm32 as simd_mem;
+    use core::arch::wasm32::*;
+
+    let base = y0 * stride + x0;
+    let region = &mut pblock[base..base + 3 * stride + 4];
+    let (r_lo, r_hi) = crate::common::h16(rblock);
+    let r01 = simd_mem::v128_load(bytemuck::cast_ref::<[i16; 8], [u8; 16]>(r_lo));
+    let r23 = simd_mem::v128_load(bytemuck::cast_ref::<[i16; 8], [u8; 16]>(r_hi));
+
+    for (res, o0, o1) in [(r01, 0, stride), (r23, stride * 2, stride * 3)] {
+        let p0 = u32::from_ne_bytes(region[o0..o0 + 4].try_into().unwrap());
+        let p1 = u32::from_ne_bytes(region[o1..o1 + 4].try_into().unwrap());
+        let pair = u64x2(u64::from(p0) | (u64::from(p1) << 32), 0);
+        let sum = i16x8_add(u16x8_extend_low_u8x16(pair), res);
+        let packed = u64x2_extract_lane::<0>(u8x16_narrow_i16x8(sum, sum));
+        region[o0..o0 + 4].copy_from_slice(&(packed as u32).to_ne_bytes());
+        region[o1..o1 + 4].copy_from_slice(&((packed >> 32) as u32).to_ne_bytes());
+    }
 }
 
 #[inline(always)]

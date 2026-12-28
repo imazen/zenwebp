@@ -4,6 +4,8 @@
 //! forward/inverse DCT transform, quantization, and reconstruction for
 //! both luma (16x16 and 4x4) and chroma (8x8) blocks.
 
+#[cfg(target_arch = "aarch64")]
+use archmage::{NeonToken, prelude::*};
 #[cfg(target_arch = "x86_64")]
 use archmage::{X64V3Token, prelude::*};
 
@@ -109,6 +111,153 @@ fn fill_luma_blocks_16x16_arcane(
     }
 }
 
+/// One-region NEON body of `fill_luma_blocks_from_predicted_16x16`: the
+/// eight block-pair forward DCTs run inside a single `target_feature` region.
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+fn fill_luma_blocks_16x16_neon(
+    token: archmage::NeonToken,
+    ybuf: &[u8],
+    predicted_y_block: &[u8; LUMA_BLOCK_SIZE],
+    mbx: usize,
+    mby: usize,
+    src_stride: usize,
+    luma_blocks: &mut [i16; 16 * 16],
+) {
+    let pred_stride = LUMA_STRIDE;
+    for block_y in 0..4 {
+        for block_x_pair in 0..2 {
+            let block_x = block_x_pair * 2;
+            let pred_start = (block_y * 4 + 1) * pred_stride + block_x * 4 + 1;
+            let src_row = mby * 16 + block_y * 4;
+            let src_col = mbx * 16 + block_x * 4;
+            let src_start = src_row * src_stride + src_col;
+
+            let mut out16 = [0i16; 32];
+            crate::common::transform::ftransform2_neon_i16_inner(
+                token,
+                &ybuf[src_start..],
+                &predicted_y_block[pred_start..],
+                src_stride,
+                pred_stride,
+                &mut out16,
+            );
+            let out_base0 = (block_y * 4 + block_x) * 16;
+            let out_base1 = out_base0 + 16;
+            luma_blocks[out_base0..out_base0 + 16].copy_from_slice(&out16[..16]);
+            luma_blocks[out_base1..out_base1 + 16].copy_from_slice(&out16[16..]);
+        }
+    }
+}
+
+/// One-region NEON body of `fill_chroma_blocks_from_predicted`.
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+fn fill_chroma_blocks_neon(
+    token: archmage::NeonToken,
+    chroma_data: &[u8],
+    predicted_chroma: &[u8; CHROMA_BLOCK_SIZE],
+    mbx: usize,
+    mby: usize,
+    src_stride: usize,
+    chroma_blocks: &mut [i16; 16 * 4],
+) {
+    let pred_stride = CHROMA_STRIDE;
+    for block_y in 0..2 {
+        let pred_start = (block_y * 4 + 1) * pred_stride + 1;
+        let src_row = mby * 8 + block_y * 4;
+        let src_col = mbx * 8;
+        let src_start = src_row * src_stride + src_col;
+
+        let mut out16 = [0i16; 32];
+        crate::common::transform::ftransform2_neon_i16_inner(
+            token,
+            &chroma_data[src_start..],
+            &predicted_chroma[pred_start..],
+            src_stride,
+            pred_stride,
+            &mut out16,
+        );
+        let out_base0 = block_y * 32;
+        let out_base1 = out_base0 + 16;
+        chroma_blocks[out_base0..out_base0 + 16].copy_from_slice(&out16[..16]);
+        chroma_blocks[out_base1..out_base1 + 16].copy_from_slice(&out16[16..]);
+    }
+}
+
+/// One-region WASM128 body of `fill_luma_blocks_from_predicted_16x16`.
+#[cfg(target_arch = "wasm32")]
+#[archmage::arcane]
+fn fill_luma_blocks_16x16_wasm128(
+    token: archmage::Wasm128Token,
+    ybuf: &[u8],
+    predicted_y_block: &[u8; LUMA_BLOCK_SIZE],
+    mbx: usize,
+    mby: usize,
+    src_stride: usize,
+    luma_blocks: &mut [i16; 16 * 16],
+) {
+    let pred_stride = LUMA_STRIDE;
+    for block_y in 0..4 {
+        for block_x_pair in 0..2 {
+            let block_x = block_x_pair * 2;
+            let pred_start = (block_y * 4 + 1) * pred_stride + block_x * 4 + 1;
+            let src_row = mby * 16 + block_y * 4;
+            let src_col = mbx * 16 + block_x * 4;
+            let src_start = src_row * src_stride + src_col;
+
+            let mut out16 = [0i16; 32];
+            crate::common::transform::ftransform2_wasm_i16_inner(
+                token,
+                &ybuf[src_start..],
+                &predicted_y_block[pred_start..],
+                src_stride,
+                pred_stride,
+                &mut out16,
+            );
+            let out_base0 = (block_y * 4 + block_x) * 16;
+            let out_base1 = out_base0 + 16;
+            luma_blocks[out_base0..out_base0 + 16].copy_from_slice(&out16[..16]);
+            luma_blocks[out_base1..out_base1 + 16].copy_from_slice(&out16[16..]);
+        }
+    }
+}
+
+/// One-region WASM128 body of `fill_chroma_blocks_from_predicted`.
+#[cfg(target_arch = "wasm32")]
+#[archmage::arcane]
+fn fill_chroma_blocks_wasm128(
+    token: archmage::Wasm128Token,
+    chroma_data: &[u8],
+    predicted_chroma: &[u8; CHROMA_BLOCK_SIZE],
+    mbx: usize,
+    mby: usize,
+    src_stride: usize,
+    chroma_blocks: &mut [i16; 16 * 4],
+) {
+    let pred_stride = CHROMA_STRIDE;
+    for block_y in 0..2 {
+        let pred_start = (block_y * 4 + 1) * pred_stride + 1;
+        let src_row = mby * 8 + block_y * 4;
+        let src_col = mbx * 8;
+        let src_start = src_row * src_stride + src_col;
+
+        let mut out16 = [0i16; 32];
+        crate::common::transform::ftransform2_wasm_i16_inner(
+            token,
+            &chroma_data[src_start..],
+            &predicted_chroma[pred_start..],
+            src_stride,
+            pred_stride,
+            &mut out16,
+        );
+        let out_base0 = block_y * 32;
+        let out_base1 = out_base0 + 16;
+        chroma_blocks[out_base0..out_base0 + 16].copy_from_slice(&out16[..16]);
+        chroma_blocks[out_base1..out_base1 + 16].copy_from_slice(&out16[16..]);
+    }
+}
+
 impl<'a> super::Vp8Encoder<'a> {
     // this is for all the luma modes except B
     pub(super) fn get_predicted_luma_block_16x16(
@@ -176,6 +325,34 @@ impl<'a> super::Vp8Encoder<'a> {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = X64V3Token::summon() {
             fill_luma_blocks_16x16_arcane(
+                token,
+                &self.frame.ybuf,
+                predicted_y_block,
+                mbx,
+                mby,
+                src_stride,
+                luma_blocks,
+            );
+            return;
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = NeonToken::summon() {
+            fill_luma_blocks_16x16_neon(
+                token,
+                &self.frame.ybuf,
+                predicted_y_block,
+                mbx,
+                mby,
+                src_stride,
+                luma_blocks,
+            );
+            return;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(token) = <archmage::Wasm128Token as archmage::SimdToken>::summon() {
+            fill_luma_blocks_16x16_wasm128(
                 token,
                 &self.frame.ybuf,
                 predicted_y_block,
@@ -483,7 +660,49 @@ impl<'a> super::Vp8Encoder<'a> {
                     &mut y_with_border,
                 );
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            if let Some(token) = <archmage::NeonToken as archmage::SimdToken>::summon() {
+                y1_nz_mask = quantize_reconstruct_i16_neon(
+                    token,
+                    &luma_blocks,
+                    y1_matrix,
+                    &y2_dequant,
+                    &mut y1_zigzag,
+                    &mut y_with_border,
+                );
+            } else {
+                y1_nz_mask = quantize_reconstruct_i16_portable(
+                    &luma_blocks,
+                    y1_matrix,
+                    &y2_dequant,
+                    &mut y1_zigzag,
+                    &mut y_with_border,
+                );
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(token) = <archmage::Wasm128Token as archmage::SimdToken>::summon() {
+                y1_nz_mask = quantize_reconstruct_i16_wasm128(
+                    token,
+                    &luma_blocks,
+                    y1_matrix,
+                    &y2_dequant,
+                    &mut y1_zigzag,
+                    &mut y_with_border,
+                );
+            } else {
+                y1_nz_mask = quantize_reconstruct_i16_portable(
+                    &luma_blocks,
+                    y1_matrix,
+                    &y2_dequant,
+                    &mut y1_zigzag,
+                    &mut y_with_border,
+                );
+            }
+            #[cfg(not(any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "wasm32"
+            )))]
             {
                 y1_nz_mask = quantize_reconstruct_i16_portable(
                     &luma_blocks,
@@ -776,6 +995,34 @@ impl<'a> super::Vp8Encoder<'a> {
         let pred_stride = CHROMA_STRIDE;
         let src_stride = usize::from(self.macroblock_width * 8);
 
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = NeonToken::summon() {
+            fill_chroma_blocks_neon(
+                token,
+                chroma_data,
+                predicted_chroma,
+                mbx,
+                mby,
+                src_stride,
+                chroma_blocks,
+            );
+            return;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(token) = <archmage::Wasm128Token as archmage::SimdToken>::summon() {
+            fill_chroma_blocks_wasm128(
+                token,
+                chroma_data,
+                predicted_chroma,
+                mbx,
+                mby,
+                src_stride,
+                chroma_blocks,
+            );
+            return;
+        }
+
         // Process pairs of horizontally adjacent blocks using fused residual+DCT
         for block_y in 0..2 {
             // Starting position for this pair of blocks (2 blocks side by side)
@@ -947,7 +1194,57 @@ impl<'a> super::Vp8Encoder<'a> {
                 &mut predicted_v,
             );
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = <archmage::NeonToken as archmage::SimdToken>::summon() {
+            (u_nz, v_nz) = quantize_reconstruct_chroma_neon(
+                token,
+                &u_blocks,
+                &v_blocks,
+                uv_matrix,
+                &mut u_zigzag,
+                &mut v_zigzag,
+                &mut predicted_u,
+                &mut predicted_v,
+            );
+        } else {
+            (u_nz, v_nz) = quantize_reconstruct_chroma_portable(
+                &u_blocks,
+                &v_blocks,
+                uv_matrix,
+                &mut u_zigzag,
+                &mut v_zigzag,
+                &mut predicted_u,
+                &mut predicted_v,
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(token) = <archmage::Wasm128Token as archmage::SimdToken>::summon() {
+            (u_nz, v_nz) = quantize_reconstruct_chroma_wasm128(
+                token,
+                &u_blocks,
+                &v_blocks,
+                uv_matrix,
+                &mut u_zigzag,
+                &mut v_zigzag,
+                &mut predicted_u,
+                &mut predicted_v,
+            );
+        } else {
+            (u_nz, v_nz) = quantize_reconstruct_chroma_portable(
+                &u_blocks,
+                &v_blocks,
+                uv_matrix,
+                &mut u_zigzag,
+                &mut v_zigzag,
+                &mut predicted_u,
+                &mut predicted_v,
+            );
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        )))]
         {
             (u_nz, v_nz) = quantize_reconstruct_chroma_portable(
                 &u_blocks,
@@ -1044,6 +1341,216 @@ fn quantize_reconstruct_i16_v3(
         }
     }
     nz_mask
+}
+
+/// Hoisted aarch64 NEON quantize + zigzag + IDCT-add for all 16 I16 Y1 sub-blocks.
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+fn quantize_reconstruct_i16_neon(
+    token: archmage::NeonToken,
+    luma_blocks: &[i16; 16 * 16],
+    y1_matrix: &crate::encoder::quantize::VP8Matrix,
+    y2_dequant: &[i32; 16],
+    y1_zigzag: &mut [[i16; 16]; 16],
+    y_with_border: &mut [u8; LUMA_BLOCK_SIZE],
+) -> u32 {
+    let mut nz_mask = 0u32;
+    for y in 0usize..4 {
+        for x in 0usize..4 {
+            let i = y * 4 + x;
+            let block: &[i16; 16] = luma_blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dq = [0i16; 16];
+            let has_any = crate::common::simd_neon::quantize_dequantize_block_inner(
+                token,
+                block,
+                y1_matrix,
+                true,
+                &mut quantized,
+                &mut dq,
+            );
+            quantized[0] = 0;
+            let ac_nz = has_any && quantized[1..].iter().any(|&c| c != 0);
+            if ac_nz {
+                nz_mask |= 1u32 << i;
+                for k in 1..16 {
+                    y1_zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+            }
+            dq[0] = y2_dequant[i] as i16;
+            crate::common::transform::idct_add_residue_i16_neon_inner(
+                token,
+                &mut dq,
+                y_with_border.as_mut_slice(),
+                1 + y * 4,
+                1 + x * 4,
+                LUMA_STRIDE,
+                !ac_nz,
+            );
+        }
+    }
+    nz_mask
+}
+
+/// Hoisted aarch64 NEON quantize + zigzag + IDCT-add for all 8 chroma sub-blocks.
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn quantize_reconstruct_chroma_neon(
+    token: archmage::NeonToken,
+    u_blocks: &[i16; 4 * 16],
+    v_blocks: &[i16; 4 * 16],
+    uv_matrix: &crate::encoder::quantize::VP8Matrix,
+    u_zigzag: &mut [[i16; 16]; 4],
+    v_zigzag: &mut [[i16; 16]; 4],
+    predicted_u: &mut [u8; CHROMA_BLOCK_SIZE],
+    predicted_v: &mut [u8; CHROMA_BLOCK_SIZE],
+) -> (u8, u8) {
+    let mut masks = [0u8; 2];
+    for (plane_idx, (blocks, zigzag, predicted)) in [
+        (u_blocks, u_zigzag, predicted_u),
+        (v_blocks, v_zigzag, predicted_v),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for i in 0usize..4 {
+            let block: &[i16; 16] = blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dequantized = [0i16; 16];
+            let has_nz = crate::common::simd_neon::quantize_dequantize_block_inner(
+                token,
+                block,
+                uv_matrix,
+                false,
+                &mut quantized,
+                &mut dequantized,
+            );
+            if has_nz {
+                masks[plane_idx] |= 1u8 << i;
+                for k in 0..16 {
+                    zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+                let (x, y) = (i % 2, i / 2);
+                let dc_only = dequantized[1..].iter().all(|&c| c == 0);
+                crate::common::transform::idct_add_residue_i16_neon_inner(
+                    token,
+                    &mut dequantized,
+                    predicted.as_mut_slice(),
+                    1 + y * 4,
+                    1 + x * 4,
+                    CHROMA_STRIDE,
+                    dc_only,
+                );
+            }
+        }
+    }
+    (masks[0], masks[1])
+}
+
+/// Hoisted wasm32 SIMD128 quantize + zigzag + IDCT-add for all 16 I16 Y1 sub-blocks.
+#[cfg(target_arch = "wasm32")]
+#[archmage::arcane]
+fn quantize_reconstruct_i16_wasm128(
+    token: archmage::Wasm128Token,
+    luma_blocks: &[i16; 16 * 16],
+    y1_matrix: &crate::encoder::quantize::VP8Matrix,
+    y2_dequant: &[i32; 16],
+    y1_zigzag: &mut [[i16; 16]; 16],
+    y_with_border: &mut [u8; LUMA_BLOCK_SIZE],
+) -> u32 {
+    let mut nz_mask = 0u32;
+    for y in 0usize..4 {
+        for x in 0usize..4 {
+            let i = y * 4 + x;
+            let block: &[i16; 16] = luma_blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dq = [0i16; 16];
+            let has_any = crate::common::simd_wasm::quantize_dequantize_block_wasm(
+                token,
+                block,
+                y1_matrix,
+                true,
+                &mut quantized,
+                &mut dq,
+            );
+            quantized[0] = 0;
+            let ac_nz = has_any && quantized[1..].iter().any(|&c| c != 0);
+            if ac_nz {
+                nz_mask |= 1u32 << i;
+                for k in 1..16 {
+                    y1_zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+            }
+            dq[0] = y2_dequant[i] as i16;
+            crate::common::transform::idct_add_residue_i16_wasm_inner(
+                token,
+                &mut dq,
+                y_with_border.as_mut_slice(),
+                1 + y * 4,
+                1 + x * 4,
+                LUMA_STRIDE,
+                !ac_nz,
+            );
+        }
+    }
+    nz_mask
+}
+
+/// Hoisted wasm32 SIMD128 quantize + zigzag + IDCT-add for all 8 chroma sub-blocks.
+#[cfg(target_arch = "wasm32")]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn quantize_reconstruct_chroma_wasm128(
+    token: archmage::Wasm128Token,
+    u_blocks: &[i16; 4 * 16],
+    v_blocks: &[i16; 4 * 16],
+    uv_matrix: &crate::encoder::quantize::VP8Matrix,
+    u_zigzag: &mut [[i16; 16]; 4],
+    v_zigzag: &mut [[i16; 16]; 4],
+    predicted_u: &mut [u8; CHROMA_BLOCK_SIZE],
+    predicted_v: &mut [u8; CHROMA_BLOCK_SIZE],
+) -> (u8, u8) {
+    let mut masks = [0u8; 2];
+    for (plane_idx, (blocks, zigzag, predicted)) in [
+        (u_blocks, u_zigzag, predicted_u),
+        (v_blocks, v_zigzag, predicted_v),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for i in 0usize..4 {
+            let block: &[i16; 16] = blocks[i * 16..][..16].try_into().unwrap();
+            let mut quantized = [0i16; 16];
+            let mut dequantized = [0i16; 16];
+            let has_nz = crate::common::simd_wasm::quantize_dequantize_block_wasm(
+                token,
+                block,
+                uv_matrix,
+                false,
+                &mut quantized,
+                &mut dequantized,
+            );
+            if has_nz {
+                masks[plane_idx] |= 1u8 << i;
+                for k in 0..16 {
+                    zigzag[i][k] = quantized[usize::from(ZIGZAG[k])];
+                }
+                let (x, y) = (i % 2, i / 2);
+                let dc_only = dequantized[1..].iter().all(|&c| c == 0);
+                crate::common::transform::idct_add_residue_i16_wasm_inner(
+                    token,
+                    &mut dequantized,
+                    predicted.as_mut_slice(),
+                    1 + y * 4,
+                    1 + x * 4,
+                    CHROMA_STRIDE,
+                    dc_only,
+                );
+            }
+        }
+    }
+    (masks[0], masks[1])
 }
 
 fn quantize_reconstruct_i16_portable(

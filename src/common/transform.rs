@@ -20,6 +20,7 @@ use archmage::intrinsics::x86_64 as simd_mem;
 
 /// Split `&[T; 16]` into four `&[T; 4]` references (rows 0-3).
 /// Compiles to no-ops — just pointer arithmetic.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn rows4<T>(a: &[T; 16]) -> (&[T; 4], &[T; 4], &[T; 4], &[T; 4]) {
     let (r0, rest) = a.split_first_chunk::<4>().unwrap();
@@ -30,6 +31,7 @@ fn rows4<T>(a: &[T; 16]) -> (&[T; 4], &[T; 4], &[T; 4], &[T; 4]) {
 }
 
 /// Split `&mut [T; 16]` into four `&mut [T; 4]` references (rows 0-3).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn rows4_mut<T>(a: &mut [T; 16]) -> (&mut [T; 4], &mut [T; 4], &mut [T; 4], &mut [T; 4]) {
     let (r0, rest) = a.split_first_chunk_mut::<4>().unwrap();
@@ -99,15 +101,13 @@ fn idct4x4_i16_entry(_token: X64V3Token, block: &mut [i16; 16]) {
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn idct4x4_i16_dispatch_neon(token: NeonToken, block: &mut [i16; 16]) {
-    let _ = token;
-    idct4x4_i16_widen_scalar(block);
+    idct4x4_i16_neon_entry(token, block);
 }
 
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
 fn idct4x4_i16_dispatch_wasm128(token: Wasm128Token, block: &mut [i16; 16]) {
-    let _ = token;
-    idct4x4_i16_widen_scalar(block);
+    wasm_transform::idct4x4_i16_wasm_entry(token, block);
 }
 
 #[inline(always)]
@@ -916,20 +916,7 @@ fn ftransform2_dispatch_neon(
     ref_stride: usize,
     out: &mut [i16; 32],
 ) {
-    for block in 0..2 {
-        let mut block_data = [0i32; 16];
-        for y in 0..4 {
-            for x in 0..4 {
-                let src_val = src[y * src_stride + block * 4 + x] as i32;
-                let ref_val = ref_[y * ref_stride + block * 4 + x] as i32;
-                block_data[y * 4 + x] = src_val - ref_val;
-            }
-        }
-        neon_transform::dct4x4_neon(token, &mut block_data);
-        for (i, &val) in block_data.iter().enumerate() {
-            out[block * 16 + i] = val as i16;
-        }
-    }
+    neon_transform::ftransform2_neon_i16_entry(token, src, ref_, src_stride, ref_stride, out);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -942,20 +929,7 @@ fn ftransform2_dispatch_wasm128(
     ref_stride: usize,
     out: &mut [i16; 32],
 ) {
-    for block in 0..2 {
-        let mut block_data = [0i32; 16];
-        for y in 0..4 {
-            for x in 0..4 {
-                let src_val = src[y * src_stride + block * 4 + x] as i32;
-                let ref_val = ref_[y * ref_stride + block * 4 + x] as i32;
-                block_data[y * 4 + x] = src_val - ref_val;
-            }
-        }
-        dct4x4_wasm(token, &mut block_data);
-        for (i, &val) in block_data.iter().enumerate() {
-            out[block * 16 + i] = val as i16;
-        }
-    }
+    wasm_transform::ftransform2_wasm_i16_entry(token, src, ref_, src_stride, ref_stride, out);
 }
 
 #[inline(always)]
@@ -1896,7 +1870,7 @@ fn idct_add_residue_luma16_dispatch_neon(
 }
 
 #[cfg(target_arch = "wasm32")]
-#[inline(always)]
+#[arcane]
 fn idct_add_residue_luma16_dispatch_wasm128(
     token: Wasm128Token,
     pred: &[u8; crate::common::prediction::LUMA_BLOCK_SIZE],
@@ -1916,14 +1890,14 @@ fn idct_add_residue_luma16_dispatch_wasm128(
             y1_dequant[block_idx]
         };
         blk[0] = y2_dequant[block_idx] as i16;
-        idct_add_residue_i16_dispatch_wasm128(
+        wasm_transform::idct_add_residue_i16_code_wasm_inner(
             token,
             &mut blk,
             out,
             1 + by * 4,
             1 + bx * 4,
             crate::common::prediction::LUMA_STRIDE,
-            dc_only,
+            if dc_only { 1 } else { 3 },
         );
     }
 }
@@ -2017,18 +1991,13 @@ fn idct_add_residue_i16_dispatch_neon(
     stride: usize,
     dc_only: bool,
 ) {
-    let mut wide = [0i32; 16];
-    for (d, &s) in wide.iter_mut().zip(coeffs.iter()) {
-        *d = i32::from(s);
-    }
-    idct_add_residue_inplace_neon(token, &mut wide, block, y0, x0, stride, dc_only);
-    coeffs.fill(0);
+    neon_transform::idct_add_residue_i16_neon_entry(token, coeffs, block, y0, x0, stride, dc_only);
 }
 
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
 fn idct_add_residue_i16_dispatch_wasm128(
-    _token: Wasm128Token,
+    token: Wasm128Token,
     coeffs: &mut [i16; 16],
     block: &mut [u8],
     y0: usize,
@@ -2036,7 +2005,7 @@ fn idct_add_residue_i16_dispatch_wasm128(
     stride: usize,
     dc_only: bool,
 ) {
-    idct_add_residue_i16_dispatch_scalar(ScalarToken, coeffs, block, y0, x0, stride, dc_only);
+    wasm_transform::idct_add_residue_i16_wasm_entry(token, coeffs, block, y0, x0, stride, dc_only);
 }
 
 #[inline(always)]
@@ -2568,10 +2537,13 @@ mod neon_transform {
         transpose_4x4_s16_neon(_token, tmp0, tmp1, tmp2, tmp3)
     }
 
-    /// Forward DCT pass 2 with final rounding. Returns i32x4[4].
-
+    /// Forward DCT pass 2 returning packed i16x8 pairs (row0|row1, row2|row3).
     #[rite]
-    fn forward_pass_2_neon(_token: NeonToken, d0d1: int16x8_t, d3d2: int16x8_t) -> [int32x4_t; 4] {
+    fn forward_pass_2_s16_neon(
+        _token: NeonToken,
+        d0d1: int16x8_t,
+        d3d2: int16x8_t,
+    ) -> (int16x8_t, int16x8_t) {
         let k_cst12000 = vdupq_n_s32(12000 + (1 << 16));
         let k_cst51000 = vdupq_n_s32(51000);
 
@@ -2594,12 +2566,19 @@ mod neon_transform {
         let a3_eq_0 = vreinterpret_s16_u16(vceq_s16(vget_low_s16(a3a2), vdup_n_s16(0)));
         let out1 = vadd_s16(tmp1, a3_eq_0);
 
-        // Widen i16x4 → i32x4
+        (vcombine_s16(out0, out1), vcombine_s16(out2, out3))
+    }
+
+    /// Forward DCT pass 2 with final rounding. Returns i32x4[4].
+
+    #[rite]
+    fn forward_pass_2_neon(_token: NeonToken, d0d1: int16x8_t, d3d2: int16x8_t) -> [int32x4_t; 4] {
+        let (r01, r23) = forward_pass_2_s16_neon(_token, d0d1, d3d2);
         [
-            vmovl_s16(out0),
-            vmovl_s16(out1),
-            vmovl_s16(out2),
-            vmovl_s16(out3),
+            vmovl_s16(vget_low_s16(r01)),
+            vmovl_s16(vget_high_s16(r01)),
+            vmovl_s16(vget_low_s16(r23)),
+            vmovl_s16(vget_high_s16(r23)),
         ]
     }
 
@@ -2612,6 +2591,55 @@ mod neon_transform {
     // kC2_half = 17734 (sin(PI/8)*sqrt(2) / 2 for vqdmulh)
     const KC1: i16 = 20091;
     const KC2_HALF: i16 = 17734; // 35468 / 2
+
+    /// Inverse DCT directly on `[i16; 16]` in-place (`#[rite]` for hoisted callers).
+    #[rite]
+    pub(crate) fn idct4x4_i16_neon_inner(_token: NeonToken, block: &mut [i16; 16]) {
+        let (lo, hi) = crate::common::h16(block);
+        let in01 = simd_mem::vld1q_s16(lo);
+        let in23 = simd_mem::vld1q_s16(hi);
+        let (t01, t23) = itransform_pass_neon(_token, in01, in23);
+        let (res01, res23) = itransform_pass_neon(_token, t01, t23);
+        let four = vdupq_n_s16(4);
+        let res01_r = vshrq_n_s16::<3>(vaddq_s16(res01, four));
+        let res23_r = vshrq_n_s16::<3>(vaddq_s16(res23, four));
+        let (lo, hi) = crate::common::h16_mut(block);
+        simd_mem::vst1q_s16(lo, res01_r);
+        simd_mem::vst1q_s16(hi, res23_r);
+    }
+
+    #[arcane]
+    pub(crate) fn idct4x4_i16_neon_entry(token: NeonToken, block: &mut [i16; 16]) {
+        idct4x4_i16_neon_inner(token, block);
+    }
+
+    /// `#[rite]` i16 IDCT+add-residue (DC-only or full) for hoisted encoder/decoder loops.
+    #[rite]
+    pub(crate) fn idct_add_residue_i16_neon_inner(
+        token: NeonToken,
+        coeffs: &mut [i16; 16],
+        block: &mut [u8],
+        y0: usize,
+        x0: usize,
+        stride: usize,
+        dc_only: bool,
+    ) {
+        let code = if dc_only { 1 } else { 3 };
+        idct_add_residue_i16_code_neon_inner(token, coeffs, block, y0, x0, stride, code);
+    }
+
+    #[arcane]
+    pub(crate) fn idct_add_residue_i16_neon_entry(
+        token: NeonToken,
+        coeffs: &mut [i16; 16],
+        block: &mut [u8],
+        y0: usize,
+        x0: usize,
+        stride: usize,
+        dc_only: bool,
+    ) {
+        idct_add_residue_i16_neon_inner(token, coeffs, block, y0, x0, stride, dc_only);
+    }
 
     /// Inverse DCT using NEON intrinsics.
     /// Input/output: i32[16+] in row-major order.
@@ -2728,7 +2756,105 @@ mod neon_transform {
         coeffs.fill(0);
     }
 
+    /// Transpose two 4×4 `i16` matrices packed side-by-side in four `int16x8_t` rows.
+    #[rite]
+    fn transpose_two_4x4_s16_neon(
+        _token: NeonToken,
+        r0: int16x8_t,
+        r1: int16x8_t,
+        r2: int16x8_t,
+        r3: int16x8_t,
+    ) -> (int16x8_t, int16x8_t, int16x8_t, int16x8_t) {
+        let u0 = vtrn1q_s16(r0, r1);
+        let u1 = vtrn2q_s16(r0, r1);
+        let u2 = vtrn1q_s16(r2, r3);
+        let u3 = vtrn2q_s16(r2, r3);
+        let o0 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(u0),
+            vreinterpretq_s32_s16(u2),
+        ));
+        let o2 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(u0),
+            vreinterpretq_s32_s16(u2),
+        ));
+        let o1 = vreinterpretq_s16_s32(vtrn1q_s32(
+            vreinterpretq_s32_s16(u1),
+            vreinterpretq_s32_s16(u3),
+        ));
+        let o3 = vreinterpretq_s16_s32(vtrn2q_s32(
+            vreinterpretq_s32_s16(u1),
+            vreinterpretq_s32_s16(u3),
+        ));
+        (o0, o1, o2, o3)
+    }
+
+    /// One 1D VP8 IDCT pass on two 4×4 blocks packed side-by-side in four `int16x8_t` rows,
+    /// followed by transposing both 4×4 blocks.
+    #[rite]
+    fn itransform_pass_two_neon(
+        token: NeonToken,
+        in0: int16x8_t,
+        in1: int16x8_t,
+        in2: int16x8_t,
+        in3: int16x8_t,
+    ) -> (int16x8_t, int16x8_t, int16x8_t, int16x8_t) {
+        let a = vqaddq_s16(in0, in2);
+        let b = vqsubq_s16(in0, in2);
+        let c0_1 = vsraq_n_s16::<1>(in1, vqdmulhq_n_s16(in1, KC1));
+        let c0_3 = vsraq_n_s16::<1>(in3, vqdmulhq_n_s16(in3, KC1));
+        let c1_1 = vqdmulhq_n_s16(in1, KC2_HALF);
+        let c1_3 = vqdmulhq_n_s16(in3, KC2_HALF);
+        let c = vqsubq_s16(c1_1, c0_3);
+        let d = vqaddq_s16(c0_1, c1_3);
+        transpose_two_4x4_s16_neon(
+            token,
+            vqaddq_s16(a, d),
+            vqaddq_s16(b, c),
+            vqsubq_s16(b, c),
+            vqsubq_s16(a, d),
+        )
+    }
+
+    /// Transform and add TWO horizontally adjacent 4×4 `i16` blocks simultaneously
+    /// on NEON. Clears both coefficient blocks.
+    #[attune(neon, inline(hint))]
+    pub(crate) fn idct_add_residue_i16_two_neon_inner(
+        token: NeonToken,
+        c0: &mut [i16; 16],
+        c1: &mut [i16; 16],
+        block: &mut [u8],
+        y0: usize,
+        x0: usize,
+        stride: usize,
+    ) {
+        let (a0, a1, a2, a3) = rows4(c0);
+        let (b0, b1, b2, b3) = rows4(c1);
+        let in0 = vcombine_s16(simd_mem::vld1_s16(a0), simd_mem::vld1_s16(b0));
+        let in1 = vcombine_s16(simd_mem::vld1_s16(a1), simd_mem::vld1_s16(b1));
+        let in2 = vcombine_s16(simd_mem::vld1_s16(a2), simd_mem::vld1_s16(b2));
+        let in3 = vcombine_s16(simd_mem::vld1_s16(a3), simd_mem::vld1_s16(b3));
+        c0.fill(0);
+        c1.fill(0);
+
+        let (t0, t1, t2, t3) = itransform_pass_two_neon(token, in0, in1, in2, in3);
+        let (r0, r1, r2, r3) = itransform_pass_two_neon(token, t0, t1, t2, t3);
+
+        let base = y0 * stride + x0;
+        let region = &mut block[base..base + 3 * stride + 8];
+        for (res, off) in [(r0, 0), (r1, stride), (r2, 2 * stride), (r3, 3 * stride)] {
+            let pred = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&region[off..off + 8]).unwrap());
+            let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pred));
+            let out = vrsraq_n_s16::<3>(pred_i16, res);
+            let packed = vqmovun_s16(out);
+            simd_mem::vst1_u8(
+                <&mut [u8; 8]>::try_from(&mut region[off..off + 8]).unwrap(),
+                packed,
+            );
+        }
+    }
+
     /// 2-bit-code `i16` IDCT+add for NEON (1 = DC-only, 2 = AC3, 3 = full).
+    /// Packs two 4-pixel rows into each 128-bit NEON vector for 2× throughput.
     #[attune(neon, inline(hint))]
     pub(crate) fn idct_add_residue_i16_code_neon_inner(
         _token: NeonToken,
@@ -2745,15 +2871,14 @@ mod neon_transform {
             let dc_adj = ((i32::from(coeffs[0]) + 4) >> 3) as i16;
             coeffs[0] = 0;
             let dc_vec = vdupq_n_s16(dc_adj);
-            for &off in &[0, stride, stride * 2, stride * 3] {
-                let pred_bytes: [u8; 4] = region[off..off + 4].try_into().unwrap();
-                let pred_u32 = u32::from_ne_bytes(pred_bytes);
-                let pred_v = vreinterpret_u8_u32(vmov_n_u32(pred_u32));
-                let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pred_v));
-                let sum = vaddq_s16(pred_i16, dc_vec);
-                let packed = vqmovun_s16(sum);
-                let result_u32 = vget_lane_u32::<0>(vreinterpret_u32_u8(packed));
-                region[off..off + 4].copy_from_slice(&result_u32.to_ne_bytes());
+            for (o0, o1) in [(0, stride), (stride * 2, stride * 3)] {
+                let p0 = u32::from_ne_bytes(region[o0..o0 + 4].try_into().unwrap());
+                let p1 = u32::from_ne_bytes(region[o1..o1 + 4].try_into().unwrap());
+                let pair = vreinterpret_u8_u64(vdup_n_u64(u64::from(p0) | (u64::from(p1) << 32)));
+                let sum = vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(pair)), dc_vec);
+                let packed = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(sum)));
+                region[o0..o0 + 4].copy_from_slice(&(packed as u32).to_ne_bytes());
+                region[o1..o1 + 4].copy_from_slice(&((packed >> 32) as u32).to_ne_bytes());
             }
         } else if code == 2 {
             idct_add_residue_i16_ac3(coeffs, block, y0, x0, stride);
@@ -2768,24 +2893,15 @@ mod neon_transform {
             let (t01, t23) = neon_transform::itransform_pass_neon(_token, in01, in23);
             let (res01, res23) = neon_transform::itransform_pass_neon(_token, t01, t23);
 
-            let res_rows: [(int16x8_t, bool); 4] =
-                [(res01, false), (res01, true), (res23, false), (res23, true)];
-            let offsets = [0, stride, stride * 2, stride * 3];
-            for (idx, &(res, use_high)) in res_rows.iter().enumerate() {
-                let residual = if use_high {
-                    vcombine_s16(vget_high_s16(res), vget_high_s16(res))
-                } else {
-                    vcombine_s16(vget_low_s16(res), vget_low_s16(res))
-                };
-                let off = offsets[idx];
-                let pred_bytes: [u8; 4] = region[off..off + 4].try_into().unwrap();
-                let pred_u32 = u32::from_ne_bytes(pred_bytes);
-                let pred_v = vreinterpret_u8_u32(vmov_n_u32(pred_u32));
-                let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pred_v));
-                let out = vrsraq_n_s16::<3>(pred_i16, residual);
-                let packed = vqmovun_s16(out);
-                let result_u32 = vget_lane_u32::<0>(vreinterpret_u32_u8(packed));
-                region[off..off + 4].copy_from_slice(&result_u32.to_ne_bytes());
+            for (res, o0, o1) in [(res01, 0, stride), (res23, stride * 2, stride * 3)] {
+                let p0 = u32::from_ne_bytes(region[o0..o0 + 4].try_into().unwrap());
+                let p1 = u32::from_ne_bytes(region[o1..o1 + 4].try_into().unwrap());
+                let pair = vreinterpret_u8_u64(vdup_n_u64(u64::from(p0) | (u64::from(p1) << 32)));
+                let pred_i16 = vreinterpretq_s16_u16(vmovl_u8(pair));
+                let out = vrsraq_n_s16::<3>(pred_i16, res);
+                let packed = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovun_s16(out)));
+                region[o0..o0 + 4].copy_from_slice(&(packed as u32).to_ne_bytes());
+                region[o1..o1 + 4].copy_from_slice(&((packed >> 32) as u32).to_ne_bytes());
             }
         }
     }
@@ -2893,7 +3009,7 @@ mod neon_transform {
     }
 
     #[rite]
-    fn ftransform_from_u8_4x4_neon_inner(
+    pub(crate) fn ftransform_from_u8_4x4_neon_inner(
         _token: NeonToken,
         src: &[u8; 16],
         ref_: &[u8; 16],
@@ -2904,7 +3020,7 @@ mod neon_transform {
 
         // Compute difference as i16: rows 0-1 and rows 2-3
         let diff_01 = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(s), vget_low_u8(r)));
-        let diff_23 = vreinterpretq_s16_u16(vsubl_u8(vget_high_u8(s), vget_high_u8(r)));
+        let diff_23 = vreinterpretq_s16_u16(vsubl_high_u8(s, r));
 
         let d0 = vget_low_s16(diff_01);
         let d1 = vget_high_s16(diff_01);
@@ -2918,18 +3034,114 @@ mod neon_transform {
         let (p0p1, p3p2) = forward_pass_1_neon(_token, t0t1, t3t2);
 
         // Second DCT pass — data already transposed by pass 1
-        let out = forward_pass_2_neon(_token, p0p1, p3p2);
+        let (r01, r23) = forward_pass_2_s16_neon(_token, p0p1, p3p2);
 
         let mut result = [0i16; 16];
         let (lo, hi) = crate::common::h16_mut(&mut result);
-        simd_mem::vst1q_s16(lo, vcombine_s16(vmovn_s32(out[0]), vmovn_s32(out[1])));
-        simd_mem::vst1q_s16(hi, vcombine_s16(vmovn_s32(out[2]), vmovn_s32(out[3])));
+        simd_mem::vst1q_s16(lo, r01);
+        simd_mem::vst1q_s16(hi, r23);
         result
     }
 
     // =============================================================================
     // ftransform2 — two adjacent 4x4 blocks
     // =============================================================================
+
+    /// Direct-stride paired 4x4 forward DCT returning `(b0_01, b0_23, b1_01, b1_23)`
+    /// in NEON registers (no stack copies, no i32 widen/narrow).
+    #[rite]
+    pub(crate) fn ftransform2_neon_vecs(
+        _token: NeonToken,
+        src: &[u8],
+        ref_: &[u8],
+        src_stride: usize,
+        ref_stride: usize,
+    ) -> (int16x8_t, int16x8_t, int16x8_t, int16x8_t) {
+        let src_min = src_stride * 3 + 8;
+        let ref_min = ref_stride * 3 + 8;
+        assert!(src.len() >= src_min && ref_.len() >= ref_min);
+
+        let s0 = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&src[..8]).unwrap());
+        let s1 = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&src[src_stride..src_stride + 8]).unwrap());
+        let s2 = simd_mem::vld1_u8(
+            <&[u8; 8]>::try_from(&src[src_stride * 2..src_stride * 2 + 8]).unwrap(),
+        );
+        let s3 = simd_mem::vld1_u8(
+            <&[u8; 8]>::try_from(&src[src_stride * 3..src_stride * 3 + 8]).unwrap(),
+        );
+
+        let r0 = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&ref_[..8]).unwrap());
+        let r1 =
+            simd_mem::vld1_u8(<&[u8; 8]>::try_from(&ref_[ref_stride..ref_stride + 8]).unwrap());
+        let r2 = simd_mem::vld1_u8(
+            <&[u8; 8]>::try_from(&ref_[ref_stride * 2..ref_stride * 2 + 8]).unwrap(),
+        );
+        let r3 = simd_mem::vld1_u8(
+            <&[u8; 8]>::try_from(&ref_[ref_stride * 3..ref_stride * 3 + 8]).unwrap(),
+        );
+
+        // diff_r = [b0_0, b0_1, b0_2, b0_3, b1_0, b1_1, b1_2, b1_3] as i16x8
+        let diff0 = vreinterpretq_s16_u16(vsubl_u8(s0, r0));
+        let diff1 = vreinterpretq_s16_u16(vsubl_u8(s1, r1));
+        let diff2 = vreinterpretq_s16_u16(vsubl_u8(s2, r2));
+        let diff3 = vreinterpretq_s16_u16(vsubl_u8(s3, r3));
+
+        // Block 0 (low 4 lanes of each row)
+        let (a_t01, a_t32) = transpose_4x4_s16_neon(
+            _token,
+            vget_low_s16(diff0),
+            vget_low_s16(diff1),
+            vget_low_s16(diff2),
+            vget_low_s16(diff3),
+        );
+        let (a_p01, a_p32) = forward_pass_1_neon(_token, a_t01, a_t32);
+        let (b0_01, b0_23) = forward_pass_2_s16_neon(_token, a_p01, a_p32);
+
+        // Block 1 (high 4 lanes of each row)
+        let (b_t01, b_t32) = transpose_4x4_s16_neon(
+            _token,
+            vget_high_s16(diff0),
+            vget_high_s16(diff1),
+            vget_high_s16(diff2),
+            vget_high_s16(diff3),
+        );
+        let (b_p01, b_p32) = forward_pass_1_neon(_token, b_t01, b_t32);
+        let (b1_01, b1_23) = forward_pass_2_s16_neon(_token, b_p01, b_p32);
+
+        (b0_01, b0_23, b1_01, b1_23)
+    }
+
+    #[rite]
+    pub(crate) fn ftransform2_neon_i16_inner(
+        token: NeonToken,
+        src: &[u8],
+        ref_: &[u8],
+        src_stride: usize,
+        ref_stride: usize,
+        out: &mut [i16; 32],
+    ) {
+        let (b0_01, b0_23, b1_01, b1_23) =
+            ftransform2_neon_vecs(token, src, ref_, src_stride, ref_stride);
+        let (lo16, hi16) = out.split_at_mut(16);
+        let (b0_lo, b0_hi) = crate::common::h16_mut(lo16.try_into().unwrap());
+        let (b1_lo, b1_hi) = crate::common::h16_mut(hi16.try_into().unwrap());
+        simd_mem::vst1q_s16(b0_lo, b0_01);
+        simd_mem::vst1q_s16(b0_hi, b0_23);
+        simd_mem::vst1q_s16(b1_lo, b1_01);
+        simd_mem::vst1q_s16(b1_hi, b1_23);
+    }
+
+    #[arcane]
+    pub(crate) fn ftransform2_neon_i16_entry(
+        token: NeonToken,
+        src: &[u8],
+        ref_: &[u8],
+        src_stride: usize,
+        ref_stride: usize,
+        out: &mut [i16; 32],
+    ) {
+        ftransform2_neon_i16_inner(token, src, ref_, src_stride, ref_stride, out);
+    }
 
     /// Process two 4x4 blocks with forward DCT.
 
@@ -2942,19 +3154,18 @@ mod neon_transform {
         ref_stride: usize,
         out: &mut [[i32; 16]; 2],
     ) {
-        for blk in 0..2 {
-            let sx = blk * 4;
-            let mut s_flat = [0u8; 16];
-            let mut r_flat = [0u8; 16];
-            for row in 0..4 {
-                s_flat[row * 4..row * 4 + 4].copy_from_slice(&src[row * src_stride + sx..][..4]);
-                r_flat[row * 4..row * 4 + 4].copy_from_slice(&ref_[row * ref_stride + sx..][..4]);
-            }
-            let o16 = ftransform_from_u8_4x4_neon(_token, &s_flat, &r_flat);
-            for (d, &v) in out[blk].iter_mut().zip(o16.iter()) {
-                *d = i32::from(v);
-            }
-        }
+        let (b0_01, b0_23, b1_01, b1_23) =
+            ftransform2_neon_vecs(_token, src, ref_, src_stride, ref_stride);
+        let (q0, q1, q2, q3) = rows4_mut(&mut out[0]);
+        simd_mem::vst1q_s32(q0, vmovl_s16(vget_low_s16(b0_01)));
+        simd_mem::vst1q_s32(q1, vmovl_s16(vget_high_s16(b0_01)));
+        simd_mem::vst1q_s32(q2, vmovl_s16(vget_low_s16(b0_23)));
+        simd_mem::vst1q_s32(q3, vmovl_s16(vget_high_s16(b0_23)));
+        let (q0, q1, q2, q3) = rows4_mut(&mut out[1]);
+        simd_mem::vst1q_s32(q0, vmovl_s16(vget_low_s16(b1_01)));
+        simd_mem::vst1q_s32(q1, vmovl_s16(vget_high_s16(b1_01)));
+        simd_mem::vst1q_s32(q2, vmovl_s16(vget_low_s16(b1_23)));
+        simd_mem::vst1q_s32(q3, vmovl_s16(vget_high_s16(b1_23)));
     }
 
     // =============================================================================
@@ -3180,6 +3391,158 @@ mod wasm_transform {
         store_row(block, 3, o3);
     }
 
+    /// WASM SIMD128 inverse DCT directly on `[i16; 16]` (`#[rite]`).
+    #[cfg(target_arch = "wasm32")]
+    #[rite]
+    pub(crate) fn idct4x4_i16_wasm_inner(_token: Wasm128Token, block: &mut [i16; 16]) {
+        let (lo_arr, hi_arr) = crate::common::h16(block);
+        let lo = v128_load(lo_arr);
+        let hi = v128_load(hi_arr);
+        let r0 = i32x4_extend_low_i16x8(lo);
+        let r1 = i32x4_extend_high_i16x8(lo);
+        let r2 = i32x4_extend_low_i16x8(hi);
+        let r3 = i32x4_extend_high_i16x8(hi);
+
+        let (v0, v1, v2, v3) = idct_butterfly(r0, r1, r2, r3);
+        let (c0, c1, c2, c3) = transpose4x4(v0, v1, v2, v3);
+        let (t0, t1, t2, t3) = idct_butterfly(c0, c1, c2, c3);
+        let (f0, f1, f2, f3) = transpose4x4(t0, t1, t2, t3);
+
+        let four = i32x4_splat(4);
+        let o0 = i32x4_shr(i32x4_add(f0, four), 3);
+        let o1 = i32x4_shr(i32x4_add(f1, four), 3);
+        let o2 = i32x4_shr(i32x4_add(f2, four), 3);
+        let o3 = i32x4_shr(i32x4_add(f3, four), 3);
+
+        let (lo_mut, hi_mut) = crate::common::h16_mut(block);
+        v128_store(lo_mut, i16x8_narrow_i32x4(o0, o1));
+        v128_store(hi_mut, i16x8_narrow_i32x4(o2, o3));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[arcane]
+    pub(crate) fn idct4x4_i16_wasm_entry(token: Wasm128Token, block: &mut [i16; 16]) {
+        idct4x4_i16_wasm_inner(token, block);
+    }
+
+    /// 2-bit-code `i16` IDCT+add-residue for WASM SIMD128 (1 = DC-only, 2 = AC3, 3 = full).
+    #[cfg(target_arch = "wasm32")]
+    #[attune(wasm128, inline(hint))]
+    pub(crate) fn idct_add_residue_i16_code_wasm_inner(
+        _token: Wasm128Token,
+        coeffs: &mut [i16; 16],
+        block: &mut [u8],
+        y0: usize,
+        x0: usize,
+        stride: usize,
+        code: u32,
+    ) {
+        if code == 1 {
+            let base = y0 * stride + x0;
+            let region = &mut block[base..base + 3 * stride + 4];
+            let dc_adj = ((i32::from(coeffs[0]) + 4) >> 3) as i16;
+            coeffs[0] = 0;
+            let dc_vec = i16x8_splat(dc_adj);
+            let p0 = u32::from_ne_bytes(region[0..4].try_into().unwrap());
+            let p1 = u32::from_ne_bytes(region[stride..stride + 4].try_into().unwrap());
+            let p2 = u32::from_ne_bytes(region[stride * 2..stride * 2 + 4].try_into().unwrap());
+            let p3 = u32::from_ne_bytes(region[stride * 3..stride * 3 + 4].try_into().unwrap());
+            let pv = u32x4(p0, p1, p2, p3);
+            let lo = i16x8_add(u16x8_extend_low_u8x16(pv), dc_vec);
+            let hi = i16x8_add(u16x8_extend_high_u8x16(pv), dc_vec);
+            let packed = u8x16_narrow_i16x8(lo, hi);
+            region[0..4].copy_from_slice(&u32x4_extract_lane::<0>(packed).to_ne_bytes());
+            region[stride..stride + 4]
+                .copy_from_slice(&u32x4_extract_lane::<1>(packed).to_ne_bytes());
+            region[stride * 2..stride * 2 + 4]
+                .copy_from_slice(&u32x4_extract_lane::<2>(packed).to_ne_bytes());
+            region[stride * 3..stride * 3 + 4]
+                .copy_from_slice(&u32x4_extract_lane::<3>(packed).to_ne_bytes());
+        } else if code == 2 {
+            idct_add_residue_i16_ac3(coeffs, block, y0, x0, stride);
+        } else {
+            let base = y0 * stride + x0;
+            let region = &mut block[base..base + 3 * stride + 4];
+            let (lo_arr, hi_arr) = crate::common::h16(coeffs);
+            let lo = v128_load(lo_arr);
+            let hi = v128_load(hi_arr);
+            coeffs.fill(0);
+
+            let r0 = i32x4_extend_low_i16x8(lo);
+            let r1 = i32x4_extend_high_i16x8(lo);
+            let r2 = i32x4_extend_low_i16x8(hi);
+            let r3 = i32x4_extend_high_i16x8(hi);
+
+            let (v0, v1, v2, v3) = idct_butterfly(r0, r1, r2, r3);
+            let (c0, c1, c2, c3) = transpose4x4(v0, v1, v2, v3);
+            let (t0, t1, t2, t3) = idct_butterfly(c0, c1, c2, c3);
+            let (f0, f1, f2, f3) = transpose4x4(t0, t1, t2, t3);
+
+            let four = i32x4_splat(4);
+            let res_lo = i16x8_narrow_i32x4(
+                i32x4_shr(i32x4_add(f0, four), 3),
+                i32x4_shr(i32x4_add(f1, four), 3),
+            );
+            let res_hi = i16x8_narrow_i32x4(
+                i32x4_shr(i32x4_add(f2, four), 3),
+                i32x4_shr(i32x4_add(f3, four), 3),
+            );
+
+            let p0 = u32::from_ne_bytes(region[0..4].try_into().unwrap());
+            let p1 = u32::from_ne_bytes(region[stride..stride + 4].try_into().unwrap());
+            let p2 = u32::from_ne_bytes(region[stride * 2..stride * 2 + 4].try_into().unwrap());
+            let p3 = u32::from_ne_bytes(region[stride * 3..stride * 3 + 4].try_into().unwrap());
+            let pv = u32x4(p0, p1, p2, p3);
+            let out_lo = i16x8_add(u16x8_extend_low_u8x16(pv), res_lo);
+            let out_hi = i16x8_add(u16x8_extend_high_u8x16(pv), res_hi);
+            let packed = u8x16_narrow_i16x8(out_lo, out_hi);
+
+            region[0..4].copy_from_slice(&u32x4_extract_lane::<0>(packed).to_ne_bytes());
+            region[stride..stride + 4]
+                .copy_from_slice(&u32x4_extract_lane::<1>(packed).to_ne_bytes());
+            region[stride * 2..stride * 2 + 4]
+                .copy_from_slice(&u32x4_extract_lane::<2>(packed).to_ne_bytes());
+            region[stride * 3..stride * 3 + 4]
+                .copy_from_slice(&u32x4_extract_lane::<3>(packed).to_ne_bytes());
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[rite]
+    pub(crate) fn idct_add_residue_i16_wasm_inner(
+        token: Wasm128Token,
+        coeffs: &mut [i16; 16],
+        block: &mut [u8],
+        y0: usize,
+        x0: usize,
+        stride: usize,
+        dc_only: bool,
+    ) {
+        idct_add_residue_i16_code_wasm_inner(
+            token,
+            coeffs,
+            block,
+            y0,
+            x0,
+            stride,
+            if dc_only { 1 } else { 3 },
+        );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[arcane]
+    pub(crate) fn idct_add_residue_i16_wasm_entry(
+        token: Wasm128Token,
+        coeffs: &mut [i16; 16],
+        block: &mut [u8],
+        y0: usize,
+        x0: usize,
+        stride: usize,
+        dc_only: bool,
+    ) {
+        idct_add_residue_i16_wasm_inner(token, coeffs, block, y0, x0, stride, dc_only);
+    }
+
     // =============================================================================
     // Forward DCT
     // =============================================================================
@@ -3305,14 +3668,8 @@ mod wasm_transform {
         ref_: &[u8; 16],
     ) -> [i16; 16] {
         // Load src and ref as u8x16
-        let src_vec = u8x16(
-            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7], src[8], src[9],
-            src[10], src[11], src[12], src[13], src[14], src[15],
-        );
-        let ref_vec = u8x16(
-            ref_[0], ref_[1], ref_[2], ref_[3], ref_[4], ref_[5], ref_[6], ref_[7], ref_[8],
-            ref_[9], ref_[10], ref_[11], ref_[12], ref_[13], ref_[14], ref_[15],
-        );
+        let src_vec = v128_load(src);
+        let ref_vec = v128_load(ref_);
 
         // Zero-extend to i16 and compute diff (src - ref)
         let src_lo = u16x8_extend_low_u8x16(src_vec);
@@ -3338,22 +3695,101 @@ mod wasm_transform {
 
         // Store results (narrow to i16 — DCT output is i16-bounded)
         let mut result = [0i16; 16];
-        store_row_i16(&mut result, 0, o0);
-        store_row_i16(&mut result, 1, o1);
-        store_row_i16(&mut result, 2, o2);
-        store_row_i16(&mut result, 3, o3);
+        let (lo_mut, hi_mut) = crate::common::h16_mut(&mut result);
+        v128_store(lo_mut, i16x8_narrow_i32x4(o0, o1));
+        v128_store(hi_mut, i16x8_narrow_i32x4(o2, o3));
         result
     }
 
-    /// Store an i32x4 vector into 4 consecutive i16 slots (values i16-bounded).
+    /// Direct-stride paired 4×4 forward DCT returning `(b0_01, b0_23, b1_01, b1_23)`
+    /// as packed `i16x8` vectors (no stack copies, no i32 array).
     #[cfg(target_arch = "wasm32")]
-    #[inline(always)]
-    fn store_row_i16(block: &mut [i16; 16], row: usize, v: v128) {
-        let base = row * 4;
-        block[base] = i32x4_extract_lane::<0>(v) as i16;
-        block[base + 1] = i32x4_extract_lane::<1>(v) as i16;
-        block[base + 2] = i32x4_extract_lane::<2>(v) as i16;
-        block[base + 3] = i32x4_extract_lane::<3>(v) as i16;
+    #[rite]
+    pub(crate) fn ftransform2_wasm_vecs(
+        _token: Wasm128Token,
+        src: &[u8],
+        ref_: &[u8],
+        src_stride: usize,
+        ref_stride: usize,
+    ) -> (v128, v128, v128, v128) {
+        let src_min = src_stride * 3 + 8;
+        let ref_min = ref_stride * 3 + 8;
+        assert!(src.len() >= src_min && ref_.len() >= ref_min);
+
+        let load_pair_diff = |s_off: usize, r_off: usize| -> v128 {
+            let sw = u64::from_le_bytes(src[s_off..s_off + 8].try_into().unwrap());
+            let rw = u64::from_le_bytes(ref_[r_off..r_off + 8].try_into().unwrap());
+            let sv = u16x8_extend_low_u8x16(u64x2(sw, 0));
+            let rv = u16x8_extend_low_u8x16(u64x2(rw, 0));
+            i16x8_sub(sv, rv)
+        };
+
+        let d0 = load_pair_diff(0, 0);
+        let d1 = load_pair_diff(src_stride, ref_stride);
+        let d2 = load_pair_diff(src_stride * 2, ref_stride * 2);
+        let d3 = load_pair_diff(src_stride * 3, ref_stride * 3);
+
+        // Block 0 (low 4 i16 lanes of each row)
+        let (c0, c1, c2, c3) = transpose4x4(
+            i32x4_extend_low_i16x8(d0),
+            i32x4_extend_low_i16x8(d1),
+            i32x4_extend_low_i16x8(d2),
+            i32x4_extend_low_i16x8(d3),
+        );
+        let (v0, v1, v2, v3) = dct_butterfly(c0, c1, c2, c3);
+        let (t0, t1, t2, t3) = transpose4x4(v0, v1, v2, v3);
+        let (o0, o1, o2, o3) = dct_butterfly_pass2(t0, t1, t2, t3);
+        let b0_01 = i16x8_narrow_i32x4(o0, o1);
+        let b0_23 = i16x8_narrow_i32x4(o2, o3);
+
+        // Block 1 (high 4 i16 lanes of each row)
+        let (c0, c1, c2, c3) = transpose4x4(
+            i32x4_extend_high_i16x8(d0),
+            i32x4_extend_high_i16x8(d1),
+            i32x4_extend_high_i16x8(d2),
+            i32x4_extend_high_i16x8(d3),
+        );
+        let (v0, v1, v2, v3) = dct_butterfly(c0, c1, c2, c3);
+        let (t0, t1, t2, t3) = transpose4x4(v0, v1, v2, v3);
+        let (o0, o1, o2, o3) = dct_butterfly_pass2(t0, t1, t2, t3);
+        let b1_01 = i16x8_narrow_i32x4(o0, o1);
+        let b1_23 = i16x8_narrow_i32x4(o2, o3);
+
+        (b0_01, b0_23, b1_01, b1_23)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[rite]
+    pub(crate) fn ftransform2_wasm_i16_inner(
+        token: Wasm128Token,
+        src: &[u8],
+        ref_: &[u8],
+        src_stride: usize,
+        ref_stride: usize,
+        out: &mut [i16; 32],
+    ) {
+        let (b0_01, b0_23, b1_01, b1_23) =
+            ftransform2_wasm_vecs(token, src, ref_, src_stride, ref_stride);
+        let (lo16, hi16) = out.split_at_mut(16);
+        let (b0_lo, b0_hi) = crate::common::h16_mut(lo16.try_into().unwrap());
+        let (b1_lo, b1_hi) = crate::common::h16_mut(hi16.try_into().unwrap());
+        v128_store(b0_lo, b0_01);
+        v128_store(b0_hi, b0_23);
+        v128_store(b1_lo, b1_01);
+        v128_store(b1_hi, b1_23);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[arcane]
+    pub(crate) fn ftransform2_wasm_i16_entry(
+        token: Wasm128Token,
+        src: &[u8],
+        ref_: &[u8],
+        src_stride: usize,
+        ref_stride: usize,
+        out: &mut [i16; 32],
+    ) {
+        ftransform2_wasm_i16_inner(token, src, ref_, src_stride, ref_stride, out);
     }
 
     /// WASM SIMD128 forward DCT. Uses i32x4 arithmetic matching the scalar implementation.

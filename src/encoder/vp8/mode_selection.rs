@@ -155,7 +155,11 @@ fn sse4x4_with_residual_impl_scalar(
 // =============================================================================
 
 /// Result of evaluating a single I4 block mode
-#[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "wasm32"
+))]
 struct I4BlockResult {
     mode_idx: usize,
     rd_score: u64,
@@ -513,6 +517,239 @@ fn evaluate_i4_modes_sse2(
     best
 }
 
+/// Pre-sort I4 prediction modes by prediction SSE (ascending) for aarch64 NEON.
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+fn presort_i4_modes_neon(
+    _token: archmage::NeonToken,
+    src_block: &[u8; 16],
+    preds: &I4Predictions,
+) -> [(u32, usize); 10] {
+    let mut mode_sse: [(u32, usize); 10] = [(0, 0); 10];
+    for (mode_idx, entry) in mode_sse.iter_mut().enumerate() {
+        let pred = preds.get(mode_idx);
+        let sse = crate::common::simd_neon::sse4x4_inner(_token, src_block, pred);
+        *entry = (sse, mode_idx);
+    }
+    mode_sse.sort_unstable_by_key(|&(sse, _)| sse);
+    mode_sse
+}
+
+/// Evaluate I4 block modes within a single `#[arcane]` context for aarch64 NEON.
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_i4_modes_neon(
+    _token: archmage::NeonToken,
+    src_block: &[u8; 16],
+    preds: &I4Predictions,
+    mode_sse_order: &[(u32, usize)],
+    max_modes: usize,
+    mode_costs: &[u16; 10],
+    nz_top: bool,
+    nz_left: bool,
+    y1_matrix: &crate::encoder::quantize::VP8Matrix,
+    lambda_i4: u32,
+    tlambda: u32,
+    trellis_lambda_i4: Option<u32>,
+    level_costs: &crate::encoder::cost::LevelCosts,
+    probs: &TokenProbTables,
+    psy_config: &crate::encoder::psy::PsyConfig,
+    luma_csf: &[u16; 16],
+) -> Option<I4BlockResult> {
+    use crate::encoder::residual_cost::Residual;
+
+    let mut best: Option<I4BlockResult> = None;
+    let mut best_block_score = u64::MAX;
+
+    let ctx0 = (nz_top as usize) + (nz_left as usize);
+    let p0 = probs[3][0][ctx0][0];
+    let r_zero = u32::from(crate::encoder::cost::vp8_bit_cost(false, p0));
+    let r_nz = u32::from(crate::encoder::cost::vp8_bit_cost(true, p0)) + 256;
+    let min_r = r_zero.min(r_nz);
+    let lambda_i4_u64 = u64::from(lambda_i4);
+
+    for &(_, mode_idx) in mode_sse_order[..max_modes].iter() {
+        let mode_cost = mode_costs[mode_idx];
+        if (u64::from(mode_cost) + u64::from(min_r)) * lambda_i4_u64 >= best_block_score {
+            continue;
+        }
+
+        let pred = preds.get(mode_idx);
+
+        // Fused residual + DCT using direct NEON #[rite] call
+        let residual =
+            crate::common::transform::ftransform_from_u8_4x4_neon_inner(_token, src_block, pred);
+
+        // Quantize - use trellis if enabled, otherwise fused quantize+dequantize
+        let mut quantized_zigzag = [0i16; 16];
+        let (has_nz, dequantized) = if let Some(lambda) = trellis_lambda_i4 {
+            let (nz, mut dequant_natural) = i4_trellis_quantize(
+                &residual,
+                &mut quantized_zigzag,
+                y1_matrix,
+                lambda,
+                nz_top,
+                nz_left,
+                level_costs,
+                psy_config,
+            );
+            if nz {
+                crate::common::transform::idct4x4_i16_neon_inner(_token, &mut dequant_natural);
+            }
+            (nz, dequant_natural)
+        } else {
+            let mut quantized_natural = [0i16; 16];
+            let mut dequant_natural = [0i16; 16];
+            let nz = crate::common::simd_neon::quantize_dequantize_block_inner(
+                _token,
+                &residual,
+                y1_matrix,
+                true,
+                &mut quantized_natural,
+                &mut dequant_natural,
+            );
+            if nz {
+                for n in 0..16 {
+                    let j = ZIGZAG[n] as usize;
+                    quantized_zigzag[n] = quantized_natural[j];
+                }
+                crate::common::transform::idct4x4_i16_neon_inner(_token, &mut dequant_natural);
+            }
+            (nz, dequant_natural)
+        };
+
+        // Compute SSE using direct NEON #[rite] call
+        let sse = crate::common::simd_neon::sse4x4_with_residual_inner(
+            _token,
+            src_block,
+            pred,
+            &dequantized,
+        );
+
+        // Flatness penalty for non-DC modes (all-zero blocks are always flat)
+        let flatness_penalty: u32 = if mode_idx > 0 {
+            if !has_nz
+                || crate::common::simd_neon::is_flat_coeffs_inner(
+                    _token,
+                    &quantized_zigzag,
+                    1,
+                    FLATNESS_LIMIT_I4,
+                )
+            {
+                FLATNESS_PENALTY
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        let min_coeff_cost = if has_nz { r_nz } else { r_zero };
+        let lower_bound = crate::encoder::cost::rd_score_full(
+            sse,
+            0,
+            mode_cost,
+            flatness_penalty + min_coeff_cost,
+            lambda_i4,
+        ) as u64;
+        if lower_bound >= best_block_score {
+            continue;
+        }
+
+        // Get coefficient cost using direct NEON #[rite] call
+        let coeff_cost = if has_nz {
+            let res = Residual::new(&quantized_zigzag, 3, 0);
+            crate::encoder::residual_cost::get_residual_cost_neon(
+                _token,
+                ctx0,
+                &res,
+                level_costs,
+                probs,
+            )
+        } else {
+            r_zero
+        };
+
+        let total_rate_cost = coeff_cost + flatness_penalty;
+        let base_rd_score =
+            crate::encoder::cost::rd_score_full(sse, 0, mode_cost, total_rate_cost, lambda_i4)
+                as u64;
+        if base_rd_score >= best_block_score {
+            continue;
+        }
+
+        // Spectral distortion + psy-rd
+        let (spectral_disto, psy_cost) = if tlambda > 0 || psy_config.psy_rd_strength > 0 {
+            let mut rec_storage = [0u8; 16];
+            let rec_block: &[u8; 16] = if has_nz {
+                use archmage::intrinsics::aarch64 as simd_mem_neon;
+                let pred_v = simd_mem_neon::vld1q_u8(pred);
+                let pred_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pred_v)));
+                let pred_hi = vreinterpretq_s16_u16(vmovl_high_u8(pred_v));
+                let (dq_lo_s, dq_hi_s) = crate::common::h16(&dequantized);
+                let dq_lo = simd_mem_neon::vld1q_s16(dq_lo_s);
+                let dq_hi = simd_mem_neon::vld1q_s16(dq_hi_s);
+                let packed = vcombine_u8(
+                    vqmovun_s16(vaddq_s16(pred_lo, dq_lo)),
+                    vqmovun_s16(vaddq_s16(pred_hi, dq_hi)),
+                );
+                simd_mem_neon::vst1q_u8(&mut rec_storage, packed);
+                &rec_storage
+            } else {
+                pred
+            };
+
+            let td = if tlambda > 0 {
+                let td_raw = crate::common::simd_neon::tdisto_4x4_fused_inner(
+                    _token, src_block, rec_block, 4, luma_csf,
+                );
+                (tlambda as i32 * td_raw + 128) >> 8
+            } else {
+                0
+            };
+
+            let psy = if psy_config.psy_rd_strength > 0 {
+                let src_satd = psy::satd_4x4(src_block, 4);
+                let rec_satd = psy::satd_4x4(rec_block, 4);
+                psy::psy_rd_cost(src_satd, rec_satd, psy_config.psy_rd_strength)
+            } else {
+                0
+            };
+
+            (td, psy)
+        } else {
+            (0, 0)
+        };
+
+        let rd_score = crate::encoder::cost::rd_score_full(
+            sse,
+            spectral_disto + psy_cost,
+            mode_cost,
+            total_rate_cost,
+            lambda_i4,
+        ) as u64;
+
+        if rd_score < best_block_score {
+            best_block_score = rd_score;
+            best = Some(I4BlockResult {
+                mode_idx,
+                rd_score,
+                has_nz,
+                dequantized,
+                sse,
+                spectral_disto,
+                psy_cost,
+                coeff_cost,
+                flatness_penalty,
+                levels_zz: quantized_zigzag,
+            });
+        }
+    }
+
+    best
+}
+
 /// Pre-sort I4 prediction modes by prediction SSE (ascending) for wasm SIMD128.
 /// Runs sse4x4 for all 10 modes using direct SIMD calls (no dispatch overhead).
 #[archmage::arcane]
@@ -597,7 +834,7 @@ fn evaluate_i4_modes_wasm(
                 psy_config,
             );
             if nz {
-                transform::idct4x4_i16(&mut dequant_natural);
+                crate::common::transform::idct4x4_i16_wasm_inner(_token, &mut dequant_natural);
             }
             (nz, dequant_natural)
         } else {
@@ -618,8 +855,8 @@ fn evaluate_i4_modes_wasm(
                     let j = ZIGZAG[n] as usize;
                     quantized_zigzag[n] = quantized_natural[j];
                 }
-                // IDCT the dequantized values
-                transform::idct4x4_i16(&mut dequant_natural);
+                // IDCT the dequantized values directly in-arcane
+                crate::common::transform::idct4x4_i16_wasm_inner(_token, &mut dequant_natural);
             }
             (nz, dequant_natural)
         };
@@ -1232,6 +1469,30 @@ impl<'a> super::Vp8Encoder<'a> {
             return pick_intra16_sse_v3(token, &self.frame.ybuf, src_width, mbx, mby, &mut pred_ws);
         }
 
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = archmage::NeonToken::summon() {
+            return pick_intra16_sse_neon(
+                token,
+                &self.frame.ybuf,
+                src_width,
+                mbx,
+                mby,
+                &mut pred_ws,
+            );
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(token) = archmage::Wasm128Token::summon() {
+            return pick_intra16_sse_wasm128(
+                token,
+                &self.frame.ybuf,
+                src_width,
+                mbx,
+                mby,
+                &mut pred_ws,
+            );
+        }
+
         pick_intra16_sse_portable(&self.frame.ybuf, src_width, mbx, mby, &mut pred_ws)
     }
 
@@ -1285,6 +1546,62 @@ impl<'a> super::Vp8Encoder<'a> {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = X64V3Token::summon() {
             return pick_intra4_sse_arcane(
+                token,
+                &self.frame.ybuf,
+                src_width,
+                mbx,
+                mby,
+                &mut y_with_border,
+                y1_matrix,
+                &top_ctx0,
+                &left_ctx0,
+                i16_score,
+                i4_penalty,
+                bit_limit,
+            )
+            .map(|(modes, levels_zz, nz_mask)| {
+                (
+                    modes,
+                    alloc::boxed::Box::new(I4WinnerCarry {
+                        recon: y_with_border,
+                        levels_zz,
+                        nz_mask,
+                    }),
+                )
+            });
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = archmage::NeonToken::summon() {
+            return pick_intra4_sse_neon(
+                token,
+                &self.frame.ybuf,
+                src_width,
+                mbx,
+                mby,
+                &mut y_with_border,
+                y1_matrix,
+                &top_ctx0,
+                &left_ctx0,
+                i16_score,
+                i4_penalty,
+                bit_limit,
+            )
+            .map(|(modes, levels_zz, nz_mask)| {
+                (
+                    modes,
+                    alloc::boxed::Box::new(I4WinnerCarry {
+                        recon: y_with_border,
+                        levels_zz,
+                        nz_mask,
+                    }),
+                )
+            });
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(token) = archmage::Wasm128Token::summon() {
+            return pick_intra4_sse_wasm128(
                 token,
                 &self.frame.ybuf,
                 src_width,
@@ -1474,8 +1791,12 @@ impl<'a> super::Vp8Encoder<'a> {
         let mbw = usize::from(self.macroblock_width);
         let src_width = mbw * 16;
 
-        // All 10 intra4 modes (used by SIMD path on x86_64 and wasm32)
-        #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+        // All 10 intra4 modes (used by SIMD path on x86_64, aarch64, and wasm32)
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "wasm32"
+        ))]
         const MODES: [IntraMode; 10] = [
             IntraMode::DC,
             IntraMode::TM,
@@ -1658,9 +1979,17 @@ impl<'a> super::Vp8Encoder<'a> {
                 let mut best_psy_cost = 0i32;
                 let mut best_coeff_cost = 0u32;
                 let mut best_flatness_penalty = 0u32;
-                #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+                #[cfg(any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "wasm32"
+                ))]
                 let mut best_levels_zz = [0i16; 16];
-                #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
+                #[cfg(not(any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "wasm32"
+                )))]
                 let best_levels_zz = [0i16; 16];
 
                 // Pre-compute all 10 I4 prediction modes at once
@@ -1698,7 +2027,11 @@ impl<'a> super::Vp8Encoder<'a> {
                 // already win most blocks for early exit, and skipping the 10-mode
                 // SSE presort + sort saves ~3-5% total encode time at m4-m6 with
                 // equal/slightly better quality (only exact RD ties change).
-                #[cfg(any(target_arch = "x86_64", target_arch = "wasm32"))]
+                #[cfg(any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "wasm32"
+                ))]
                 let i4_index_order = max_modes_to_try == 10
                     || self.cost_model == crate::encoder::api::CostModel::StrictLibwebpParity;
                 // === SIMD-hoisted path: single arcane context for all mode evaluation ===
@@ -1863,8 +2196,85 @@ impl<'a> super::Vp8Encoder<'a> {
                     }
                 }
 
+                // === aarch64 NEON path ===
+                #[cfg(target_arch = "aarch64")]
+                let simd_result = {
+                    use archmage::SimdToken;
+                    archmage::NeonToken::summon().and_then(|token| {
+                        let mode_sse = if i4_index_order {
+                            LIBWEBP_I4_ORDER.map(|i| (0u32, i))
+                        } else {
+                            presort_i4_modes_neon(token, &src_block, &preds)
+                        };
+
+                        evaluate_i4_modes_neon(
+                            token,
+                            &src_block,
+                            &preds,
+                            &mode_sse,
+                            max_modes_to_try,
+                            &mode_costs,
+                            nz_top,
+                            nz_left,
+                            y1_matrix,
+                            lambda_i4,
+                            tlambda,
+                            trellis_lambda_i4,
+                            &self.level_costs,
+                            probs,
+                            &segment.psy_config,
+                            &segment.psy_config.luma_csf,
+                        )
+                    })
+                };
+
+                #[cfg(target_arch = "aarch64")]
+                if let Some(result) = simd_result {
+                    best_mode = MODES[result.mode_idx];
+                    best_mode_idx = result.mode_idx;
+                    let _ = result.rd_score;
+                    best_has_nz = result.has_nz;
+                    best_dequantized = result.dequantized;
+                    best_sse = result.sse;
+                    best_spectral_disto = result.spectral_disto;
+                    best_psy_cost = result.psy_cost;
+                    best_coeff_cost = result.coeff_cost;
+                    best_flatness_penalty = result.flatness_penalty;
+                    best_levels_zz = result.levels_zz;
+                } else {
+                    carry_ok = false;
+                    self.evaluate_i4_modes_scalar(
+                        &src_block,
+                        &preds,
+                        max_modes_to_try,
+                        &mode_costs,
+                        nz_top,
+                        nz_left,
+                        y1_matrix,
+                        lambda_i4,
+                        tlambda,
+                        trellis_lambda_i4,
+                        probs,
+                        segment,
+                        &mut best_mode,
+                        &mut best_mode_idx,
+                        &mut best_block_score,
+                        &mut best_has_nz,
+                        &mut best_dequantized,
+                        &mut best_sse,
+                        &mut best_spectral_disto,
+                        &mut best_psy_cost,
+                        &mut best_coeff_cost,
+                        &mut best_flatness_penalty,
+                    );
+                }
+
                 // Fallback: no SIMD available
-                #[cfg(not(any(target_arch = "x86_64", target_arch = "wasm32")))]
+                #[cfg(not(any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "wasm32"
+                )))]
                 {
                     carry_ok = false;
                     self.evaluate_i4_modes_scalar(
@@ -2027,6 +2437,36 @@ impl<'a> super::Vp8Encoder<'a> {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = X64V3Token::summon() {
             return pick_uv_sse_v3(
+                token,
+                &self.frame.ubuf,
+                &self.frame.vbuf,
+                chroma_width,
+                mbx,
+                mby,
+                lambda_d_uv,
+                &mut pred_u_ws,
+                &mut pred_v_ws,
+            );
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = archmage::NeonToken::summon() {
+            return pick_uv_sse_neon(
+                token,
+                &self.frame.ubuf,
+                &self.frame.vbuf,
+                chroma_width,
+                mbx,
+                mby,
+                lambda_d_uv,
+                &mut pred_u_ws,
+                &mut pred_v_ws,
+            );
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(token) = archmage::Wasm128Token::summon() {
+            return pick_uv_sse_wasm128(
                 token,
                 &self.frame.ubuf,
                 &self.frame.vbuf,
@@ -3263,6 +3703,300 @@ fn pick_intra4_sse_arcane(
             )
         }
     )
+}
+
+/// Single-`#[arcane]` aarch64 NEON instantiation of the SSE-scored Intra4 pick.
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+#[allow(clippy::too_many_arguments)]
+fn pick_intra4_sse_neon(
+    token: archmage::NeonToken,
+    ybuf: &[u8],
+    src_width: usize,
+    mbx: usize,
+    mby: usize,
+    y_with_border: &mut [u8; LUMA_BLOCK_SIZE],
+    y1_matrix: &crate::encoder::quantize::VP8Matrix,
+    top_ctx0: &[usize; 4],
+    left_ctx0: &[usize; 4],
+    i16_score: u64,
+    i4_penalty: u64,
+    bit_limit: u64,
+) -> Option<([IntraMode; 16], [[i16; 16]; 16], u16)> {
+    pick_intra4_sse_body!(
+        ybuf,
+        src_width,
+        mbx,
+        mby,
+        y_with_border,
+        y1_matrix,
+        top_ctx0,
+        left_ctx0,
+        i16_score,
+        i4_penalty,
+        bit_limit,
+        |src: &[u8; 16], pred: &[u8; 16]| crate::common::simd_neon::sse4x4_inner(token, src, pred),
+        |src: &[u8; 16], pred: &[u8; 16]| {
+            crate::common::transform::ftransform_from_u8_4x4_neon_inner(token, src, pred)
+        },
+        |coeffs: &[i16; 16],
+         m: &crate::encoder::quantize::VP8Matrix,
+         q: &mut [i16; 16],
+         dq: &mut [i16; 16]| {
+            crate::common::simd_neon::quantize_dequantize_block_inner(token, coeffs, m, true, q, dq)
+        },
+        |dq: &mut [i16; 16],
+         ywb: &mut [u8; LUMA_BLOCK_SIZE],
+         y0: usize,
+         x0: usize,
+         dc_only: bool| {
+            crate::common::transform::idct_add_residue_i16_neon_inner(
+                token,
+                dq,
+                ywb.as_mut_slice(),
+                y0,
+                x0,
+                LUMA_STRIDE,
+                dc_only,
+            )
+        }
+    )
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn pick_intra16_sse_neon(
+    token: archmage::NeonToken,
+    ybuf: &[u8],
+    src_width: usize,
+    mbx: usize,
+    mby: usize,
+    pred_ws: &mut [u8; LUMA_BLOCK_SIZE],
+) -> (LumaMode, u32, u64, bool) {
+    const LAMBDA_D_I16: u64 = 106;
+    const MODES: [LumaMode; 4] = [LumaMode::DC, LumaMode::TM, LumaMode::V, LumaMode::H];
+    const COSTS: [u16; 4] = [663, 919, 872, 919];
+    let mut best_mode = LumaMode::DC;
+    let mut best_sse = 0u32;
+    let mut best_score = u64::MAX;
+    for (idx, &mode) in MODES.iter().enumerate() {
+        super::Vp8Encoder::predict_luma_16x16_into(pred_ws, mode, mbx, mby);
+        let sse = crate::common::simd_neon::sse_16x16_luma_inner(
+            token, ybuf, src_width, mbx, mby, pred_ws,
+        );
+        let score =
+            u64::from(sse) * u64::from(RD_DISTO_MULT) + u64::from(COSTS[idx]) * LAMBDA_D_I16;
+        if score < best_score {
+            best_score = score;
+            best_mode = mode;
+            best_sse = sse;
+        }
+    }
+    let mut flat_locked = false;
+    if mbx == 0 || mby == 0 {
+        let src_base = mby * 16 * src_width + mbx * 16;
+        if crate::common::simd_neon::is_flat_source_16_inner(token, &ybuf[src_base..], src_width) {
+            best_mode = if mbx == 0 { LumaMode::DC } else { LumaMode::V };
+            super::Vp8Encoder::predict_luma_16x16_into(pred_ws, best_mode, mbx, mby);
+            best_sse = crate::common::simd_neon::sse_16x16_luma_inner(
+                token, ybuf, src_width, mbx, mby, pred_ws,
+            );
+            flat_locked = true;
+        }
+    }
+    (best_mode, best_sse, best_score, flat_locked)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+#[allow(clippy::too_many_arguments)]
+fn pick_uv_sse_neon(
+    token: archmage::NeonToken,
+    ubuf: &[u8],
+    vbuf: &[u8],
+    chroma_width: usize,
+    mbx: usize,
+    mby: usize,
+    lambda_d_uv: u64,
+    pred_u_ws: &mut [u8; CHROMA_BLOCK_SIZE],
+    pred_v_ws: &mut [u8; CHROMA_BLOCK_SIZE],
+) -> ChromaMode {
+    const MODES: [ChromaMode; 4] = [ChromaMode::DC, ChromaMode::V, ChromaMode::H, ChromaMode::TM];
+    let mut best_mode = ChromaMode::DC;
+    let mut best_score = u64::MAX;
+    for (idx, &mode) in MODES.iter().enumerate() {
+        super::Vp8Encoder::predict_chroma_8x8_into(pred_u_ws, mode, mbx, mby);
+        super::Vp8Encoder::predict_chroma_8x8_into(pred_v_ws, mode, mbx, mby);
+        let sse = crate::common::simd_neon::sse_8x8_chroma_inner(
+            token,
+            ubuf,
+            chroma_width,
+            mbx,
+            mby,
+            pred_u_ws,
+        ) + crate::common::simd_neon::sse_8x8_chroma_inner(
+            token,
+            vbuf,
+            chroma_width,
+            mbx,
+            mby,
+            pred_v_ws,
+        );
+        let score = u64::from(sse) * u64::from(RD_DISTO_MULT)
+            + u64::from(FIXED_COSTS_UV[idx]) * lambda_d_uv;
+        if score < best_score {
+            best_score = score;
+            best_mode = mode;
+        }
+    }
+    best_mode
+}
+
+/// Single-`#[arcane]` wasm32 SIMD128 instantiation of the SSE-scored Intra4 pick.
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+#[allow(clippy::too_many_arguments)]
+fn pick_intra4_sse_wasm128(
+    token: archmage::Wasm128Token,
+    ybuf: &[u8],
+    src_width: usize,
+    mbx: usize,
+    mby: usize,
+    y_with_border: &mut [u8; LUMA_BLOCK_SIZE],
+    y1_matrix: &crate::encoder::quantize::VP8Matrix,
+    top_ctx0: &[usize; 4],
+    left_ctx0: &[usize; 4],
+    i16_score: u64,
+    i4_penalty: u64,
+    bit_limit: u64,
+) -> Option<([IntraMode; 16], [[i16; 16]; 16], u16)> {
+    pick_intra4_sse_body!(
+        ybuf,
+        src_width,
+        mbx,
+        mby,
+        y_with_border,
+        y1_matrix,
+        top_ctx0,
+        left_ctx0,
+        i16_score,
+        i4_penalty,
+        bit_limit,
+        |src: &[u8; 16], pred: &[u8; 16]| crate::common::simd_wasm::sse4x4_wasm(token, src, pred),
+        |src: &[u8; 16], pred: &[u8; 16]| {
+            crate::common::transform::ftransform_from_u8_4x4_wasm_impl(token, src, pred)
+        },
+        |coeffs: &[i16; 16],
+         m: &crate::encoder::quantize::VP8Matrix,
+         q: &mut [i16; 16],
+         dq: &mut [i16; 16]| {
+            crate::common::simd_wasm::quantize_dequantize_block_wasm(token, coeffs, m, true, q, dq)
+        },
+        |dq: &mut [i16; 16],
+         ywb: &mut [u8; LUMA_BLOCK_SIZE],
+         y0: usize,
+         x0: usize,
+         dc_only: bool| {
+            crate::common::transform::idct_add_residue_i16_wasm_inner(
+                token,
+                dq,
+                ywb.as_mut_slice(),
+                y0,
+                x0,
+                LUMA_STRIDE,
+                dc_only,
+            )
+        }
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn pick_intra16_sse_wasm128(
+    token: archmage::Wasm128Token,
+    ybuf: &[u8],
+    src_width: usize,
+    mbx: usize,
+    mby: usize,
+    pred_ws: &mut [u8; LUMA_BLOCK_SIZE],
+) -> (LumaMode, u32, u64, bool) {
+    const LAMBDA_D_I16: u64 = 106;
+    const MODES: [LumaMode; 4] = [LumaMode::DC, LumaMode::TM, LumaMode::V, LumaMode::H];
+    const COSTS: [u16; 4] = [663, 919, 872, 919];
+    let mut best_mode = LumaMode::DC;
+    let mut best_sse = 0u32;
+    let mut best_score = u64::MAX;
+    for (idx, &mode) in MODES.iter().enumerate() {
+        super::Vp8Encoder::predict_luma_16x16_into(pred_ws, mode, mbx, mby);
+        let sse = crate::common::simd_wasm::sse_16x16_luma_wasm(
+            token, ybuf, src_width, mbx, mby, pred_ws,
+        );
+        let score =
+            u64::from(sse) * u64::from(RD_DISTO_MULT) + u64::from(COSTS[idx]) * LAMBDA_D_I16;
+        if score < best_score {
+            best_score = score;
+            best_mode = mode;
+            best_sse = sse;
+        }
+    }
+    let mut flat_locked = false;
+    if mbx == 0 || mby == 0 {
+        let src_base = mby * 16 * src_width + mbx * 16;
+        if crate::common::simd_wasm::is_flat_source_16_wasm(token, &ybuf[src_base..], src_width) {
+            best_mode = if mbx == 0 { LumaMode::DC } else { LumaMode::V };
+            super::Vp8Encoder::predict_luma_16x16_into(pred_ws, best_mode, mbx, mby);
+            best_sse = crate::common::simd_wasm::sse_16x16_luma_wasm(
+                token, ybuf, src_width, mbx, mby, pred_ws,
+            );
+            flat_locked = true;
+        }
+    }
+    (best_mode, best_sse, best_score, flat_locked)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+#[allow(clippy::too_many_arguments)]
+fn pick_uv_sse_wasm128(
+    token: archmage::Wasm128Token,
+    ubuf: &[u8],
+    vbuf: &[u8],
+    chroma_width: usize,
+    mbx: usize,
+    mby: usize,
+    lambda_d_uv: u64,
+    pred_u_ws: &mut [u8; CHROMA_BLOCK_SIZE],
+    pred_v_ws: &mut [u8; CHROMA_BLOCK_SIZE],
+) -> ChromaMode {
+    const MODES: [ChromaMode; 4] = [ChromaMode::DC, ChromaMode::V, ChromaMode::H, ChromaMode::TM];
+    let mut best_mode = ChromaMode::DC;
+    let mut best_score = u64::MAX;
+    for (idx, &mode) in MODES.iter().enumerate() {
+        super::Vp8Encoder::predict_chroma_8x8_into(pred_u_ws, mode, mbx, mby);
+        super::Vp8Encoder::predict_chroma_8x8_into(pred_v_ws, mode, mbx, mby);
+        let sse = crate::common::simd_wasm::sse_8x8_chroma_wasm(
+            token,
+            ubuf,
+            chroma_width,
+            mbx,
+            mby,
+            pred_u_ws,
+        ) + crate::common::simd_wasm::sse_8x8_chroma_wasm(
+            token,
+            vbuf,
+            chroma_width,
+            mbx,
+            mby,
+            pred_v_ws,
+        );
+        let score = u64::from(sse) * u64::from(RD_DISTO_MULT)
+            + u64::from(FIXED_COSTS_UV[idx]) * lambda_d_uv;
+        if score < best_score {
+            best_score = score;
+            best_mode = mode;
+        }
+    }
+    best_mode
 }
 
 /// Portable (dispatching) instantiation for non-x86_64 targets.

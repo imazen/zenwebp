@@ -654,6 +654,56 @@ impl DecoderContext {
             return Ok(());
         }
 
+        #[cfg(target_arch = "aarch64")]
+        if let Some(token) = {
+            use archmage::SimdToken;
+            archmage::NeonToken::summon()
+        } {
+            process_mb_row_neon(token, self, mby, hdr, parts)?;
+            let mbwidth = usize::from(self.tables.mbwidth);
+            crate::decoder::loop_filter::filter_row_simd(
+                token,
+                &mut self.cache_y,
+                &mut self.cache_u,
+                &mut self.cache_v,
+                self.cache_y_stride,
+                self.cache_uv_stride,
+                self.tables.extra_y_rows,
+                self.tables.filter_type,
+                mby,
+                &self.mb_filter_params[..mbwidth],
+            );
+            if self.dither_enabled {
+                self.apply_row_dither(mbwidth);
+            }
+            return Ok(());
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if let Some(token) = {
+            use archmage::SimdToken;
+            archmage::Wasm128Token::summon()
+        } {
+            process_mb_row_wasm128(token, self, mby, hdr, parts)?;
+            let mbwidth = usize::from(self.tables.mbwidth);
+            crate::decoder::loop_filter::filter_row_simd(
+                token,
+                &mut self.cache_y,
+                &mut self.cache_u,
+                &mut self.cache_v,
+                self.cache_y_stride,
+                self.cache_uv_stride,
+                self.tables.extra_y_rows,
+                self.tables.filter_type,
+                mby,
+                &self.mb_filter_params[..mbwidth],
+            );
+            if self.dither_enabled {
+                self.apply_row_dither(mbwidth);
+            }
+            return Ok(());
+        }
+
         self.process_mb_row_generic(mby, hdr, parts)
     }
 
@@ -945,6 +995,222 @@ fn process_mb_row_v3(
             &mut ctx.left_border_y,
         );
         predict_fused::process_chroma_mb_v3_inner(
+            token,
+            &mut ctx.chroma_u_ws,
+            &mut ctx.chroma_v_ws,
+            &mut ctx.coeff_blocks,
+            mb,
+            &mut ctx.cache_u,
+            &mut ctx.cache_v,
+            ctx.cache_uv_stride,
+            extra_y_rows,
+            mbx,
+            mby,
+            &mut ctx.top_border_u,
+            &mut ctx.left_border_u,
+            &mut ctx.top_border_v,
+            &mut ctx.left_border_v,
+        );
+
+        let is_b = mb.luma_mode == LumaMode::B;
+        let fp = &ctx.tables.filter[mb.segmentid as usize][is_b as usize];
+        let do_subblock_filtering = is_b || (!mb.coeffs_skipped && mb.non_zero_dct);
+        ctx.mb_filter_params[mbx] = MbFilterParams {
+            filter_level: fp.filter_level,
+            interior_limit: fp.interior_limit,
+            hev_threshold: fp.hev_threshold,
+            mbedge_limit: fp.mbedge_limit,
+            sub_bedge_limit: fp.sub_bedge_limit,
+            do_subblock_filtering,
+        };
+
+        if dither_enabled {
+            ctx.mb_dither_buf[mbx] = if mb.coeffs_skipped || mb.has_nonzero_uv_ac {
+                0
+            } else {
+                ctx.dither_amp[mb.segmentid as usize]
+            };
+        }
+    }
+
+    Ok(())
+}
+
+/// Fused aarch64 NEON MB-row loop: parses MB headers + residuals, runs luma +
+/// chroma predict/IDCT via `#[attune(neon)]` helpers (zero per-MB dispatch),
+/// and populates loop filter + dither tables inside one `#[attune(wrap)]` region.
+#[archmage::attune(wrap)]
+fn process_mb_row_neon(
+    token: archmage::NeonToken,
+    ctx: &mut DecoderContext,
+    mby: usize,
+    hdr: &mut VP8SliceBitReader<'_>,
+    parts: &mut VP8BorrowedPartitions<'_>,
+) -> Result<(), InternalDecodeError> {
+    let mbwidth = usize::from(ctx.tables.mbwidth);
+    let extra_y_rows = ctx.tables.extra_y_rows;
+    let dither_enabled = ctx.dither_enabled;
+    let p = mby % ctx.tables.num_partitions as usize;
+    ctx.left = PreviousMacroBlock::default();
+    let mut reader = parts.active_reader(p);
+
+    for mbx in 0..mbwidth {
+        let mb = &mut ctx.mb_row_data[mbx];
+        *mb = MbRowEntry::default();
+
+        coefficients::read_macroblock_header(
+            hdr,
+            &ctx.tables,
+            &mut ctx.top[mbx],
+            &mut ctx.left,
+            mb,
+        )?;
+
+        if !mb.coeffs_skipped {
+            coefficients::read_residual_data(
+                &mut reader,
+                mb,
+                &mut ctx.coeff_blocks,
+                &ctx.tables.probs_by_pos,
+                &ctx.tables.dequant[mb.segmentid as usize],
+                &mut ctx.top[mbx],
+                &mut ctx.left,
+            )?;
+        } else {
+            let top_mb = &mut ctx.top[mbx];
+            if mb.luma_mode != LumaMode::B {
+                ctx.left.complexity[0] = 0;
+                top_mb.complexity[0] = 0;
+            }
+            for i in 1usize..9 {
+                ctx.left.complexity[i] = 0;
+                top_mb.complexity[i] = 0;
+            }
+        }
+
+        predict_fused::process_luma_mb_neon_inner(
+            token,
+            &mut ctx.luma_ws,
+            &mut ctx.coeff_blocks,
+            mb,
+            &mut ctx.cache_y,
+            ctx.cache_y_stride,
+            extra_y_rows,
+            mbx,
+            mby,
+            mbwidth,
+            &mut ctx.top_border_y,
+            &mut ctx.left_border_y,
+        );
+        predict_fused::process_chroma_mb_neon_inner(
+            token,
+            &mut ctx.chroma_u_ws,
+            &mut ctx.chroma_v_ws,
+            &mut ctx.coeff_blocks,
+            mb,
+            &mut ctx.cache_u,
+            &mut ctx.cache_v,
+            ctx.cache_uv_stride,
+            extra_y_rows,
+            mbx,
+            mby,
+            &mut ctx.top_border_u,
+            &mut ctx.left_border_u,
+            &mut ctx.top_border_v,
+            &mut ctx.left_border_v,
+        );
+
+        let is_b = mb.luma_mode == LumaMode::B;
+        let fp = &ctx.tables.filter[mb.segmentid as usize][is_b as usize];
+        let do_subblock_filtering = is_b || (!mb.coeffs_skipped && mb.non_zero_dct);
+        ctx.mb_filter_params[mbx] = MbFilterParams {
+            filter_level: fp.filter_level,
+            interior_limit: fp.interior_limit,
+            hev_threshold: fp.hev_threshold,
+            mbedge_limit: fp.mbedge_limit,
+            sub_bedge_limit: fp.sub_bedge_limit,
+            do_subblock_filtering,
+        };
+
+        if dither_enabled {
+            ctx.mb_dither_buf[mbx] = if mb.coeffs_skipped || mb.has_nonzero_uv_ac {
+                0
+            } else {
+                ctx.dither_amp[mb.segmentid as usize]
+            };
+        }
+    }
+
+    Ok(())
+}
+
+/// Fused wasm32 SIMD128 MB-row loop: parses MB headers + residuals, runs luma +
+/// chroma predict/IDCT via `#[attune(wasm128)]` helpers (zero per-MB dispatch),
+/// and populates loop filter + dither tables inside one `#[attune(wrap)]` region.
+#[archmage::attune(wrap)]
+fn process_mb_row_wasm128(
+    token: archmage::Wasm128Token,
+    ctx: &mut DecoderContext,
+    mby: usize,
+    hdr: &mut VP8SliceBitReader<'_>,
+    parts: &mut VP8BorrowedPartitions<'_>,
+) -> Result<(), InternalDecodeError> {
+    let mbwidth = usize::from(ctx.tables.mbwidth);
+    let extra_y_rows = ctx.tables.extra_y_rows;
+    let dither_enabled = ctx.dither_enabled;
+    let p = mby % ctx.tables.num_partitions as usize;
+    ctx.left = PreviousMacroBlock::default();
+    let mut reader = parts.active_reader(p);
+
+    for mbx in 0..mbwidth {
+        let mb = &mut ctx.mb_row_data[mbx];
+        *mb = MbRowEntry::default();
+
+        coefficients::read_macroblock_header(
+            hdr,
+            &ctx.tables,
+            &mut ctx.top[mbx],
+            &mut ctx.left,
+            mb,
+        )?;
+
+        if !mb.coeffs_skipped {
+            coefficients::read_residual_data(
+                &mut reader,
+                mb,
+                &mut ctx.coeff_blocks,
+                &ctx.tables.probs_by_pos,
+                &ctx.tables.dequant[mb.segmentid as usize],
+                &mut ctx.top[mbx],
+                &mut ctx.left,
+            )?;
+        } else {
+            let top_mb = &mut ctx.top[mbx];
+            if mb.luma_mode != LumaMode::B {
+                ctx.left.complexity[0] = 0;
+                top_mb.complexity[0] = 0;
+            }
+            for i in 1usize..9 {
+                ctx.left.complexity[i] = 0;
+                top_mb.complexity[i] = 0;
+            }
+        }
+
+        predict_fused::process_luma_mb_wasm128_inner(
+            token,
+            &mut ctx.luma_ws,
+            &mut ctx.coeff_blocks,
+            mb,
+            &mut ctx.cache_y,
+            ctx.cache_y_stride,
+            extra_y_rows,
+            mbx,
+            mby,
+            mbwidth,
+            &mut ctx.top_border_y,
+            &mut ctx.left_border_y,
+        );
+        predict_fused::process_chroma_mb_wasm128_inner(
             token,
             &mut ctx.chroma_u_ws,
             &mut ctx.chroma_v_ws,

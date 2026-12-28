@@ -125,7 +125,7 @@ macro_rules! read_coefficients_body {
             // signed 16-bit (`i16`); truncating via `as i16` matches libwebp's
             // `int16_t` storage and stays panic-free on adversarial streams.
             let dq_val = if n == 0 { dq_dc } else { dq_ac };
-            $output[ZIGZAG[n] as usize] = (br.get_signed(v) * dq_val) as i16;
+            $output[(ZIGZAG[n] & 15) as usize] = (br.get_signed(v) * dq_val) as i16;
 
             n += 1;
             if n < 16 {

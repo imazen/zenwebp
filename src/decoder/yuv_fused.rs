@@ -839,10 +839,6 @@ mod wasm_fused {
             v128_load(src)
         }
 
-        fn store_u8x16(dst: &mut [u8; 16], v: v128) {
-            v128_store(dst, v);
-        }
-
         // Upsample 8 chroma → 16 pixels
         fn upsample_16pixels(a: v128, b: v128, c: v128, d: v128) -> v128 {
             let one = u8x16_splat(1);

@@ -339,6 +339,31 @@ impl EntropyAcc {
         self.entropy = ent;
     }
 
+    #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+    #[inline(always)]
+    fn visit_dense_16(&mut self, base: usize, vals: [u32; 16]) {
+        let gap = (base as isize - self.prev_nz - 1) as u32;
+        if gap != 0 {
+            self.zbits += zero_gap_header_bits(gap);
+        }
+        self.prev_nz = (base + 15) as isize;
+        self.nonzeros += 16;
+        self.nonzero_code = (base + 15) as u16;
+        let mut s = self.sum;
+        let mut mv = self.max_val;
+        let mut ent = self.entropy;
+        for v in vals {
+            s += v;
+            if mv < v {
+                mv = v;
+            }
+            ent += fast_slog2(v);
+        }
+        self.sum = s;
+        self.max_val = mv;
+        self.entropy = ent;
+    }
+
     #[inline(always)]
     fn finish(self) -> (BitEntropy, u32) {
         (
@@ -359,8 +384,37 @@ impl EntropyAcc {
 fn get_entropy_unrefined(x: &[u32]) -> (BitEntropy, u32) {
     incant!(
         get_entropy_unrefined_impl(x),
-        [v3, v1, neon, wasm128, scalar]
+        [v4, v3, v1, neon, wasm128, scalar]
     )
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn get_entropy_unrefined_impl_v4(_token: X64V4Token, x: &[u32]) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = _mm512_setzero_si512();
+    let (chunks, rem) = x.as_chunks::<16>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        let vx = simd_mem::_mm512_loadu_si512(chunk);
+        let mut mask = _mm512_cmpneq_epi32_mask(vx, zero) as u32;
+        if mask == 0xffff {
+            acc.visit_dense_16(i, *chunk);
+        } else {
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                acc.visit(i + k, chunk[k]);
+                mask &= mask - 1;
+            }
+        }
+        i += 16;
+    }
+    for (k, &v) in rem.iter().enumerate() {
+        if v != 0 {
+            acc.visit(i + k, v);
+        }
+    }
+    acc.finish()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -494,8 +548,48 @@ fn get_combined_entropy_unrefined(x: &[u32], y: &[u32]) -> (BitEntropy, u32) {
     let len = x.len().min(y.len());
     incant!(
         get_combined_entropy_unrefined_impl(&x[..len], &y[..len]),
-        [v3, v1, neon, wasm128, scalar]
+        [v4, v3, v1, neon, wasm128, scalar]
     )
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn get_combined_entropy_unrefined_impl_v4(
+    _token: X64V4Token,
+    x: &[u32],
+    y: &[u32],
+) -> (BitEntropy, u32) {
+    let mut acc = EntropyAcc::new();
+    let zero = _mm512_setzero_si512();
+    let (x_chunks, x_rem) = x.as_chunks::<16>();
+    let (y_chunks, y_rem) = y.as_chunks::<16>();
+    let mut i = 0usize;
+    for (xc, yc) in x_chunks.iter().zip(y_chunks.iter()) {
+        let vx = simd_mem::_mm512_loadu_si512(xc);
+        let vy = simd_mem::_mm512_loadu_si512(yc);
+        let mut mask = _mm512_cmpneq_epi32_mask(_mm512_or_si512(vx, vy), zero) as u32;
+        if mask == 0xffff {
+            let mut sums = [0u32; 16];
+            simd_mem::_mm512_storeu_si512(&mut sums, _mm512_add_epi32(vx, vy));
+            acc.visit_dense_16(i, sums);
+        } else if mask != 0 {
+            let mut sums = [0u32; 16];
+            simd_mem::_mm512_storeu_si512(&mut sums, _mm512_add_epi32(vx, vy));
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                acc.visit(i + k, sums[k]);
+                mask &= mask - 1;
+            }
+        }
+        i += 16;
+    }
+    for (k, (&xv, &yv)) in x_rem.iter().zip(y_rem.iter()).enumerate() {
+        let xy = xv + yv;
+        if xy != 0 {
+            acc.visit(i + k, xy);
+        }
+    }
+    acc.finish()
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -940,8 +940,100 @@ pub(crate) fn rgb_to_y_rows(rgb: &[u8], w: usize, h: usize, y_bytes: &mut [u8], 
     debug_assert!(y_bytes.len() >= (h - 1) * luma_width + w);
     attuned!(
         rgb_to_y_rows_impl(rgb, w, h, y_bytes, luma_width),
-        [_v3, _neon, _wasm128, _scalar]
+        [_v4(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
     );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn rgb_to_y_rows_impl_v4_t(
+    _token: X64V4Token,
+    rgb: &[u8],
+    w: usize,
+    h: usize,
+    y_bytes: &mut [u8],
+    luma_width: usize,
+) {
+    use archmage::intrinsics::x86_64 as simd_mem;
+    use core::arch::x86_64::*;
+
+    const Y_BIAS: i32 = (16 << YUV_FIX) + YUV_HALF;
+    let coeff_rb = _mm512_set1_epi32((6420 << 16) | 16839);
+    let coeff_gg = _mm512_set1_epi32((16530 << 16) | 16529);
+    let bias = _mm512_set1_epi32(Y_BIAS);
+
+    let shuf_rb_lo_128 = _mm_setr_epi8(0, -1, 2, -1, 3, -1, 5, -1, 6, -1, 8, -1, 9, -1, 11, -1);
+    let shuf_gg_lo_128 = _mm_setr_epi8(1, -1, 1, -1, 4, -1, 4, -1, 7, -1, 7, -1, 10, -1, 10, -1);
+    let shuf_rb_hi_128 = _mm_setr_epi8(4, -1, 6, -1, 7, -1, 9, -1, 10, -1, 12, -1, 13, -1, 15, -1);
+    let shuf_gg_hi_128 = _mm_setr_epi8(5, -1, 5, -1, 8, -1, 8, -1, 11, -1, 11, -1, 14, -1, 14, -1);
+    let shuf_rb_lo = _mm512_broadcast_i32x4(shuf_rb_lo_128);
+    let shuf_gg_lo = _mm512_broadcast_i32x4(shuf_gg_lo_128);
+    let shuf_rb_hi = _mm512_broadcast_i32x4(shuf_rb_hi_128);
+    let shuf_gg_hi = _mm512_broadcast_i32x4(shuf_gg_hi_128);
+
+    // Fix lane order after _mm512_packus_epi16:
+    // y16 has 128-bit lanes: L0=[Y0..7], L1=[Y8..15], L2=[Y16..23], L3=[Y24..31].
+    // Extract low 256b and high 256b, pack each to 16 bytes -> 32 Y bytes.
+    for r in 0..h {
+        let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
+        let dst_row = &mut y_bytes[r * luma_width..][..w];
+        let (src_chunks, src_rem) = src_row.as_chunks::<96>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<32>();
+
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let l0 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[0..16]).unwrap());
+            let l1 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[24..40]).unwrap());
+            let l2 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[48..64]).unwrap());
+            let l3 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[72..88]).unwrap());
+            let v_lo = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(_mm256_set_m128i(l1, l0)),
+                _mm256_set_m128i(l3, l2),
+            );
+
+            let h0 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[8..24]).unwrap());
+            let h1 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[32..48]).unwrap());
+            let h2 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[56..72]).unwrap());
+            let h3 = simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&sc[80..96]).unwrap());
+            let v_hi = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(_mm256_set_m128i(h1, h0)),
+                _mm256_set_m128i(h3, h2),
+            );
+
+            let y_03 = _mm512_srai_epi32::<16>(_mm512_add_epi32(
+                _mm512_add_epi32(
+                    _mm512_madd_epi16(_mm512_shuffle_epi8(v_lo, shuf_rb_lo), coeff_rb),
+                    _mm512_madd_epi16(_mm512_shuffle_epi8(v_lo, shuf_gg_lo), coeff_gg),
+                ),
+                bias,
+            ));
+            let y_47 = _mm512_srai_epi32::<16>(_mm512_add_epi32(
+                _mm512_add_epi32(
+                    _mm512_madd_epi16(_mm512_shuffle_epi8(v_hi, shuf_rb_hi), coeff_rb),
+                    _mm512_madd_epi16(_mm512_shuffle_epi8(v_hi, shuf_gg_hi), coeff_gg),
+                ),
+                bias,
+            ));
+
+            let y16 = _mm512_packus_epi32(y_03, y_47);
+            let y16_lo = _mm512_castsi512_si256(y16);
+            let y16_hi = _mm512_extracti64x4_epi64::<1>(y16);
+            let y8_lo = _mm_packus_epi16(
+                _mm256_castsi256_si128(y16_lo),
+                _mm256_extracti128_si256::<1>(y16_lo),
+            );
+            let y8_hi = _mm_packus_epi16(
+                _mm256_castsi256_si128(y16_hi),
+                _mm256_extracti128_si256::<1>(y16_hi),
+            );
+            let (d0, d1) = dc.split_at_mut(16);
+            simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(d0).unwrap(), y8_lo);
+            simd_mem::_mm_storeu_si128(<&mut [u8; 16]>::try_from(d1).unwrap(), y8_hi);
+        }
+
+        for (dst, px) in dst_rem.iter_mut().zip(src_rem.as_chunks::<3>().0) {
+            *dst = rgb_to_y(px);
+        }
+    }
 }
 
 #[attune(_v3_t, import_intrinsics)]
@@ -1093,46 +1185,192 @@ fn rgb_to_y_rows_impl(rgb: &[u8], w: usize, h: usize, y_bytes: &mut [u8], luma_w
     }
 }
 
-#[attune(_wasm128_t, define(i32x4))]
-fn rgb_to_y_rows_impl(
-    token: Token,
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn rgb_to_y_rows_impl_wasm128_t(
+    _token: Wasm128Token,
     rgb: &[u8],
     w: usize,
     h: usize,
     y_bytes: &mut [u8],
     luma_width: usize,
 ) {
-    let kr = i32x4::splat_t(token, 16839);
-    let kg = i32x4::splat_t(token, 33059);
-    let kb = i32x4::splat_t(token, 6420);
-    let bias = i32x4::splat_t(token, (16 << YUV_FIX) + YUV_HALF);
+    use archmage::intrinsics::wasm32 as simd_mem;
+    use core::arch::wasm32::*;
+
+    let kr = u16x8_splat(16839);
+    let kg = u16x8_splat(33059);
+    let kb = u16x8_splat(6420);
+    let bias = u32x4_splat((16 << YUV_FIX) as u32 + YUV_HALF as u32);
 
     for r in 0..h {
         let src_row = &rgb[r * w * 3..(r + 1) * w * 3];
         let dst_row = &mut y_bytes[r * luma_width..][..w];
-        let (src_chunks, src_rem) = src_row.as_chunks::<12>();
-        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<4>();
+        let (src_chunks, src_rem) = src_row.as_chunks::<48>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<16>();
 
         for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-            let rv = i32x4::from_array_t(
-                token,
-                [sc[0] as i32, sc[3] as i32, sc[6] as i32, sc[9] as i32],
+            let v0 = simd_mem::v128_load(<&[u8; 16]>::try_from(&sc[0..16]).unwrap());
+            let v1 = simd_mem::v128_load(<&[u8; 16]>::try_from(&sc[16..32]).unwrap());
+            let v2 = simd_mem::v128_load(<&[u8; 16]>::try_from(&sc[32..48]).unwrap());
+
+            // Pixels 0..8
+            let r0 = u16x8_extend_low_u8x16(i8x16_shuffle::<
+                0,
+                3,
+                6,
+                9,
+                12,
+                15,
+                18,
+                21,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            >(v0, v1));
+            let g0 = u16x8_extend_low_u8x16(i8x16_shuffle::<
+                1,
+                4,
+                7,
+                10,
+                13,
+                16,
+                19,
+                22,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            >(v0, v1));
+            let b0 = u16x8_extend_low_u8x16(i8x16_shuffle::<
+                2,
+                5,
+                8,
+                11,
+                14,
+                17,
+                20,
+                23,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            >(v0, v1));
+
+            let y0_lo = u32x4_shr(
+                u32x4_add(
+                    u32x4_add(
+                        u32x4_extmul_low_u16x8(r0, kr),
+                        u32x4_extmul_low_u16x8(g0, kg),
+                    ),
+                    u32x4_add(u32x4_extmul_low_u16x8(b0, kb), bias),
+                ),
+                16,
             );
-            let gv = i32x4::from_array_t(
-                token,
-                [sc[1] as i32, sc[4] as i32, sc[7] as i32, sc[10] as i32],
+            let y0_hi = u32x4_shr(
+                u32x4_add(
+                    u32x4_add(
+                        u32x4_extmul_high_u16x8(r0, kr),
+                        u32x4_extmul_high_u16x8(g0, kg),
+                    ),
+                    u32x4_add(u32x4_extmul_high_u16x8(b0, kb), bias),
+                ),
+                16,
             );
-            let bv = i32x4::from_array_t(
-                token,
-                [sc[2] as i32, sc[5] as i32, sc[8] as i32, sc[11] as i32],
+            let y0_16 = i16x8_narrow_i32x4(y0_lo, y0_hi);
+
+            // Pixels 8..16
+            let r1 = u16x8_extend_low_u8x16(i8x16_shuffle::<
+                8,
+                11,
+                14,
+                17,
+                20,
+                23,
+                26,
+                29,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            >(v1, v2));
+            let g1 = u16x8_extend_low_u8x16(i8x16_shuffle::<
+                9,
+                12,
+                15,
+                18,
+                21,
+                24,
+                27,
+                30,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            >(v1, v2));
+            let b1 = u16x8_extend_low_u8x16(i8x16_shuffle::<
+                10,
+                13,
+                16,
+                19,
+                22,
+                25,
+                28,
+                31,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            >(v1, v2));
+
+            let y1_lo = u32x4_shr(
+                u32x4_add(
+                    u32x4_add(
+                        u32x4_extmul_low_u16x8(r1, kr),
+                        u32x4_extmul_low_u16x8(g1, kg),
+                    ),
+                    u32x4_add(u32x4_extmul_low_u16x8(b1, kb), bias),
+                ),
+                16,
             );
-            let yv = (rv * kr + gv * kg + bv * kb + bias).shr_arithmetic_const::<16>();
-            let mut out = [0i32; 4];
-            yv.store(&mut out);
-            dc[0] = out[0] as u8;
-            dc[1] = out[1] as u8;
-            dc[2] = out[2] as u8;
-            dc[3] = out[3] as u8;
+            let y1_hi = u32x4_shr(
+                u32x4_add(
+                    u32x4_add(
+                        u32x4_extmul_high_u16x8(r1, kr),
+                        u32x4_extmul_high_u16x8(g1, kg),
+                    ),
+                    u32x4_add(u32x4_extmul_high_u16x8(b1, kb), bias),
+                ),
+                16,
+            );
+            let y1_16 = i16x8_narrow_i32x4(y1_lo, y1_hi);
+
+            simd_mem::v128_store(dc, u8x16_narrow_i16x8(y0_16, y1_16));
         }
 
         for (dst, px) in dst_rem.iter_mut().zip(src_rem.as_chunks::<3>().0) {
@@ -1177,9 +1415,9 @@ fn chroma_channel_lut(prec: ChromaPrec) -> &'static [i16; 16384] {
 }
 
 /// Portable SIMD kernel for gamma-corrected U/V chroma downsampling using
-/// `#[attune(_*_t, define(u16x8, i32x8))]` and the scalar-LUT-bookend pattern.
+/// `#[attune(_*_t, define(i32x8))]` and register-accumulated gamma LUT lookup.
 #[cfg(feature = "std")]
-#[attune(_*_t, define(u16x8, i32x8))]
+#[attune(_*_t, define(i32x8))]
 fn gamma_chroma_rows_generic(
     token: Token,
     rgb: &[u8],
@@ -1219,70 +1457,31 @@ fn gamma_chroma_rows_generic(
                 .try_into()
                 .unwrap();
 
-            // ── Stage 1: scalar gather in ──
-            let mut r_te = [0u16; 8];
-            let mut r_to = [0u16; 8];
-            let mut r_be = [0u16; 8];
-            let mut r_bo = [0u16; 8];
-            let mut g_te = [0u16; 8];
-            let mut g_to = [0u16; 8];
-            let mut g_be = [0u16; 8];
-            let mut g_bo = [0u16; 8];
-            let mut b_te = [0u16; 8];
-            let mut b_to = [0u16; 8];
-            let mut b_be = [0u16; 8];
-            let mut b_bo = [0u16; 8];
-            for i in 0..8 {
-                let ei = 2 * i;
-                let oi = ei + 1;
-                r_te[i] = gamma_lut[top[ei * 3] as usize];
-                r_to[i] = gamma_lut[top[oi * 3] as usize];
-                r_be[i] = gamma_lut[bot[ei * 3] as usize];
-                r_bo[i] = gamma_lut[bot[oi * 3] as usize];
-                g_te[i] = gamma_lut[top[ei * 3 + 1] as usize];
-                g_to[i] = gamma_lut[top[oi * 3 + 1] as usize];
-                g_be[i] = gamma_lut[bot[ei * 3 + 1] as usize];
-                g_bo[i] = gamma_lut[bot[oi * 3 + 1] as usize];
-                b_te[i] = gamma_lut[top[ei * 3 + 2] as usize];
-                b_to[i] = gamma_lut[top[oi * 3 + 2] as usize];
-                b_be[i] = gamma_lut[bot[ei * 3 + 2] as usize];
-                b_bo[i] = gamma_lut[bot[oi * 3 + 2] as usize];
-            }
-
-            // ── Stage 2: SIMD sum ── (max sum = 4*4095 = 16380 fits in u16;
-            // NOT divided by 4 — libwebp's LinearToGamma(sum, shift=0) folds the
-            // /4 into the inverse-gamma LUT while keeping ×4 precision).
-            let r_sum = u16x8::from_array_t(token, r_te)
-                + u16x8::from_array_t(token, r_to)
-                + u16x8::from_array_t(token, r_be)
-                + u16x8::from_array_t(token, r_bo);
-            let g_sum = u16x8::from_array_t(token, g_te)
-                + u16x8::from_array_t(token, g_to)
-                + u16x8::from_array_t(token, g_be)
-                + u16x8::from_array_t(token, g_bo);
-            let b_sum = u16x8::from_array_t(token, b_te)
-                + u16x8::from_array_t(token, b_to)
-                + u16x8::from_array_t(token, b_be)
-                + u16x8::from_array_t(token, b_bo);
-
-            let mut r_s = [0u16; 8];
-            let mut g_s = [0u16; 8];
-            let mut b_s = [0u16; 8];
-            r_sum.store(&mut r_s);
-            g_sum.store(&mut g_s);
-            b_sum.store(&mut b_s);
-
-            // ── Stage 3: scalar gather out (dense fx LUT → ×4 precision) ──
+            // Accumulate 2×2 gamma-linear sums directly in registers and look up
+            // the ×4-precision inverse-gamma value (max sum = 4*4095 = 16380 <= 0x3FFF).
             let mut r_fx = [0i32; 8];
             let mut g_fx = [0i32; 8];
             let mut b_fx = [0i32; 8];
             for i in 0..8 {
-                r_fx[i] = inv_gamma_fx_dense[(r_s[i] as usize) & 0x3FFF] as i32;
-                g_fx[i] = inv_gamma_fx_dense[(g_s[i] as usize) & 0x3FFF] as i32;
-                b_fx[i] = inv_gamma_fx_dense[(b_s[i] as usize) & 0x3FFF] as i32;
+                let b0 = i * 6;
+                let r_sum = usize::from(gamma_lut[usize::from(top[b0])])
+                    + usize::from(gamma_lut[usize::from(top[b0 + 3])])
+                    + usize::from(gamma_lut[usize::from(bot[b0])])
+                    + usize::from(gamma_lut[usize::from(bot[b0 + 3])]);
+                let g_sum = usize::from(gamma_lut[usize::from(top[b0 + 1])])
+                    + usize::from(gamma_lut[usize::from(top[b0 + 4])])
+                    + usize::from(gamma_lut[usize::from(bot[b0 + 1])])
+                    + usize::from(gamma_lut[usize::from(bot[b0 + 4])]);
+                let b_sum = usize::from(gamma_lut[usize::from(top[b0 + 2])])
+                    + usize::from(gamma_lut[usize::from(top[b0 + 5])])
+                    + usize::from(gamma_lut[usize::from(bot[b0 + 2])])
+                    + usize::from(gamma_lut[usize::from(bot[b0 + 5])]);
+                r_fx[i] = i32::from(inv_gamma_fx_dense[r_sum & 0x3FFF]);
+                g_fx[i] = i32::from(inv_gamma_fx_dense[g_sum & 0x3FFF]);
+                b_fx[i] = i32::from(inv_gamma_fx_dense[b_sum & 0x3FFF]);
             }
 
-            // ── Stage 4: SIMD YCbCr matrix on ×4 values (VP8ClipUV: >>18) ──
+            // SIMD YCbCr matrix on ×4 values (VP8ClipUV: >>18)
             let r_v = i32x8::from_array_t(token, r_fx);
             let g_v = i32x8::from_array_t(token, g_fx);
             let b_v = i32x8::from_array_t(token, b_fx);
@@ -1295,9 +1494,11 @@ fn gamma_chroma_rows_generic(
             v_vals.shr_arithmetic_const::<18>().store(&mut v_i32);
 
             let idx = row_pair * chroma_width + cp;
+            let u_dst: &mut [u8; 8] = (&mut u_bytes[idx..idx + 8]).try_into().unwrap();
+            let v_dst: &mut [u8; 8] = (&mut v_bytes[idx..idx + 8]).try_into().unwrap();
             for i in 0..8 {
-                u_bytes[idx + i] = u_i32[i].clamp(0, 255) as u8;
-                v_bytes[idx + i] = v_i32[i].clamp(0, 255) as u8;
+                u_dst[i] = u_i32[i].clamp(0, 255) as u8;
+                v_dst[i] = v_i32[i].clamp(0, 255) as u8;
             }
 
             cp += 8;

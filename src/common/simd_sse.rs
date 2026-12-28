@@ -22,40 +22,21 @@ pub fn sse4x4_scalar(a: &[u8; 16], b: &[u8; 16]) -> u32 {
     sum
 }
 
-/// SSE2 implementation of 4x4 block SSE
+/// AVX2 implementation of 4x4 block SSE (16 bytes in one 256-bit vector).
 #[cfg(target_arch = "x86_64")]
 #[rite]
 #[allow(dead_code)]
 pub(crate) fn sse4x4_sse2(_token: X64V3Token, a: &[u8; 16], b: &[u8; 16]) -> u32 {
-    let zero = _mm_setzero_si128();
-
-    // Load all 16 bytes at once
-    let a_bytes = simd_mem::_mm_loadu_si128(a);
-    let b_bytes = simd_mem::_mm_loadu_si128(b);
-
-    // Unpack to 16-bit: low 8 bytes
-    let a_lo = _mm_unpacklo_epi8(a_bytes, zero);
-    let b_lo = _mm_unpacklo_epi8(b_bytes, zero);
-
-    // Unpack to 16-bit: high 8 bytes
-    let a_hi = _mm_unpackhi_epi8(a_bytes, zero);
-    let b_hi = _mm_unpackhi_epi8(b_bytes, zero);
-
-    // Subtract
-    let d_lo = _mm_sub_epi16(a_lo, b_lo);
-    let d_hi = _mm_sub_epi16(a_hi, b_hi);
-
-    // Square and accumulate using madd (pairs of i16 multiplied and summed to i32)
-    let sq_lo = _mm_madd_epi16(d_lo, d_lo);
-    let sq_hi = _mm_madd_epi16(d_hi, d_hi);
-
-    // Sum all 8 i32 values
-    let sum = _mm_add_epi32(sq_lo, sq_hi);
-
-    // Horizontal sum: sum[0]+sum[1]+sum[2]+sum[3]
-    let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b10_11_00_01)); // swap pairs
-    let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b01_00_11_10)); // swap halves
-
+    let a16 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(a));
+    let b16 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(b));
+    let d = _mm256_sub_epi16(a16, b16);
+    let sq = _mm256_madd_epi16(d, d);
+    let sum128 = _mm_add_epi32(
+        _mm256_castsi256_si128(sq),
+        _mm256_extracti128_si256::<1>(sq),
+    );
+    let sum = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0b10_11_00_01));
+    let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b01_00_11_10));
     _mm_cvtsi128_si32(sum) as u32
 }
 
@@ -72,7 +53,7 @@ pub fn sse4x4_with_residual_scalar(src: &[u8; 16], pred: &[u8; 16], residual: &[
     sum
 }
 
-/// SSE2 implementation of SSE with residual
+/// AVX2 implementation of SSE with residual (all 16 pixels in one 256-bit vector).
 #[cfg(target_arch = "x86_64")]
 #[rite]
 #[allow(dead_code)]
@@ -82,47 +63,26 @@ pub(crate) fn sse4x4_with_residual_sse2(
     pred: &[u8; 16],
     residual: &[i16; 16],
 ) -> u32 {
-    let zero = _mm_setzero_si128();
-    let max_255 = _mm_set1_epi16(255);
+    let zero = _mm256_setzero_si256();
+    let max_255 = _mm256_set1_epi16(255);
 
-    // Load source and prediction
-    let src_bytes = simd_mem::_mm_loadu_si128(src);
-    let pred_bytes = simd_mem::_mm_loadu_si128(pred);
+    let src16 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(src));
+    let pred16 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(pred));
+    let res16 = simd_mem::_mm256_loadu_si256(residual);
 
-    // Unpack to 16-bit
-    let src_lo = _mm_unpacklo_epi8(src_bytes, zero);
-    let src_hi = _mm_unpackhi_epi8(src_bytes, zero);
-    let pred_lo = _mm_unpacklo_epi8(pred_bytes, zero);
-    let pred_hi = _mm_unpackhi_epi8(pred_bytes, zero);
+    let rec = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_add_epi16(pred16, res16), zero),
+        max_255,
+    );
+    let d = _mm256_sub_epi16(src16, rec);
+    let sq = _mm256_madd_epi16(d, d);
 
-    // Load residuals directly as i16 (two 8-lane loads)
-    let (r_lo, r_hi) = super::h16(residual);
-    let res_lo = simd_mem::_mm_loadu_si128(r_lo);
-    let res_hi = simd_mem::_mm_loadu_si128(r_hi);
-
-    // Reconstruct: pred + residual, clamped to [0, 255]
-    let rec_lo = _mm_add_epi16(pred_lo, res_lo);
-    let rec_hi = _mm_add_epi16(pred_hi, res_hi);
-
-    // Clamp to [0, 255]
-    let rec_lo = _mm_max_epi16(rec_lo, zero);
-    let rec_lo = _mm_min_epi16(rec_lo, max_255);
-    let rec_hi = _mm_max_epi16(rec_hi, zero);
-    let rec_hi = _mm_min_epi16(rec_hi, max_255);
-
-    // Compute difference
-    let d_lo = _mm_sub_epi16(src_lo, rec_lo);
-    let d_hi = _mm_sub_epi16(src_hi, rec_hi);
-
-    // Square and accumulate
-    let sq_lo = _mm_madd_epi16(d_lo, d_lo);
-    let sq_hi = _mm_madd_epi16(d_hi, d_hi);
-
-    // Sum all values
-    let sum = _mm_add_epi32(sq_lo, sq_hi);
-    let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b10_11_00_01));
+    let sum128 = _mm_add_epi32(
+        _mm256_castsi256_si128(sq),
+        _mm256_extracti128_si256::<1>(sq),
+    );
+    let sum = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0b10_11_00_01));
     let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b01_00_11_10));
-
     _mm_cvtsi128_si32(sum) as u32
 }
 
@@ -153,7 +113,7 @@ pub fn sse_16x16_luma_scalar(
     sse
 }
 
-/// SSE2 implementation of 16x16 luma SSE
+/// AVX2 implementation of 16x16 luma SSE (16 pixels per 256-bit vector).
 #[cfg(target_arch = "x86_64")]
 #[rite]
 #[allow(dead_code)]
@@ -165,41 +125,28 @@ pub(crate) fn sse_16x16_luma_sse2(
     mby: usize,
     pred: &[u8; LUMA_BLOCK_SIZE],
 ) -> u32 {
-    let zero = _mm_setzero_si128();
-    let mut total = _mm_setzero_si128();
-
+    let mut total = _mm256_setzero_si256();
     let src_base = mby * 16 * src_width + mbx * 16;
+    let src_reg = &src_y[src_base..src_base + 15 * src_width + 16];
 
     for y in 0..16 {
-        let src_row = src_base + y * src_width;
+        let src_row = y * src_width;
         let pred_row = (y + 1) * LUMA_STRIDE + 1;
-
-        // Load 16 bytes from source and prediction
-        let src_bytes =
-            simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&src_y[src_row..][..16]).unwrap());
-        let pred_bytes =
-            simd_mem::_mm_loadu_si128(<&[u8; 16]>::try_from(&pred[pred_row..][..16]).unwrap());
-
-        // Unpack to 16-bit
-        let src_lo = _mm_unpacklo_epi8(src_bytes, zero);
-        let src_hi = _mm_unpackhi_epi8(src_bytes, zero);
-        let pred_lo = _mm_unpacklo_epi8(pred_bytes, zero);
-        let pred_hi = _mm_unpackhi_epi8(pred_bytes, zero);
-
-        // Subtract
-        let d_lo = _mm_sub_epi16(src_lo, pred_lo);
-        let d_hi = _mm_sub_epi16(src_hi, pred_hi);
-
-        // Square and accumulate
-        let sq_lo = _mm_madd_epi16(d_lo, d_lo);
-        let sq_hi = _mm_madd_epi16(d_hi, d_hi);
-
-        total = _mm_add_epi32(total, sq_lo);
-        total = _mm_add_epi32(total, sq_hi);
+        let s16 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(
+            <&[u8; 16]>::try_from(&src_reg[src_row..src_row + 16]).unwrap(),
+        ));
+        let p16 = _mm256_cvtepu8_epi16(simd_mem::_mm_loadu_si128(
+            <&[u8; 16]>::try_from(&pred[pred_row..pred_row + 16]).unwrap(),
+        ));
+        let d = _mm256_sub_epi16(s16, p16);
+        total = _mm256_add_epi32(total, _mm256_madd_epi16(d, d));
     }
 
-    // Horizontal sum
-    let sum = _mm_add_epi32(total, _mm_shuffle_epi32(total, 0b10_11_00_01));
+    let sum128 = _mm_add_epi32(
+        _mm256_castsi256_si128(total),
+        _mm256_extracti128_si256::<1>(total),
+    );
+    let sum = _mm_add_epi32(sum128, _mm_shuffle_epi32(sum128, 0b10_11_00_01));
     let sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0b01_00_11_10));
     _mm_cvtsi128_si32(sum) as u32
 }

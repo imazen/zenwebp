@@ -14,6 +14,8 @@ use super::encode::{MAX_TRANSFORM_BITS, optimize_sampling};
 
 #[cfg(target_arch = "aarch64")]
 use archmage::intrinsics::aarch64 as simd_mem;
+#[cfg(target_arch = "wasm32")]
+use archmage::intrinsics::wasm32 as simd_mem;
 #[cfg(target_arch = "x86")]
 use archmage::intrinsics::x86 as simd_mem;
 #[cfg(target_arch = "x86_64")]
@@ -107,8 +109,24 @@ impl PredictorMode {
 pub fn apply_subtract_green(pixels: &mut [u32]) {
     incant!(
         apply_subtract_green_impl(pixels),
-        [v1, neon, wasm128, scalar]
+        [v4, v1, neon, wasm128_relaxed, wasm128, scalar]
     );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn apply_subtract_green_impl_v4(token: X64V4Token, pixels: &mut [u32]) {
+    let shuf128 = _mm_setr_epi8(1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1);
+    let shuf = _mm512_broadcast_i32x4(shuf128);
+    let (chunks, rem) = pixels.as_chunks_mut::<16>();
+    for chunk in chunks {
+        let inp = simd_mem::_mm512_loadu_si512(&*chunk);
+        let g = _mm512_shuffle_epi8(inp, shuf);
+        simd_mem::_mm512_storeu_si512(chunk, _mm512_sub_epi8(inp, g));
+    }
+    if !rem.is_empty() {
+        apply_subtract_green_sse2(token.v1(), rem);
+    }
 }
 
 /// Scalar fallback for subtract green.
@@ -133,67 +151,77 @@ fn apply_subtract_green_impl_v1(_token: X64V1Token, pixels: &mut [u32]) {
     apply_subtract_green_sse2(_token, pixels);
 }
 
-/// Generic subtract green using u8x16.
-///
-/// Processes 4 pixels (16 bytes) at a time. Builds a green mask via to_array/from_array,
-/// then performs a single u8x16 wrapping subtraction. The mask has green in the R and B
-/// byte positions and zero elsewhere, so: R -= G, B -= G, A -= 0, G -= 0.
-///
-/// Memory layout per pixel (little-endian u32): b(0) g(1) r(2) a(3).
-/// Green bytes are at indices 1, 5, 9, 13 within each 16-byte chunk.
-#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
-#[inline(always)]
-fn apply_subtract_green_generic<T: magetypes::simd::backends::U8x16Backend>(
-    token: T,
-    pixels: &mut [u32],
-) {
-    use magetypes::simd::generic::u8x16;
-
-    let pixel_bytes: &mut [u8] = bytemuck::cast_slice_mut(pixels);
-    let simd_len = pixel_bytes.len() & !15;
+/// NEON subtract green using single-instruction `vqtbl1q_u8` green broadcast.
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn apply_subtract_green_impl_neon(_token: NeonToken, pixels: &mut [u32]) {
+    let idx = simd_mem::vld1q_u8(&[
+        1u8, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255,
+    ]);
+    let simd_len = pixels.len() & !3;
     let mut i = 0;
-
     while i < simd_len {
-        let chunk: &mut [u8; 16] = (&mut pixel_bytes[i..i + 16]).try_into().unwrap();
-        let inp = u8x16::load_t(token, chunk);
-        // Build green mask: [g0 0 g0 0 | g1 0 g1 0 | g2 0 g2 0 | g3 0 g3 0]
-        let arr = inp.to_array();
-        let g0 = arr[1];
-        let g1 = arr[5];
-        let g2 = arr[9];
-        let g3 = arr[13];
-        let mask = u8x16::from_array_t(
-            token,
-            [g0, 0, g0, 0, g1, 0, g1, 0, g2, 0, g2, 0, g3, 0, g3, 0],
-        );
-        let out = inp - mask;
-        out.store(chunk);
-        i += 16;
+        let chunk = pixels[i..].first_chunk_mut::<4>().unwrap();
+        let inp = vreinterpretq_u8_u32(simd_mem::vld1q_u32(&*chunk));
+        let mask = vqtbl1q_u8(inp, idx);
+        let out = vsubq_u8(inp, mask);
+        simd_mem::vst1q_u32(chunk, vreinterpretq_u32_u8(out));
+        i += 4;
     }
-
-    // Scalar remainder (0-3 pixels)
-    let remaining_pixels = &mut pixels[simd_len / 4..];
-    for pixel in remaining_pixels.iter_mut() {
+    for pixel in &mut pixels[simd_len..] {
         let a = argb_alpha(*pixel);
         let r = argb_red(*pixel);
         let g = argb_green(*pixel);
         let b = argb_blue(*pixel);
-        let new_r = r.wrapping_sub(g);
-        let new_b = b.wrapping_sub(g);
-        *pixel = make_argb(a, new_r, g, new_b);
+        *pixel = make_argb(a, r.wrapping_sub(g), g, b.wrapping_sub(g));
     }
 }
 
-/// NEON subtract green: real u8x16 SIMD via generic implementation.
-#[cfg(target_arch = "aarch64")]
-fn apply_subtract_green_impl_neon(token: NeonToken, pixels: &mut [u32]) {
-    apply_subtract_green_generic(token, pixels);
+/// WASM128 subtract green using single-instruction `u8x16_swizzle`.
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn apply_subtract_green_impl_wasm128(_token: Wasm128Token, pixels: &mut [u32]) {
+    let idx = u8x16(
+        1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255,
+    );
+    let (chunks, tail) = pixels.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let bytes: &mut [u8; 16] = bytemuck::cast_mut(chunk);
+        let inp = simd_mem::v128_load(bytes);
+        let mask = u8x16_swizzle(inp, idx);
+        simd_mem::v128_store(bytes, i8x16_sub(inp, mask));
+    }
+    for pixel in tail {
+        let a = argb_alpha(*pixel);
+        let r = argb_red(*pixel);
+        let g = argb_green(*pixel);
+        let b = argb_blue(*pixel);
+        *pixel = make_argb(a, r.wrapping_sub(g), g, b.wrapping_sub(g));
+    }
 }
 
-/// WASM128 subtract green: real u8x16 SIMD via generic implementation.
+/// WASM128 relaxed-SIMD subtract green using `i8x16_relaxed_swizzle`
+/// (bit-exact across x86 `pshufb` and ARM64 `tbl` because zero lanes use `0xFF`).
 #[cfg(target_arch = "wasm32")]
-fn apply_subtract_green_impl_wasm128(token: Wasm128Token, pixels: &mut [u32]) {
-    apply_subtract_green_generic(token, pixels);
+#[arcane]
+fn apply_subtract_green_impl_wasm128_relaxed(_token: Wasm128RelaxedToken, pixels: &mut [u32]) {
+    let idx = u8x16(
+        1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255,
+    );
+    let (chunks, tail) = pixels.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let bytes: &mut [u8; 16] = bytemuck::cast_mut(chunk);
+        let inp = simd_mem::v128_load(bytes);
+        let mask = i8x16_relaxed_swizzle(inp, idx);
+        simd_mem::v128_store(bytes, i8x16_sub(inp, mask));
+    }
+    for pixel in tail {
+        let a = argb_alpha(*pixel);
+        let r = argb_red(*pixel);
+        let g = argb_green(*pixel);
+        let b = argb_blue(*pixel);
+        *pixel = make_argb(a, r.wrapping_sub(g), g, b.wrapping_sub(g));
+    }
 }
 
 /// SSE2 subtract green matching libwebp's SubtractGreenFromBlueAndRed_SSE2.
@@ -474,6 +502,143 @@ fn predict_sub_row_scalar(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[rite]
+fn avg2_v4(_token: X64V4Token, a: __m512i, b: __m512i, ones: __m512i) -> __m512i {
+    _mm512_sub_epi8(
+        _mm512_avg_epu8(a, b),
+        _mm512_and_si512(_mm512_xor_si512(a, b), ones),
+    )
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[rite]
+fn predict_sub_row_v4(
+    token: X64V4Token,
+    mode: PredictorMode,
+    cur: &[u32],
+    left: &[u32],
+    top: &[u32],
+    top_left: &[u32],
+    top_right: &[u32],
+    out: &mut [u32],
+) {
+    let n = out.len();
+    let simd_n = n & !15;
+    let mut i = 0usize;
+    let ones = _mm512_set1_epi8(1);
+
+    macro_rules! ld16 {
+        ($s:expr) => {
+            simd_mem::_mm512_loadu_si512($s[i..].first_chunk::<16>().unwrap())
+        };
+    }
+    macro_rules! loop16 {
+        ($pred:expr) => {
+            while i < simd_n {
+                let c = ld16!(cur);
+                let pred = $pred;
+                simd_mem::_mm512_storeu_si512(
+                    out[i..].first_chunk_mut::<16>().unwrap(),
+                    _mm512_sub_epi8(c, pred),
+                );
+                i += 16;
+            }
+        };
+    }
+
+    match mode {
+        PredictorMode::Black => {
+            let black = _mm512_set1_epi32(0xff00_0000u32 as i32);
+            loop16!(black);
+        }
+        PredictorMode::Left => loop16!(ld16!(left)),
+        PredictorMode::Top => loop16!(ld16!(top)),
+        PredictorMode::TopRight => loop16!(ld16!(top_right)),
+        PredictorMode::TopLeft => loop16!(ld16!(top_left)),
+        PredictorMode::AvgAvgLtrT => {
+            loop16!(avg2_v4(
+                token,
+                avg2_v4(token, ld16!(left), ld16!(top_right), ones),
+                ld16!(top),
+                ones
+            ));
+        }
+        PredictorMode::AvgLTl => loop16!(avg2_v4(token, ld16!(left), ld16!(top_left), ones)),
+        PredictorMode::AvgLT => loop16!(avg2_v4(token, ld16!(left), ld16!(top), ones)),
+        PredictorMode::AvgTlT => loop16!(avg2_v4(token, ld16!(top_left), ld16!(top), ones)),
+        PredictorMode::AvgTTr => loop16!(avg2_v4(token, ld16!(top), ld16!(top_right), ones)),
+        PredictorMode::AvgAvgLTlAvgTTr => {
+            loop16!(avg2_v4(
+                token,
+                avg2_v4(token, ld16!(left), ld16!(top_left), ones),
+                avg2_v4(token, ld16!(top), ld16!(top_right), ones),
+                ones
+            ));
+        }
+        PredictorMode::Select => {
+            let ones16 = _mm512_set1_epi16(1);
+            loop16!({
+                let (l, t, tl) = (ld16!(left), ld16!(top), ld16!(top_left));
+                let abs_t_tl = _mm512_or_si512(_mm512_subs_epu8(t, tl), _mm512_subs_epu8(tl, t));
+                let abs_l_tl = _mm512_or_si512(_mm512_subs_epu8(l, tl), _mm512_subs_epu8(tl, l));
+                let p_left = _mm512_madd_epi16(_mm512_maddubs_epi16(abs_t_tl, ones), ones16);
+                let p_top = _mm512_madd_epi16(_mm512_maddubs_epi16(abs_l_tl, ones), ones16);
+                _mm512_mask_mov_epi32(t, _mm512_cmpgt_epi32_mask(p_top, p_left), l)
+            });
+        }
+        PredictorMode::ClampAddSubtractFull => {
+            let zero = _mm512_setzero_si512();
+            loop16!({
+                let (l, t, tl) = (ld16!(left), ld16!(top), ld16!(top_left));
+                let lo = _mm512_sub_epi16(
+                    _mm512_add_epi16(_mm512_unpacklo_epi8(l, zero), _mm512_unpacklo_epi8(t, zero)),
+                    _mm512_unpacklo_epi8(tl, zero),
+                );
+                let hi = _mm512_sub_epi16(
+                    _mm512_add_epi16(_mm512_unpackhi_epi8(l, zero), _mm512_unpackhi_epi8(t, zero)),
+                    _mm512_unpackhi_epi8(tl, zero),
+                );
+                _mm512_packus_epi16(lo, hi)
+            });
+        }
+        PredictorMode::ClampAddSubtractHalf => {
+            let zero = _mm512_setzero_si512();
+            loop16!({
+                let (l, t, tl) = (ld16!(left), ld16!(top), ld16!(top_left));
+                let avg = avg2_v4(token, l, t, ones);
+                let (avg_lo, avg_hi) = (
+                    _mm512_unpacklo_epi8(avg, zero),
+                    _mm512_unpackhi_epi8(avg, zero),
+                );
+                let d_lo = _mm512_sub_epi16(avg_lo, _mm512_unpacklo_epi8(tl, zero));
+                let d_hi = _mm512_sub_epi16(avg_hi, _mm512_unpackhi_epi8(tl, zero));
+                let half_lo =
+                    _mm512_srai_epi16::<1>(_mm512_add_epi16(d_lo, _mm512_srli_epi16::<15>(d_lo)));
+                let half_hi =
+                    _mm512_srai_epi16::<1>(_mm512_add_epi16(d_hi, _mm512_srli_epi16::<15>(d_hi)));
+                _mm512_packus_epi16(
+                    _mm512_add_epi16(avg_lo, half_lo),
+                    _mm512_add_epi16(avg_hi, half_hi),
+                )
+            });
+        }
+    }
+
+    if i < n {
+        predict_sub_row_v3(
+            token.v3(),
+            mode,
+            &cur[i..n],
+            &left[i..n],
+            &top[i..n],
+            &top_left[i..n],
+            &top_right[i..n],
+            &mut out[i..n],
+        );
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[rite]
 fn avg2_v3(_token: X64V3Token, a: __m256i, b: __m256i) -> __m256i {
@@ -724,6 +889,170 @@ fn predict_sub_row_neon(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn avg2_wasm(a: v128, b: v128) -> v128 {
+    // Floor average: avgr(a, b) - ((a ^ b) & 1)
+    let ones = u8x16_splat(1);
+    i8x16_sub(u8x16_avgr(a, b), v128_and(v128_xor(a, b), ones))
+}
+
+#[cfg(target_arch = "wasm32")]
+macro_rules! predict_sub_row_wasm_body {
+    ($select_fn:ident, $mode:expr, $cur:expr, $left:expr, $top:expr, $top_left:expr, $top_right:expr, $out:expr) => {{
+        let n = $out.len();
+        let simd_n = n & !3;
+        let mut i = 0usize;
+
+        macro_rules! ld4 {
+            ($s:expr) => {
+                simd_mem::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(
+                    $s[i..].first_chunk::<4>().unwrap(),
+                ))
+            };
+        }
+        macro_rules! loop4 {
+            ($pred:expr) => {
+                while i < simd_n {
+                    let c = ld4!($cur);
+                    let pred = $pred;
+                    simd_mem::v128_store(
+                        bytemuck::cast_mut::<[u32; 4], [u8; 16]>(
+                            $out[i..].first_chunk_mut::<4>().unwrap(),
+                        ),
+                        i8x16_sub(c, pred),
+                    );
+                    i += 4;
+                }
+            };
+        }
+
+        match $mode {
+            PredictorMode::Black => {
+                let black = u32x4_splat(0xff00_0000);
+                loop4!(black);
+            }
+            PredictorMode::Left => loop4!(ld4!($left)),
+            PredictorMode::Top => loop4!(ld4!($top)),
+            PredictorMode::TopRight => loop4!(ld4!($top_right)),
+            PredictorMode::TopLeft => loop4!(ld4!($top_left)),
+            PredictorMode::AvgAvgLtrT => {
+                loop4!(avg2_wasm(
+                    avg2_wasm(ld4!($left), ld4!($top_right)),
+                    ld4!($top)
+                ));
+            }
+            PredictorMode::AvgLTl => loop4!(avg2_wasm(ld4!($left), ld4!($top_left))),
+            PredictorMode::AvgLT => loop4!(avg2_wasm(ld4!($left), ld4!($top))),
+            PredictorMode::AvgTlT => loop4!(avg2_wasm(ld4!($top_left), ld4!($top))),
+            PredictorMode::AvgTTr => loop4!(avg2_wasm(ld4!($top), ld4!($top_right))),
+            PredictorMode::AvgAvgLTlAvgTTr => {
+                loop4!(avg2_wasm(
+                    avg2_wasm(ld4!($left), ld4!($top_left)),
+                    avg2_wasm(ld4!($top), ld4!($top_right))
+                ));
+            }
+            PredictorMode::Select => {
+                loop4!({
+                    let (l, t, tl) = (ld4!($left), ld4!($top), ld4!($top_left));
+                    let abs_t_tl = u8x16_sub(u8x16_max(t, tl), u8x16_min(t, tl));
+                    let abs_l_tl = u8x16_sub(u8x16_max(l, tl), u8x16_min(l, tl));
+                    let p_left = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(abs_t_tl));
+                    let p_top = u32x4_extadd_pairwise_u16x8(u16x8_extadd_pairwise_u8x16(abs_l_tl));
+                    $select_fn(l, t, u32x4_gt(p_top, p_left))
+                });
+            }
+            PredictorMode::ClampAddSubtractFull => {
+                loop4!({
+                    let (l, t, tl) = (ld4!($left), ld4!($top), ld4!($top_left));
+                    let lo = i16x8_sub(
+                        i16x8_add(u16x8_extend_low_u8x16(l), u16x8_extend_low_u8x16(t)),
+                        u16x8_extend_low_u8x16(tl),
+                    );
+                    let hi = i16x8_sub(
+                        i16x8_add(u16x8_extend_high_u8x16(l), u16x8_extend_high_u8x16(t)),
+                        u16x8_extend_high_u8x16(tl),
+                    );
+                    u8x16_narrow_i16x8(lo, hi)
+                });
+            }
+            PredictorMode::ClampAddSubtractHalf => {
+                loop4!({
+                    let (l, t, tl) = (ld4!($left), ld4!($top), ld4!($top_left));
+                    let avg = avg2_wasm(l, t);
+                    let avg_lo = u16x8_extend_low_u8x16(avg);
+                    let avg_hi = u16x8_extend_high_u8x16(avg);
+                    let d_lo = i16x8_sub(avg_lo, u16x8_extend_low_u8x16(tl));
+                    let d_hi = i16x8_sub(avg_hi, u16x8_extend_high_u8x16(tl));
+                    let half_lo = i16x8_shr(i16x8_add(d_lo, u16x8_shr(d_lo, 15)), 1);
+                    let half_hi = i16x8_shr(i16x8_add(d_hi, u16x8_shr(d_hi, 15)), 1);
+                    u8x16_narrow_i16x8(i16x8_add(avg_lo, half_lo), i16x8_add(avg_hi, half_hi))
+                });
+            }
+        }
+
+        if i < n {
+            predict_sub_row_scalar(
+                $mode,
+                &$cur[i..n],
+                &$left[i..n],
+                &$top[i..n],
+                &$top_left[i..n],
+                &$top_right[i..n],
+                &mut $out[i..n],
+            );
+        }
+    }};
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+fn predict_sub_row_wasm128(
+    _token: Wasm128Token,
+    mode: PredictorMode,
+    cur: &[u32],
+    left: &[u32],
+    top: &[u32],
+    top_left: &[u32],
+    top_right: &[u32],
+    out: &mut [u32],
+) {
+    predict_sub_row_wasm_body!(
+        v128_bitselect,
+        mode,
+        cur,
+        left,
+        top,
+        top_left,
+        top_right,
+        out
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+fn predict_sub_row_wasm128_relaxed(
+    _token: Wasm128RelaxedToken,
+    mode: PredictorMode,
+    cur: &[u32],
+    left: &[u32],
+    top: &[u32],
+    top_left: &[u32],
+    top_right: &[u32],
+    out: &mut [u32],
+) {
+    predict_sub_row_wasm_body!(
+        i8x16_relaxed_laneselect,
+        mode,
+        cur,
+        left,
+        top,
+        top_left,
+        top_right,
+        out
+    );
+}
+
 macro_rules! predict_sub_tile_body {
     ($row_fn:ident($($prefix:expr),*), $pixels:expr, $width:expr, $x_start:expr, $y_start:expr, $x_end:expr, $y_end:expr, $out:expr) => {{
         let tile_w = $x_end - $x_start;
@@ -828,7 +1157,32 @@ fn predict_sub_tile(
 ) {
     incant!(
         predict_sub_tile_impl(mode, pixels, width, x_start, y_start, x_end, y_end, out),
-        [v3, neon, scalar]
+        [v4, v3, neon, wasm128_relaxed, wasm128, scalar]
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn predict_sub_tile_impl_v4(
+    _token: X64V4Token,
+    mode: PredictorMode,
+    pixels: &[u32],
+    width: usize,
+    x_start: usize,
+    y_start: usize,
+    x_end: usize,
+    y_end: usize,
+    out: &mut [u32],
+) {
+    predict_sub_tile_body!(
+        predict_sub_row_v4(_token, mode),
+        pixels,
+        width,
+        x_start,
+        y_start,
+        x_end,
+        y_end,
+        out
     );
 }
 
@@ -882,6 +1236,56 @@ fn predict_sub_tile_impl_neon(
     );
 }
 
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn predict_sub_tile_impl_wasm128(
+    _token: Wasm128Token,
+    mode: PredictorMode,
+    pixels: &[u32],
+    width: usize,
+    x_start: usize,
+    y_start: usize,
+    x_end: usize,
+    y_end: usize,
+    out: &mut [u32],
+) {
+    predict_sub_tile_body!(
+        predict_sub_row_wasm128(_token, mode),
+        pixels,
+        width,
+        x_start,
+        y_start,
+        x_end,
+        y_end,
+        out
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn predict_sub_tile_impl_wasm128_relaxed(
+    _token: Wasm128RelaxedToken,
+    mode: PredictorMode,
+    pixels: &[u32],
+    width: usize,
+    x_start: usize,
+    y_start: usize,
+    x_end: usize,
+    y_end: usize,
+    out: &mut [u32],
+) {
+    predict_sub_tile_body!(
+        predict_sub_row_wasm128_relaxed(_token, mode),
+        pixels,
+        width,
+        x_start,
+        y_start,
+        x_end,
+        y_end,
+        out
+    );
+}
+
 fn predict_sub_tile_impl_scalar(
     _token: ScalarToken,
     mode: PredictorMode,
@@ -917,7 +1321,29 @@ fn predict_sub_image_row(
 ) {
     incant!(
         predict_sub_image_row_impl(pixels, width, y, size_bits, block_modes, row_out),
-        [v3, neon, scalar]
+        [v4, v3, neon, wasm128_relaxed, wasm128, scalar]
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn predict_sub_image_row_impl_v4(
+    _token: X64V4Token,
+    pixels: &[u32],
+    width: usize,
+    y: usize,
+    size_bits: u8,
+    block_modes: &[u32],
+    row_out: &mut [u32],
+) {
+    predict_sub_image_row_body!(
+        predict_sub_row_v4(_token),
+        pixels,
+        width,
+        y,
+        size_bits,
+        block_modes,
+        row_out
     );
 }
 
@@ -956,6 +1382,50 @@ fn predict_sub_image_row_impl_neon(
 ) {
     predict_sub_image_row_body!(
         predict_sub_row_neon(_token),
+        pixels,
+        width,
+        y,
+        size_bits,
+        block_modes,
+        row_out
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn predict_sub_image_row_impl_wasm128(
+    _token: Wasm128Token,
+    pixels: &[u32],
+    width: usize,
+    y: usize,
+    size_bits: u8,
+    block_modes: &[u32],
+    row_out: &mut [u32],
+) {
+    predict_sub_image_row_body!(
+        predict_sub_row_wasm128(_token),
+        pixels,
+        width,
+        y,
+        size_bits,
+        block_modes,
+        row_out
+    );
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn predict_sub_image_row_impl_wasm128_relaxed(
+    _token: Wasm128RelaxedToken,
+    pixels: &[u32],
+    width: usize,
+    y: usize,
+    size_bits: u8,
+    block_modes: &[u32],
+    row_out: &mut [u32],
+) {
+    predict_sub_image_row_body!(
+        predict_sub_row_wasm128_relaxed(_token),
         pixels,
         width,
         y,
@@ -1578,7 +2048,7 @@ fn apply_select_residuals(
     }
     incant!(
         apply_select_residuals_impl(pixels, width, height, stop),
-        [v3, neon, scalar]
+        [v4, v3, neon, wasm128_relaxed, wasm128, scalar]
     )
 }
 
@@ -1627,6 +2097,18 @@ macro_rules! apply_select_residuals_body {
     }};
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn apply_select_residuals_impl_v4(
+    _token: X64V4Token,
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> Result<(), enough::StopReason> {
+    apply_select_residuals_body!(predict_sub_row_v4(_token), pixels, width, height, stop)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[arcane]
 fn apply_select_residuals_impl_v3(
@@ -1649,6 +2131,36 @@ fn apply_select_residuals_impl_neon(
     stop: &dyn enough::Stop,
 ) -> Result<(), enough::StopReason> {
     apply_select_residuals_body!(predict_sub_row_neon(_token), pixels, width, height, stop)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn apply_select_residuals_impl_wasm128(
+    _token: Wasm128Token,
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> Result<(), enough::StopReason> {
+    apply_select_residuals_body!(predict_sub_row_wasm128(_token), pixels, width, height, stop)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn apply_select_residuals_impl_wasm128_relaxed(
+    _token: Wasm128RelaxedToken,
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> Result<(), enough::StopReason> {
+    apply_select_residuals_body!(
+        predict_sub_row_wasm128_relaxed(_token),
+        pixels,
+        width,
+        height,
+        stop
+    )
 }
 
 fn apply_select_residuals_impl_scalar(
@@ -1925,8 +2437,49 @@ fn combined_shannon_entropy_sparse(
 ) -> u64 {
     incant!(
         combined_shannon_entropy_sparse_impl(x, y, y_slog2, sum_slog2, y_slog2_total),
-        [v3, v1, neon, wasm128, scalar]
+        [v4, v3, v1, neon, wasm128, scalar]
     )
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn combined_shannon_entropy_sparse_impl_v4(
+    _token: X64V4Token,
+    x: &[u32; 256],
+    y: &[u32; 256],
+    y_slog2: &[u64; 256],
+    sum_slog2: u64,
+    y_slog2_total: u64,
+) -> u64 {
+    let mut add_term: u64 = 0;
+    let mut sub_term: u64 = 0;
+    let zero = _mm512_setzero_si512();
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = simd_mem::_mm512_loadu_si512(x[i..].first_chunk::<16>().unwrap());
+        let x1 = simd_mem::_mm512_loadu_si512(x[i + 16..].first_chunk::<16>().unwrap());
+        let x2 = simd_mem::_mm512_loadu_si512(x[i + 32..].first_chunk::<16>().unwrap());
+        let x3 = simd_mem::_mm512_loadu_si512(x[i + 48..].first_chunk::<16>().unwrap());
+
+        let m0 = _mm512_cmpneq_epi32_mask(x0, zero) as u64;
+        let m1 = _mm512_cmpneq_epi32_mask(x1, zero) as u64;
+        let m2 = _mm512_cmpneq_epi32_mask(x2, zero) as u64;
+        let m3 = _mm512_cmpneq_epi32_mask(x3, zero) as u64;
+        let mut m = m0 | (m1 << 16) | (m2 << 32) | (m3 << 48);
+        while m != 0 {
+            let j = m.trailing_zeros() as usize;
+            let idx = i + j;
+            let xv = x[idx];
+            add_term += fast_slog2(xv) + fast_slog2(xv + y[idx]);
+            sub_term += y_slog2[idx];
+            m &= m - 1;
+        }
+        i += 64;
+    }
+
+    let retval = y_slog2_total + add_term - sub_term;
+    sum_slog2 - retval
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2134,8 +2687,41 @@ fn combined_shannon_entropy_sparse_impl(
 fn combined_shannon_entropy(x: &[u32; 256], y: &[u32; 256]) -> u64 {
     incant!(
         combined_shannon_entropy_impl(x, y),
-        [v3, v1, neon, wasm128, scalar]
+        [v4, v3, v1, neon, wasm128, scalar]
     )
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn combined_shannon_entropy_impl_v4(_token: X64V4Token, x: &[u32; 256], y: &[u32; 256]) -> u64 {
+    let mut retval: u64 = 0;
+    let mut sum_x: u32 = 0;
+    let mut sum_xy: u32 = 0;
+    let zero = _mm512_setzero_si512();
+
+    let mut i = 0usize;
+    while i < 256 {
+        let x0 = simd_mem::_mm512_loadu_si512(x[i..].first_chunk::<16>().unwrap());
+        let y0 = simd_mem::_mm512_loadu_si512(y[i..].first_chunk::<16>().unwrap());
+        let mx = _mm512_cmpneq_epi32_mask(x0, zero) as u32;
+        let mut my = (_mm512_cmpneq_epi32_mask(y0, zero) as u32) | mx;
+
+        while my != 0 {
+            let j = my.trailing_zeros() as usize;
+            let xv = x[i + j];
+            if (mx >> j) & 1 != 0 {
+                sum_x += xv;
+                retval += fast_slog2(xv);
+            }
+            let xy = xv + y[i + j];
+            sum_xy += xy;
+            retval += fast_slog2(xy);
+            my &= my - 1;
+        }
+        i += 16;
+    }
+
+    fast_slog2(sum_x) + fast_slog2(sum_xy) - retval
 }
 
 /// AVX2 combined Shannon entropy: 8-wide zero-skipping with `vcmpeqd` + `vmovmskps`.
@@ -2673,8 +3259,50 @@ fn collect_color_red_transforms(
             green_to_red,
             histo
         ),
-        [v3, neon, scalar]
+        [v4, v3, neon, wasm128, scalar]
     );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn collect_color_red_impl_v4(
+    _token: X64V4Token,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_red: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2r = green_to_red as i8;
+    let v_g2r = _mm512_set1_epi16(i16::from(g2r));
+    let mask_ff = _mm512_set1_epi32(0xff);
+    let mut tmp = [0u32; 16];
+
+    for y in start_y..end_y {
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !15;
+        while x < simd_len {
+            let p = simd_mem::_mm512_loadu_si512(row[x..].first_chunk::<16>().unwrap());
+            let g_i16 = _mm512_srai_epi16::<8>(p);
+            let delta = _mm512_srai_epi16::<5>(_mm512_mullo_epi16(g_i16, v_g2r));
+            let r_even = _mm512_srli_epi32::<16>(p);
+            let out = _mm512_and_si512(_mm512_sub_epi16(r_even, delta), mask_ff);
+            simd_mem::_mm512_storeu_si512(&mut tmp, out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 16;
+        }
+        for &pixel in &row[x..] {
+            let green = (pixel >> 8) as u8 as i8;
+            let new_red = (pixel >> 16) as i32 - color_transform_delta(g2r, green);
+            histo[(new_red & 0xff) as usize] += 1;
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2762,6 +3390,50 @@ fn collect_color_red_impl_neon(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn collect_color_red_impl_wasm128(
+    _token: Wasm128Token,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_red: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2r = green_to_red as i8;
+    let v_g2r = i16x8_splat(i16::from(g2r));
+    let mask_ff = u32x4_splat(0xff);
+    let mut tmp = [0u32; 4];
+
+    for y in start_y..end_y {
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !3;
+        while x < simd_len {
+            let p = simd_mem::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(
+                row[x..].first_chunk::<4>().unwrap(),
+            ));
+            let g_i16 = i16x8_shr(p, 8);
+            let delta = i16x8_shr(i16x8_mul(g_i16, v_g2r), 5);
+            let r_even = u32x4_shr(p, 16);
+            let out = v128_and(i16x8_sub(r_even, delta), mask_ff);
+            simd_mem::v128_store(bytemuck::cast_mut::<[u32; 4], [u8; 16]>(&mut tmp), out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 4;
+        }
+        for &pixel in &row[x..] {
+            let green = (pixel >> 8) as u8 as i8;
+            let new_red = (pixel >> 16) as i32 - color_transform_delta(g2r, green);
+            histo[(new_red & 0xff) as usize] += 1;
+        }
+    }
+}
+
 fn collect_color_red_impl_scalar(
     _token: ScalarToken,
     argb: &[u32],
@@ -2807,8 +3479,60 @@ fn collect_color_blue_transforms(
             red_to_blue,
             histo
         ),
-        [v3, neon, scalar]
+        [v4, v3, neon, wasm128, scalar]
     );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn collect_color_blue_impl_v4(
+    _token: X64V4Token,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_blue: u8,
+    red_to_blue: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2b = green_to_blue as i8;
+    let r2b = red_to_blue as i8;
+    let v_g2b = _mm512_set1_epi16(i16::from(g2b));
+    let v_r2b = _mm512_set1_epi16(i16::from(r2b));
+    let mask_ff = _mm512_set1_epi32(0xff);
+    let mut tmp = [0u32; 16];
+
+    for y in start_y..end_y {
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !15;
+        while x < simd_len {
+            let p = simd_mem::_mm512_loadu_si512(row[x..].first_chunk::<16>().unwrap());
+            let g_i16 = _mm512_srai_epi16::<8>(p);
+            let r_i16 = _mm512_srai_epi32::<24>(_mm512_slli_epi32::<8>(p));
+            let delta_g = _mm512_srai_epi16::<5>(_mm512_mullo_epi16(g_i16, v_g2b));
+            let delta_r = _mm512_srai_epi16::<5>(_mm512_mullo_epi16(r_i16, v_r2b));
+            let out = _mm512_and_si512(
+                _mm512_sub_epi16(_mm512_sub_epi16(p, delta_g), delta_r),
+                mask_ff,
+            );
+            simd_mem::_mm512_storeu_si512(&mut tmp, out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 16;
+        }
+        for &pixel in &row[x..] {
+            let green = (pixel >> 8) as u8 as i8;
+            let red = (pixel >> 16) as u8 as i8;
+            let mut new_blue = pixel as i32 & 0xff;
+            new_blue -= color_transform_delta(g2b, green);
+            new_blue -= color_transform_delta(r2b, red);
+            histo[(new_blue & 0xff) as usize] += 1;
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2899,6 +3623,57 @@ fn collect_color_blue_impl_neon(
             let sub = vsubq_s16(vsubq_s16(vreinterpretq_s16_u32(p), delta_g), delta_r);
             let out = vandq_u32(vreinterpretq_u32_s16(sub), mask_ff);
             simd_mem::vst1q_u32(&mut tmp, out);
+            for &v in &tmp {
+                histo[(v & 0xff) as usize] += 1;
+            }
+            x += 4;
+        }
+        for &pixel in &row[x..] {
+            let green = (pixel >> 8) as u8 as i8;
+            let red = (pixel >> 16) as u8 as i8;
+            let mut new_blue = pixel as i32 & 0xff;
+            new_blue -= color_transform_delta(g2b, green);
+            new_blue -= color_transform_delta(r2b, red);
+            histo[(new_blue & 0xff) as usize] += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn collect_color_blue_impl_wasm128(
+    _token: Wasm128Token,
+    argb: &[u32],
+    width: usize,
+    start_x: usize,
+    start_y: usize,
+    end_x: usize,
+    end_y: usize,
+    green_to_blue: u8,
+    red_to_blue: u8,
+    histo: &mut [u32; 256],
+) {
+    let g2b = green_to_blue as i8;
+    let r2b = red_to_blue as i8;
+    let v_g2b = i16x8_splat(i16::from(g2b));
+    let v_r2b = i16x8_splat(i16::from(r2b));
+    let mask_ff = u32x4_splat(0xff);
+    let mut tmp = [0u32; 4];
+
+    for y in start_y..end_y {
+        let row = &argb[y * width + start_x..y * width + end_x];
+        let mut x = 0usize;
+        let simd_len = row.len() & !3;
+        while x < simd_len {
+            let p = simd_mem::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(
+                row[x..].first_chunk::<4>().unwrap(),
+            ));
+            let g_i16 = i16x8_shr(p, 8);
+            let r_i16 = i32x4_shr(i32x4_shl(p, 8), 24);
+            let delta_g = i16x8_shr(i16x8_mul(g_i16, v_g2b), 5);
+            let delta_r = i16x8_shr(i16x8_mul(r_i16, v_r2b), 5);
+            let out = v128_and(i16x8_sub(i16x8_sub(p, delta_g), delta_r), mask_ff);
+            simd_mem::v128_store(bytemuck::cast_mut::<[u32; 4], [u8; 16]>(&mut tmp), out);
             for &v in &tmp {
                 histo[(v & 0xff) as usize] += 1;
             }

@@ -179,7 +179,7 @@ fn collect_histogram_dispatch_neon(
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
 fn collect_histogram_dispatch_wasm128(
-    _token: archmage::Wasm128Token,
+    token: archmage::Wasm128Token,
     src_buf: &[u8],
     src_base: usize,
     pred_buf: &[u8],
@@ -187,7 +187,8 @@ fn collect_histogram_dispatch_wasm128(
     start_block: usize,
     end_block: usize,
 ) -> DctHistogram {
-    collect_histogram_with_offset_scalar(
+    collect_histogram_with_offset_wasm128(
+        token,
         src_buf,
         src_base,
         pred_buf,
@@ -401,7 +402,11 @@ fn ftransform2_bins_v3(
 /// Accumulate 8 packed bin bytes (each in `0..=31`) into two interleaved
 /// histograms to halve store-to-load forwarding stalls on repeated zero bins,
 /// with a 1-instruction fast path when all 8 high-frequency bins are zero.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "wasm32"
+))]
 #[inline(always)]
 fn accum_8_bins(w: u64, d0: &mut [u32; 32], d1: &mut [u32; 32]) {
     if w == 0 {
@@ -549,12 +554,86 @@ fn collect_histogram_with_offset_sse2(
     )
 }
 
-/// NEON histogram collection using ftransform2 for paired-block DCT and NEON
-/// bin computation (`abs >> 3`, clamped to `MAX_COEFF_THRESH`).
+/// NEON paired 4x4 DCT directly into 32 packed clamped histogram bins (`[u64; 4]`).
+/// Bit-identical to `ftransform2` + `abs >> 3` + `min(31)`.
 #[cfg(target_arch = "aarch64")]
-#[archmage::arcane]
-fn collect_histogram_with_offset_neon(
+#[archmage::rite]
+#[inline]
+fn ftransform2_bins_neon(
+    token: archmage::NeonToken,
+    src: &[u8],
+    ref_: &[u8],
+    src_stride: usize,
+    ref_stride: usize,
+) -> [u64; 4] {
+    use core::arch::aarch64::*;
+
+    let (b0_01, b0_23, b1_01, b1_23) =
+        crate::common::transform::ftransform2_neon_vecs(token, src, ref_, src_stride, ref_stride);
+
+    let max_thresh = vdupq_n_s16(MAX_COEFF_THRESH as i16);
+    let c0 = vminq_s16(vshrq_n_s16::<3>(vabsq_s16(b0_01)), max_thresh);
+    let c1 = vminq_s16(vshrq_n_s16::<3>(vabsq_s16(b0_23)), max_thresh);
+    let c2 = vminq_s16(vshrq_n_s16::<3>(vabsq_s16(b1_01)), max_thresh);
+    let c3 = vminq_s16(vshrq_n_s16::<3>(vabsq_s16(b1_23)), max_thresh);
+
+    let p0 = vreinterpretq_u64_u8(vcombine_u8(vqmovun_s16(c0), vqmovun_s16(c1)));
+    let p1 = vreinterpretq_u64_u8(vcombine_u8(vqmovun_s16(c2), vqmovun_s16(c3)));
+    [
+        vgetq_lane_u64::<0>(p0),
+        vgetq_lane_u64::<1>(p0),
+        vgetq_lane_u64::<0>(p1),
+        vgetq_lane_u64::<1>(p1),
+    ]
+}
+
+/// NEON merge + reduction of two 32-bin histograms (`max_value`, `last_non_zero`).
+/// Bit-identical to `DctHistogram::from_distribution`.
+#[cfg(target_arch = "aarch64")]
+#[archmage::rite]
+#[inline]
+fn histogram_from_two_distributions_neon(
     _token: archmage::NeonToken,
+    dist0: &[u32; MAX_COEFF_THRESH + 1],
+    dist1: &[u32; MAX_COEFF_THRESH + 1],
+) -> DctHistogram {
+    use archmage::intrinsics::aarch64 as simd_mem;
+    use core::arch::aarch64::*;
+
+    let mut max_v = vdupq_n_u32(0);
+    let mut nz_mask = 0u32;
+    let bit_weights = simd_mem::vld1q_u32(&[1u32, 2, 4, 8]);
+
+    for g in 0..8 {
+        let base = g * 4;
+        let a = simd_mem::vld1q_u32(<&[u32; 4]>::try_from(&dist0[base..base + 4]).unwrap());
+        let b = simd_mem::vld1q_u32(<&[u32; 4]>::try_from(&dist1[base..base + 4]).unwrap());
+        let sum = vaddq_u32(a, b);
+        max_v = vmaxq_u32(max_v, sum);
+        let nz = vtstq_u32(sum, sum);
+        let bits = vaddvq_u32(vandq_u32(nz, bit_weights));
+        nz_mask |= bits << base;
+    }
+
+    let max_value = vmaxvq_u32(max_v);
+    let last_non_zero = if nz_mask == 0 {
+        1
+    } else {
+        (31 - nz_mask.leading_zeros()) as usize
+    };
+
+    DctHistogram {
+        max_value,
+        last_non_zero,
+    }
+}
+
+/// `#[rite]` NEON histogram collector callable inside hoisted `#[arcane]` loops
+/// without per-call dispatch.
+#[cfg(target_arch = "aarch64")]
+#[archmage::rite]
+pub(crate) fn collect_histogram_with_offset_neon_rite(
+    token: archmage::NeonToken,
     src_buf: &[u8],
     src_base: usize,
     pred_buf: &[u8],
@@ -562,11 +641,8 @@ fn collect_histogram_with_offset_neon(
     start_block: usize,
     end_block: usize,
 ) -> DctHistogram {
-    use archmage::intrinsics::aarch64 as simd_mem;
-    use core::arch::aarch64::*;
-
-    let mut distribution = [0u32; MAX_COEFF_THRESH + 1];
-    let max_thresh = vdupq_n_s32(MAX_COEFF_THRESH as i32);
+    let mut dist0 = [0u32; MAX_COEFF_THRESH + 1];
+    let mut dist1 = [0u32; MAX_COEFF_THRESH + 1];
 
     let mut j = start_block;
     while j + 1 < end_block {
@@ -574,28 +650,12 @@ fn collect_histogram_with_offset_neon(
         let src_off = src_base + scan_off;
         let pred_off = pred_base + scan_off;
 
-        let mut dct_out = [[0i32; 16]; 2];
-        crate::common::transform::ftransform2_neon(
-            _token,
-            &src_buf[src_off..],
-            &pred_buf[pred_off..],
-            BPS,
-            BPS,
-            &mut dct_out,
-        );
-
-        let mut bins = [0i32; 4];
-        for blk in &dct_out {
-            for chunk in blk.chunks_exact(4) {
-                let v = simd_mem::vld1q_s32(<&[i32; 4]>::try_from(chunk).unwrap());
-                let b = vminq_s32(vshrq_n_s32::<3>(vabsq_s32(v)), max_thresh);
-                simd_mem::vst1q_s32(&mut bins, b);
-                for &idx in &bins {
-                    distribution[(idx as usize) & MAX_COEFF_THRESH] += 1;
-                }
-            }
-        }
-
+        let [w0, w1, w2, w3] =
+            ftransform2_bins_neon(token, &src_buf[src_off..], &pred_buf[pred_off..], BPS, BPS);
+        accum_8_bins(w0, &mut dist0, &mut dist1);
+        accum_8_bins(w1, &mut dist0, &mut dist1);
+        accum_8_bins(w2, &mut dist0, &mut dist1);
+        accum_8_bins(w3, &mut dist0, &mut dist1);
         j += 2;
     }
 
@@ -605,14 +665,182 @@ fn collect_histogram_with_offset_neon(
         let pred_off = pred_base + scan_off;
 
         let dct_out = forward_dct_4x4(&src_buf[src_off..], &pred_buf[pred_off..], BPS, BPS);
-
         for &coeff in &dct_out {
             let v = (coeff.unsigned_abs() >> 3) as usize;
-            distribution[v.min(MAX_COEFF_THRESH)] += 1;
+            dist0[v.min(MAX_COEFF_THRESH)] += 1;
         }
     }
 
-    DctHistogram::from_distribution(&distribution)
+    histogram_from_two_distributions_neon(token, &dist0, &dist1)
+}
+
+/// NEON histogram collection entry shim for standalone callers.
+#[cfg(target_arch = "aarch64")]
+#[archmage::arcane]
+fn collect_histogram_with_offset_neon(
+    token: archmage::NeonToken,
+    src_buf: &[u8],
+    src_base: usize,
+    pred_buf: &[u8],
+    pred_base: usize,
+    start_block: usize,
+    end_block: usize,
+) -> DctHistogram {
+    collect_histogram_with_offset_neon_rite(
+        token,
+        src_buf,
+        src_base,
+        pred_buf,
+        pred_base,
+        start_block,
+        end_block,
+    )
+}
+
+/// WASM128 paired 4x4 DCT directly into 32 packed clamped histogram bins (`[u64; 4]`).
+#[cfg(target_arch = "wasm32")]
+#[archmage::rite]
+#[inline]
+fn ftransform2_bins_wasm128(
+    token: archmage::Wasm128Token,
+    src: &[u8],
+    ref_: &[u8],
+    src_stride: usize,
+    ref_stride: usize,
+) -> [u64; 4] {
+    use core::arch::wasm32::*;
+
+    let (b0_01, b0_23, b1_01, b1_23) =
+        crate::common::transform::ftransform2_wasm_vecs(token, src, ref_, src_stride, ref_stride);
+
+    let max_thresh = i16x8_splat(MAX_COEFF_THRESH as i16);
+    let c0 = i16x8_min(i16x8_shr(i16x8_abs(b0_01), 3), max_thresh);
+    let c1 = i16x8_min(i16x8_shr(i16x8_abs(b0_23), 3), max_thresh);
+    let c2 = i16x8_min(i16x8_shr(i16x8_abs(b1_01), 3), max_thresh);
+    let c3 = i16x8_min(i16x8_shr(i16x8_abs(b1_23), 3), max_thresh);
+
+    let p0 = u8x16_narrow_i16x8(c0, c1);
+    let p1 = u8x16_narrow_i16x8(c2, c3);
+    [
+        u64x2_extract_lane::<0>(p0),
+        u64x2_extract_lane::<1>(p0),
+        u64x2_extract_lane::<0>(p1),
+        u64x2_extract_lane::<1>(p1),
+    ]
+}
+
+/// WASM128 merge + reduction of two 32-bin histograms (`max_value`, `last_non_zero`).
+#[cfg(target_arch = "wasm32")]
+#[archmage::rite]
+#[inline]
+fn histogram_from_two_distributions_wasm128(
+    _token: archmage::Wasm128Token,
+    dist0: &[u32; MAX_COEFF_THRESH + 1],
+    dist1: &[u32; MAX_COEFF_THRESH + 1],
+) -> DctHistogram {
+    use archmage::intrinsics::wasm32 as simd_mem;
+    use core::arch::wasm32::*;
+
+    let zero = i32x4_splat(0);
+    let mut max_v = zero;
+    let mut nz_mask = 0u32;
+
+    for g in 0..8 {
+        let base = g * 4;
+        let a = simd_mem::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(
+            <&[u32; 4]>::try_from(&dist0[base..base + 4]).unwrap(),
+        ));
+        let b = simd_mem::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(
+            <&[u32; 4]>::try_from(&dist1[base..base + 4]).unwrap(),
+        ));
+        let sum = u32x4_add(a, b);
+        max_v = u32x4_max(max_v, sum);
+        let nz = u32x4_ne(sum, zero);
+        nz_mask |= (i32x4_bitmask(nz) as u32) << base;
+    }
+
+    let m0 = u32x4_extract_lane::<0>(max_v);
+    let m1 = u32x4_extract_lane::<1>(max_v);
+    let m2 = u32x4_extract_lane::<2>(max_v);
+    let m3 = u32x4_extract_lane::<3>(max_v);
+    let max_value = m0.max(m1).max(m2.max(m3));
+    let last_non_zero = if nz_mask == 0 {
+        1
+    } else {
+        (31 - nz_mask.leading_zeros()) as usize
+    };
+
+    DctHistogram {
+        max_value,
+        last_non_zero,
+    }
+}
+
+/// `#[rite]` WASM128 histogram collector callable inside hoisted `#[arcane]` loops.
+#[cfg(target_arch = "wasm32")]
+#[archmage::rite]
+pub(crate) fn collect_histogram_with_offset_wasm128_rite(
+    token: archmage::Wasm128Token,
+    src_buf: &[u8],
+    src_base: usize,
+    pred_buf: &[u8],
+    pred_base: usize,
+    start_block: usize,
+    end_block: usize,
+) -> DctHistogram {
+    let mut dist0 = [0u32; MAX_COEFF_THRESH + 1];
+    let mut dist1 = [0u32; MAX_COEFF_THRESH + 1];
+
+    let mut j = start_block;
+    while j + 1 < end_block {
+        let scan_off = VP8_DSP_SCAN[j];
+        let src_off = src_base + scan_off;
+        let pred_off = pred_base + scan_off;
+
+        let [w0, w1, w2, w3] =
+            ftransform2_bins_wasm128(token, &src_buf[src_off..], &pred_buf[pred_off..], BPS, BPS);
+        accum_8_bins(w0, &mut dist0, &mut dist1);
+        accum_8_bins(w1, &mut dist0, &mut dist1);
+        accum_8_bins(w2, &mut dist0, &mut dist1);
+        accum_8_bins(w3, &mut dist0, &mut dist1);
+        j += 2;
+    }
+
+    if j < end_block {
+        let scan_off = VP8_DSP_SCAN[j];
+        let src_off = src_base + scan_off;
+        let pred_off = pred_base + scan_off;
+
+        let dct_out = forward_dct_4x4(&src_buf[src_off..], &pred_buf[pred_off..], BPS, BPS);
+        for &coeff in &dct_out {
+            let v = (coeff.unsigned_abs() >> 3) as usize;
+            dist0[v.min(MAX_COEFF_THRESH)] += 1;
+        }
+    }
+
+    histogram_from_two_distributions_wasm128(token, &dist0, &dist1)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[archmage::arcane]
+fn collect_histogram_with_offset_wasm128(
+    token: archmage::Wasm128Token,
+    src_buf: &[u8],
+    src_base: usize,
+    pred_buf: &[u8],
+    pred_base: usize,
+    start_block: usize,
+    end_block: usize,
+) -> DctHistogram {
+    collect_histogram_with_offset_wasm128_rite(
+        token,
+        src_buf,
+        src_base,
+        pred_buf,
+        pred_base,
+        start_block,
+        end_block,
+    )
 }
 
 #[cfg(test)]
