@@ -35,12 +35,12 @@ Corpus: 41 `CID22` validation photos + 12 `CLIC2025` 2K final-test photos + 12
 
 | Decode Pipeline | `zenwebp` | `libwebp 1.6.0` | Speedup | Faster Images |
 |---|---:|---:|---:|---:|
-| **Lossy (VP8) RGBA into** (`libwebp`-enc) | **267.9 ms (291.4 MP/s)** | 287.2 ms (271.9 MP/s) | **1.07×** | 75/75 (100%) |
-| **Lossy (VP8) RGB into** (`libwebp`-enc) | **267.1 ms (292.3 MP/s)** | 286.8 ms (272.3 MP/s) | **1.07×** | 74/75 (99%) |
-| **Lossy (VP8) RGB into** (`zenwebp`-enc) | **269.9 ms (289.3 MP/s)** | 290.5 ms (268.8 MP/s) | **1.08×** | 75/75 (100%) |
-| **Lossy+Alpha (`VP8+ALPH`) RGBA into** | **356.6 ms (218.9 MP/s)** | 523.1 ms (149.3 MP/s) | **1.47×** | 75/75 (100%) |
-| **Lossless (VP8L) RGBA into** (`libwebp`-enc) | **380.0 ms (205.5 MP/s)** | 540.3 ms (144.5 MP/s) | **1.42×** | 74/75 (99%) |
-| **Lossless (VP8L) RGB into** (`libwebp`-enc) | **377.9 ms (206.6 MP/s)** | 537.9 ms (145.1 MP/s) | **1.42×** | 74/75 (99%) |
+| **Lossy (VP8) RGBA into** (`libwebp`-enc) | **260.6 ms (299.6 MP/s)** | 283.3 ms (275.6 MP/s) | **1.09×** | 75/75 (100%) |
+| **Lossy (VP8) RGB into** (`libwebp`-enc) | **261.3 ms (298.8 MP/s)** | 285.8 ms (273.2 MP/s) | **1.09×** | 75/75 (100%) |
+| **Lossy (VP8) RGB into** (`zenwebp`-enc) | **250.8 ms (311.3 MP/s)** | 274.2 ms (284.8 MP/s) | **1.09×** | 75/75 (100%) |
+| **Lossy+Alpha (`VP8+ALPH`) RGBA into** | **347.2 ms (224.9 MP/s)** | 518.7 ms (150.5 MP/s) | **1.49×** | 75/75 (100%) |
+| **Lossless (VP8L) RGBA into** (`libwebp`-enc) | **376.3 ms (207.5 MP/s)** | 531.5 ms (146.9 MP/s) | **1.41×** | 74/75 (99%) |
+| **Lossless (VP8L) RGB into** (`libwebp`-enc) | **376.2 ms (207.5 MP/s)** | 531.4 ms (146.9 MP/s) | **1.41×** | 74/75 (99%) |
 
 ### Lossy (VP8) Encode Speed & Multi-Metric BD-Rate (`q ∈ {15..92}`)
 
@@ -48,28 +48,34 @@ Negative BD-rate = `zenwebp` produces smaller files at identical perceptual qual
 
 | Method | Encode Speed (`q=75`) | SSIM2 | BA3 | BAmax | CVVDP | ZenB | **Mean5** | Win5 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`m0` (fastest)** | **1.10×** (`113.4 MP/s`, 75/75) | -4.00% | -3.66% | -1.99% | -2.40% | -4.38% | **-3.29%** | 72/75 |
-| **`m1`** | **1.14×** (`91.8 MP/s`, 75/75) | -5.09% | -5.12% | -5.66% | -3.89% | -4.55% | **-4.86%** | 71/75 |
-| **`m2`** | **1.42×** (`85.9 MP/s`, 75/75) | -3.15% | -0.37% | -0.81% | -1.57% | -2.37% | **-1.65%** | 63/75 |
-| **`m3`** | **1.43×** (`36.1 MP/s`, 75/75) | -3.64% | -1.13% | -2.09% | -1.94% | -3.07% | **-2.38%** | 66/75 |
-| **`m4` (default)** | **1.33×** (`33.5 MP/s`, 75/75) | -4.87% | -2.33% | -3.04% | -3.31% | -4.31% | **-3.57%** | 72/75 |
-| **`m5`** | **1.31×** (`29.4 MP/s`, 75/75) | -5.23% | -3.37% | -3.79% | -4.49% | -5.27% | **-4.43%** | **75/75** |
-| **`m6` (best)** | **1.21×** (`15.1 MP/s`, 75/75) | -4.50% | -1.92% | -3.01% | -3.51% | -3.87% | **-3.36%** | 69/75 |
-| **`zen m5 vs lib m6`** | **2.35× faster** | **-2.80%** | **-0.22%** | **-1.48%** | **-2.04%** | **-2.12%** | **-1.73%** | **61/75** |
+| **`m0` (fastest)** | **1.15×** (`119.4 MP/s`, 75/75) | -4.00% | -3.66% | -1.99% | -2.40% | -4.38% | **-3.29%** | 72/75 |
+| **`m1`** | **1.19×** (`94.5 MP/s`, 75/75) | -5.09% | -5.12% | -5.66% | -3.89% | -4.55% | **-4.86%** | 71/75 |
+| **`m2`** | **1.47×** (`92.2 MP/s`, 75/75) | -3.15% | -0.37% | -0.81% | -1.57% | -2.37% | **-1.65%** | 63/75 |
+| **`m3`** | **1.47×** (`37.3 MP/s`, 75/75) | -3.64% | -1.13% | -2.09% | -1.94% | -3.07% | **-2.38%** | 66/75 |
+| **`m4` (default)** | **1.38×** (`34.4 MP/s`, 75/75) | -4.87% | -2.33% | -3.04% | -3.31% | -4.31% | **-3.57%** | 72/75 |
+| **`m5`** | **1.34×** (`30.3 MP/s`, 75/75) | -5.23% | -3.37% | -3.79% | -4.49% | -5.27% | **-4.43%** | **75/75** |
+| **`m6` (best)** | **1.21×** (`15.4 MP/s`, 75/75) | -4.50% | -1.92% | -3.01% | -3.51% | -3.87% | **-3.36%** | 69/75 |
+| **`zen m5 vs lib m6`** | **2.37× faster** | **-2.80%** | **-0.22%** | **-1.48%** | **-2.04%** | **-2.12%** | **-1.73%** | **61/75** |
 
 ### Lossless (VP8L) Encode Speed & Size (100% Pixel-Exact via `libwebp` Decode)
 
 | Method / Q | `zenwebp` | `libwebp 1.6.0` | Speedup (geomean) | Size Delta |
 |---|---:|---:|---:|---:|
-| **`m0 q75`** | **3.14 s** | 3.69 s | **1.17× (1.09×)** | **-4.86%** (`-52.18%` screens) |
-| **`m1`–`m3 q75`** | **9.86–10.58 s** | 12.82–14.47 s | **1.30×–1.37×** | **-0.01% to -0.05%** |
-| **`m4 q75` (default)** | **10.79 s** | 15.00 s | **1.39× (1.44×)** | **-0.04%** (`-19 KB` of `49.7 MB`) |
-| **`m5 q75`** | **14.88 s** | 27.66 s | **1.86× (2.03×)** | **-0.05%** |
-| **`m6 q75`** | **15.00 s** | 26.80 s | **1.79× (1.89×)** | **-0.19%** (`-0.89%` screens) |
-| **`m6 q100`** | **106.89 s** | 236.85 s | **2.22× (2.37×)** | **+0.03%** (`+12 KB` of `48.7 MB`) |
+| **`m0 q75`** | **3.18 s** | 3.70 s | **1.16× (1.10×)** | **-4.86%** (`-52.18%` screens) |
+| **`m1`–`m3 q75`** | **9.66–10.35 s** | 12.55–14.13 s | **1.30×–1.36×** | **-0.01% to -0.05%** |
+| **`m4 q75` (default)** | **10.60 s** | 14.75 s | **1.39× (1.44×)** | **-0.04%** (`-19 KB` of `49.7 MB`) |
+| **`m5 q75`** | **14.59 s** | 27.01 s | **1.85× (2.02×)** | **-0.05%** |
+| **`m6 q75`** | **14.62 s** | 26.21 s | **1.79× (1.89×)** | **-0.19%** (`-0.89%` screens) |
+| **`m6 q100`** | **108.12 s** | 236.15 s | **2.18× (2.38×)** | **+0.03%** (`+12 KB` of `48.7 MB`) |
+
+### Cross-Platform SIMD Summary (ARM64 NEON, AVX-512, WebAssembly)
+
+- **ARM64 NEON (Apple M6, full 75 images / 78.1 MPix vs `libwebp 1.6.0`):** Beats `libwebp 1.6.0` on every mode — lossy encode **1.03×–1.43×** (`m0` `1.14×`, `m1` `1.08×`, `m2` `1.43×`, `m3` `1.27×`, `m4` `1.19×`, `m5` `1.17×`, `m6` `1.03×`), VP8 decode **1.04×** (`316–327 MP/s`), `VP8+ALPH` **1.04×** (`75/75`), VP8L decode **1.25×–1.26×** (`188–190 MP/s`), and VP8L encode **1.25×–2.13×** (`m4` `1.34×`, `m5` `1.86×`, `m6 q100` `2.13×`), with 100% byte-identical output to x86_64.
+- **x86_64 AVX-512 (`--features avx512`, 75 images / 78.1 MPix):** Adds 1–4% incremental speedups on wide histogram/entropy, luma conversion, and 2-block quantization paths (`VP8 m0` `1.17×`, `VP8 m4` `1.38×`, `VP8 m5` `1.35×`, `VP8 decode` `302–312 MP/s`, `VP8L m5` `1.87×`, `VP8L m6 q100` `2.23×` / `2.40×` geo, `-4.1%` on 2K photos vs AVX2).
+- **WebAssembly (`wasm32-wasip1`, `7.64 MPix`, byte-identical across scalar/SIMD128/relaxed-SIMD):** `+simd128` accelerates lossy encode by **1.47×–2.44×** (x86_64 `wasmtime`) and **1.32×–1.99×** (ARM64 `wasmtime`), VP8/VP8+ALPH decode by **2.15×–2.20×** (x86_64) and **1.99×–2.02×** (ARM64), and `+relaxed-simd` adds a further **+5.2%** on VP8L decode (`1.45×` total, `211 MP/s`) and **+2.5–3.5%** on VP8/VP8+ALPH decode (`2.26×` / `2.23×`) on x86_64.
 
 See [`benchmarks/vs_libwebp_2026-12-27.md`](../benchmarks/vs_libwebp_2026-12-27.md)
-for full tables vs `libwebp 1.6.0` and
+for full tables (including AVX-512, ARM64 NEON, and WASM breakdowns) and
 [`benchmarks/vs_libwebp_main_2026-12-27.md`](../benchmarks/vs_libwebp_main_2026-12-27.md)
 for the commit-specific comparison vs unreleased `libwebp` `main` (`7dbad401`).
 

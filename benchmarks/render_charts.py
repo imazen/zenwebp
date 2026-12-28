@@ -83,6 +83,7 @@ def parse_study(md_path: Path) -> dict:
     lossy_rows: list[dict] = []
     lossless_rows: list[dict] = []
     decode_rows: list[dict] = []
+    m5_vs_m4_speedup = None
     m5_vs_m6_speedup = None
     m5_vs_m6_bdrate = None
 
@@ -100,14 +101,18 @@ def parse_study(md_path: Path) -> dict:
         if line.startswith("## Part 4:"):
             section = "lossless"
             continue
+        if line.startswith("## "):
+            section = None
+            continue
 
         m = re.search(
-            r"`zen m5`.*?(\d+\.\d+)× faster than `lib m6`.*?by \*\*([+-]?\d+\.\d+%)",
+            r"`zen m5`.*?(\d+\.\d+)× faster than `lib m4`.*?(\d+\.\d+)× faster than `lib m6`.*?by \*\*([+-]?\d+\.\d+%)",
             line,
         )
         if m:
-            m5_vs_m6_speedup = float(m.group(1))
-            m5_vs_m6_bdrate = m.group(2)
+            m5_vs_m4_speedup = float(m.group(1))
+            m5_vs_m6_speedup = float(m.group(2))
+            m5_vs_m6_bdrate = m.group(3)
 
         if not line.startswith("|") or line.startswith("|---"):
             continue
@@ -161,12 +166,13 @@ def parse_study(md_path: Path) -> dict:
     assert len(lossy_rows) == 7, f"expected 7 lossy rows, got {len(lossy_rows)}"
     assert len(lossless_rows) == 8, f"expected 8 lossless rows, got {len(lossless_rows)}"
     assert len(decode_rows) >= 9, f"expected >=9 decode rows, got {len(decode_rows)}"
-    assert m5_vs_m6_speedup is not None and m5_vs_m6_bdrate is not None
+    assert m5_vs_m4_speedup is not None and m5_vs_m6_speedup is not None and m5_vs_m6_bdrate is not None
 
     return {
         "lossy": lossy_rows,
         "lossless": lossless_rows,
         "decode": decode_rows,
+        "m5_vs_m4_speedup": m5_vs_m4_speedup,
         "m5_vs_m6_speedup": m5_vs_m6_speedup,
         "m5_vs_m6_bdrate": m5_vs_m6_bdrate,
     }
@@ -342,7 +348,7 @@ def render_encode(theme: str, data: dict) -> str:
     callout = (
         f"Cross-method highlight: zenwebp m5 beats libwebp 1.6.0 m6 quality "
         f"({data['m5_vs_m6_bdrate']} Mean5 BD-rate) at {data['m5_vs_m6_speedup']:.2f}× speed "
-        f"— and runs 1.17× faster than libwebp m4."
+        f"— and runs {data['m5_vs_m4_speedup']:.2f}× faster than libwebp m4."
     )
     out.append(f'<text x="470" y="{cy + 18}" text-anchor="middle" class="callout">{escape(callout)}</text>')
 

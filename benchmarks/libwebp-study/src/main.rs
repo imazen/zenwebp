@@ -1144,7 +1144,7 @@ fn main() {
     if part == "all" || part == "quality" {
         run_quality_part(&imgs);
     }
-    if part == "all" || part == "speed" {
+    if part == "all" || part == "speed" || part == "lossy" {
         run_speed_parts(&imgs);
     }
     if part == "all" || part == "speed" || part == "lossless" {

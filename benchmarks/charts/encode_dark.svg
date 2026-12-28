@@ -34,29 +34,29 @@
 <line x1="314.7" y1="114" x2="314.7" y2="348" stroke="#21262d" stroke-width="1"/>
 <text x="314.7" y="362" text-anchor="middle" class="tick">1.5×</text>
 <text x="114" y="134.7" text-anchor="end" class="lbl">m0</text>
-<rect x="122.0" y="121.7" width="141.3" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="122.0" y="121.7" width="147.8" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="342.0" y="121.7" width="110.0" height="18" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="397.0" y="134.2" text-anchor="middle" class="win">1.10×  ·  -3.29%</text>
+<text x="397.0" y="134.2" text-anchor="middle" class="win">1.15×  ·  -3.29%</text>
 <text x="114" y="168.1" text-anchor="end" class="lbl">m1</text>
-<rect x="122.0" y="155.1" width="146.5" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="122.0" y="155.1" width="152.9" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="342.0" y="155.1" width="110.0" height="18" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="397.0" y="167.6" text-anchor="middle" class="win">1.14×  ·  -4.86%</text>
+<text x="397.0" y="167.6" text-anchor="middle" class="win">1.19×  ·  -4.86%</text>
 <text x="114" y="201.6" text-anchor="end" class="lbl">m2</text>
-<rect x="122.0" y="188.6" width="182.4" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="122.0" y="188.6" width="188.9" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="342.0" y="188.6" width="110.0" height="18" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="397.0" y="201.1" text-anchor="middle" class="win">1.42×  ·  -1.65%</text>
+<text x="397.0" y="201.1" text-anchor="middle" class="win">1.47×  ·  -1.65%</text>
 <text x="114" y="235.0" text-anchor="end" class="lbl">m3</text>
-<rect x="122.0" y="222.0" width="183.7" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="122.0" y="222.0" width="188.9" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="342.0" y="222.0" width="110.0" height="18" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="397.0" y="234.5" text-anchor="middle" class="win">1.43×  ·  -2.38%</text>
+<text x="397.0" y="234.5" text-anchor="middle" class="win">1.47×  ·  -2.38%</text>
 <text x="114" y="268.4" text-anchor="end" class="lbl-bold">m4 (default)</text>
-<rect x="122.0" y="255.4" width="170.9" height="18" rx="3" fill="#2dd4bf" opacity="1.0"/>
+<rect x="122.0" y="255.4" width="177.3" height="18" rx="3" fill="#2dd4bf" opacity="1.0"/>
 <rect x="342.0" y="255.4" width="110.0" height="18" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="397.0" y="267.9" text-anchor="middle" class="win">1.33×  ·  -3.57%</text>
+<text x="397.0" y="267.9" text-anchor="middle" class="win">1.38×  ·  -3.57%</text>
 <text x="114" y="301.9" text-anchor="end" class="lbl">m5</text>
-<rect x="122.0" y="288.9" width="168.3" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="122.0" y="288.9" width="172.2" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="342.0" y="288.9" width="110.0" height="18" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="397.0" y="301.4" text-anchor="middle" class="win">1.31×  ·  -4.43%</text>
+<text x="397.0" y="301.4" text-anchor="middle" class="win">1.34×  ·  -4.43%</text>
 <text x="114" y="335.3" text-anchor="end" class="lbl">m6</text>
 <rect x="122.0" y="322.3" width="155.5" height="18" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="342.0" y="322.3" width="110.0" height="18" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
@@ -77,38 +77,38 @@
 <line x1="802.0" y1="114" x2="802.0" y2="348" stroke="#21262d" stroke-width="1"/>
 <text x="802.0" y="362" text-anchor="middle" class="tick">2.5×</text>
 <text x="558" y="132.6" text-anchor="end" class="lbl">m0 q75</text>
-<rect x="566.0" y="120.6" width="110.4" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="566.0" y="120.6" width="109.5" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="810.0" y="120.6" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="860.0" y="132.1" text-anchor="middle" class="win">1.17×  ·  -4.86%</text>
+<text x="860.0" y="132.1" text-anchor="middle" class="win">1.16×  ·  -4.86%</text>
 <text x="558" y="161.9" text-anchor="end" class="lbl">m1 q75</text>
 <rect x="566.0" y="149.9" width="122.7" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="810.0" y="149.9" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
 <text x="860.0" y="161.4" text-anchor="middle" class="win">1.30×  ·  -0.01%</text>
 <text x="558" y="191.1" text-anchor="end" class="lbl">m2 q75</text>
-<rect x="566.0" y="179.1" width="125.6" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="566.0" y="179.1" width="126.5" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="810.0" y="179.1" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="860.0" y="190.6" text-anchor="middle" class="win">1.33×  ·  -0.02%</text>
+<text x="860.0" y="190.6" text-anchor="middle" class="win">1.34×  ·  -0.02%</text>
 <text x="558" y="220.4" text-anchor="end" class="lbl">m3 q75</text>
-<rect x="566.0" y="208.4" width="129.3" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="566.0" y="208.4" width="128.4" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="810.0" y="208.4" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="860.0" y="219.9" text-anchor="middle" class="win">1.37×  ·  -0.05%</text>
+<text x="860.0" y="219.9" text-anchor="middle" class="win">1.36×  ·  -0.05%</text>
 <text x="558" y="249.6" text-anchor="end" class="lbl-bold">m4 (def)</text>
 <rect x="566.0" y="237.6" width="131.2" height="16" rx="3" fill="#2dd4bf" opacity="1.0"/>
 <rect x="810.0" y="237.6" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
 <text x="860.0" y="249.1" text-anchor="middle" class="win">1.39×  ·  -0.04%</text>
 <text x="558" y="278.9" text-anchor="end" class="lbl">m5 q75</text>
-<rect x="566.0" y="266.9" width="175.6" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="566.0" y="266.9" width="174.6" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="810.0" y="266.9" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="860.0" y="278.4" text-anchor="middle" class="win">1.86×  ·  -0.05%</text>
+<text x="860.0" y="278.4" text-anchor="middle" class="win">1.85×  ·  -0.05%</text>
 <text x="558" y="308.1" text-anchor="end" class="lbl">m6 q75</text>
 <rect x="566.0" y="296.1" width="169.0" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="810.0" y="296.1" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
 <text x="860.0" y="307.6" text-anchor="middle" class="win">1.79×  ·  -0.19%</text>
 <text x="558" y="337.4" text-anchor="end" class="lbl">m6 q100</text>
-<rect x="566.0" y="325.4" width="209.6" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
+<rect x="566.0" y="325.4" width="205.8" height="16" rx="3" fill="#2dd4bf" opacity="0.88"/>
 <rect x="810.0" y="325.4" width="100.0" height="16" rx="4" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="860.0" y="336.9" text-anchor="middle" class="win">2.22×  ·  +0.03%</text>
+<text x="860.0" y="336.9" text-anchor="middle" class="win">2.18×  ·  +0.03%</text>
 <rect x="20" y="386" width="900" height="28" rx="6" fill="#0b2924" stroke="#115e59" stroke-width="1"/>
-<text x="470" y="404" text-anchor="middle" class="callout">Cross-method highlight: zenwebp m5 beats libwebp 1.6.0 m6 quality (-1.73% Mean5 BD-rate) at 2.35× speed — and runs 1.17× faster than libwebp m4.</text>
+<text x="470" y="404" text-anchor="middle" class="callout">Cross-method highlight: zenwebp m5 beats libwebp 1.6.0 m6 quality (-1.73% Mean5 BD-rate) at 2.37× speed — and runs 1.22× faster than libwebp m4.</text>
 <text x="20" y="432" class="foot">Source: benchmarks/vs_libwebp_2026-12-27.md · CMake Release libwebp v1.6.0 (4fa2191) · Reproduce: ./benchmarks/libwebp-study/run.sh</text>
 </svg>

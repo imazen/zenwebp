@@ -89,10 +89,10 @@ contracts, and streamlines internal features and CI test binaries.
 
 - **VP8 lossy encoder overhaul across all methods `m0`–`m6`:** Every lossy mode
   `m0`–`m6` now beats official `libwebp 1.6.0` (`v1.6.0` `4fa2191`) by
-  **1.10×–1.43×** (`75/75` faster on every mode) and unreleased `libwebp` `main`
-  (`7dbad401`) by **1.08×–1.42×** (up from `0.53×` at `m0`, `0.81×` at `m1`,
-  `0.97×` at `m2`, and `1.02×–1.09×` at `m3`–`m6`), with **-1.65% to -4.86%
-  Mean5 perceptual BD-rate** on the 75-image study:
+  **1.15×–1.47×** (`75/75` faster on every mode on x86_64 AVX2+FMA) and
+  unreleased `libwebp` `main` (`7dbad401`) by **1.08×–1.42×** (up from `0.53×`
+  at `m0`, `0.81×` at `m1`, `0.97×` at `m2`, and `1.02×–1.09×` at `m3`–`m6`),
+  with **-1.65% to -4.86% Mean5 perceptual BD-rate** on the 75-image study:
   - **AVX2 analysis pass (`src/encoder/analysis/`):** 2-block-at-once
     `ftransform2_bins_v3`, zero-word fast path + 2-way interleaved histogram
     accumulation, AVX2 `histogram_from_two_distributions_v3`, and token-hoisted
@@ -107,15 +107,44 @@ contracts, and streamlines internal features and CI test binaries.
   - **Mode selection & reconstruction (`src/encoder/vp8/`):** Carried
     `I4WinnerCarry` out of `pick_intra4_sse` (skipping duplicate transform and
     prediction), hoisted AVX2 tokens across 16-block I16 / 8-block chroma
-    reconstruction and SSE mode loops, added precomputed `nz_mask`, gated
-    unused `LevelCosts`/mid-row refreshes at `m0`–`m2`, and skipped unused
-    per-MB PSNR SSE when `target_psnr == 0`.
+    reconstruction and SSE mode loops, upgraded SSE4×4/16×16 and fused
+    `quantize_dequantize_luma16_ac` to true 256-bit AVX2, added precomputed
+    `nz_mask`, gated unused `LevelCosts`/mid-row refreshes at `m0`–`m2`, and
+    skipped unused per-MB PSNR SSE when `target_psnr == 0`.
   - **Quality fixes (`m0`–`m3`):** Gated `store_max_edge_active()` to
     `method >= 3` (fixing pre-quant `SSE(src, pred)` loop-filter over-bumping
     at `m0`–`m2`), disabled mismatched inter-MB chroma DC diffusion at `m2`,
     extended `use_perceptual_dc_quant()` to `m0`–`m6` and
     `use_clean_loop_filter()` to `m2`–`m6`, and switched `m0` from full-RD
     `pick_best_uv` to `pick_uv_sse` + `FastMBAnalyze` + `fast_probe`.
+- **Cross-platform SIMD parity across ARM64 NEON, WebAssembly SIMD128 + relaxed-SIMD, and opt-in x86_64 AVX-512:**
+  - **ARM64 NEON:** Added hoisted NEON macroblock decode (`process_mb_row_neon`),
+    2-block parallel `idct_add_residue_i16_two_neon`, paired-row NEON
+    `yuv_exact` direct RGB/RGBA/BGR/BGRA/ARGB output, fused NEON loop-filter
+    transposes with stride bounds-check hoisting (`assert!(stride <= MAX_STRIDE)`),
+    native NEON VP8L inverse transforms (`add_green`, `transform_color`,
+    predictors), NEON `ftransform2`/analysis/quantize/mode-selection/SSE
+    kernels, and `I4WinnerCarry` on `aarch64`. On the full 75-image study on
+    Apple M6, `zenwebp` now beats `libwebp 1.6.0` across **every mode** (lossy
+    `1.03×–1.43×`, VP8/VP8+ALPH decode `1.04×` / `316–327 MP/s`, VP8L decode
+    `1.25×–1.26×`, VP8L encode `1.25×–2.13×`), 100% byte-identical to x86_64.
+  - **WebAssembly (`wasm32-wasip1`, SIMD128 + `Wasm128RelaxedToken`):**
+    Enabled 56-bit VP8 bit reader on `wasm32`, replaced scalar lane-by-lane
+    loads/stores with single-instruction `v128_load`/`v128_store`, added native
+    WASM128 kernels across VP8 decode/encode (`yuv_exact`, `process_mb_row`,
+    `ftransform2`, `idct4x4_i16`, `rgb_to_y`, `quantize_dequantize_luma16_ac`,
+    analysis, masking, mode selection) and VP8L transforms, plus bit-exact
+    `relaxed-simd` (`i8x16_relaxed_swizzle` / `i8x16_relaxed_laneselect`)
+    dispatch — accelerating lossy encode by `1.47×–2.44×` (x86_64) /
+    `1.32×–1.99×` (ARM64), VP8 decode by `2.02×–2.26×`, and VP8L decode by
+    `1.45×` (`+5.2%` from relaxed-SIMD on x86_64), 100% byte-identical across
+    all three tiers.
+  - **x86_64 AVX-512 (opt-in `--features avx512`, `X64V4Token`):** Added
+    512-bit kernels for 32-px `rgb_to_y`, 2-block `quantize_dequantize_luma16_ac`,
+    16-px `VP8+ALPH` alpha merge, 16-px VP8L transforms (`add_green`,
+    `transform_color`, `predict_sub_row`, `collect_color_{red,blue}`), and
+    16-lane/64-bin VP8L entropy & histogram clustering (`VP8 m0` `1.17×`,
+    `VP8L m5` `1.87×`, `VP8L m6 q100` `2.23×` / `2.40×` geomean).
 - **Cached `#[attune]` SIMD RMW alpha dispatch (`apply_alpha_to_strided_output`):**
   Added safe runtime-dispatched AVX2 (8 px/iter), SSE2 (4 px/iter), NEON
   (`vld4q_u8`/`vst4q_u8`, 16 px/iter), WASM SIMD128 (4 px/iter), and scalar

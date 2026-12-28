@@ -17,7 +17,8 @@ lossless files**
 ([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-27.md)).
 It supports lossy (VP8) and lossless (VP8L) encode and decode, alpha, animation,
 and ICC/EXIF/XMP metadata with no C dependencies, `no_std` + `alloc` support,
-and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
+and runtime SIMD on x86 (SSE2/SSE4.1/AVX2 and opt-in AVX-512), ARM64 (NEON),
+and WASM (SIMD128 + relaxed-SIMD).
 
 ## Quick start
 
