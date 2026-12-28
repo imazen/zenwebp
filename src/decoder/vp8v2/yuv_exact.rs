@@ -36,6 +36,7 @@ pub(crate) enum OutputFormat {
     Rgba,
     Bgr,
     Bgra,
+    #[cfg_attr(not(test), allow(dead_code))]
     Argb,
 }
 
@@ -143,6 +144,22 @@ pub(crate) fn yuv420_to_slice_exact(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = archmage::X64V3Token::summon() {
         x86_impl::yuv420_to_slice_v3(
+            token, ybuf, ubuf, vbuf, width, height, y_stride, uv_stride, output, dst_stride, format,
+        );
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = archmage::NeonToken::summon() {
+        neon_impl::yuv420_to_slice_neon(
+            token, ybuf, ubuf, vbuf, width, height, y_stride, uv_stride, output, dst_stride, format,
+        );
+        return;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if let Some(token) = archmage::Wasm128Token::summon() {
+        wasm_impl::yuv420_to_slice_wasm128(
             token, ybuf, ubuf, vbuf, width, height, y_stride, uv_stride, output, dst_stride, format,
         );
         return;
@@ -310,6 +327,56 @@ pub(crate) fn convert_cache_rows_substrip(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = archmage::X64V3Token::summon() {
         x86_impl::convert_cache_rows_substrip_v3(
+            token,
+            cache_y,
+            cache_u,
+            cache_v,
+            cache_y_stride,
+            cache_uv_stride,
+            extra_y_rows,
+            mby,
+            mbheight,
+            width,
+            height,
+            sub_start,
+            sub_count,
+            dst,
+            dst_stride,
+            format,
+            prev_last_u_row,
+            prev_last_v_row,
+        );
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    if let Some(token) = archmage::NeonToken::summon() {
+        neon_impl::convert_cache_rows_substrip_neon(
+            token,
+            cache_y,
+            cache_u,
+            cache_v,
+            cache_y_stride,
+            cache_uv_stride,
+            extra_y_rows,
+            mby,
+            mbheight,
+            width,
+            height,
+            sub_start,
+            sub_count,
+            dst,
+            dst_stride,
+            format,
+            prev_last_u_row,
+            prev_last_v_row,
+        );
+        return;
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if let Some(token) = archmage::Wasm128Token::summon() {
+        wasm_impl::convert_cache_rows_substrip_wasm128(
             token,
             cache_y,
             cache_u,
@@ -1752,8 +1819,766 @@ mod neon_impl {
     use archmage::intrinsics::aarch64 as simd_mem;
     use archmage::prelude::*;
 
-    use super::write_pixel;
-    use crate::decoder::yuv::get_fancy_chroma_value;
+    use super::{OutputFormat, write_pixel};
+    use crate::decoder::yuv::{get_fancy_chroma_value, yuv_to_b, yuv_to_g, yuv_to_r};
+
+    const FMT_RGB: u8 = 0;
+    const FMT_RGBA: u8 = 1;
+    const FMT_BGR: u8 = 2;
+    const FMT_BGRA: u8 = 3;
+    const FMT_ARGB: u8 = 4;
+
+    #[inline(always)]
+    const fn fmt_bpp(fmt: u8) -> usize {
+        if fmt == FMT_RGB || fmt == FMT_BGR {
+            3
+        } else {
+            4
+        }
+    }
+
+    #[inline(always)]
+    fn write_pixel_fmt<const FMT: u8>(dst: &mut [u8], y: u8, u: u8, v: u8) {
+        let r = yuv_to_r(y, v);
+        let g = yuv_to_g(y, u, v);
+        let b = yuv_to_b(y, u);
+        match FMT {
+            FMT_RGB => {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+            }
+            FMT_RGBA => {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = 255;
+            }
+            FMT_BGR => {
+                dst[0] = b;
+                dst[1] = g;
+                dst[2] = r;
+            }
+            FMT_BGRA => {
+                dst[0] = b;
+                dst[1] = g;
+                dst[2] = r;
+                dst[3] = 255;
+            }
+            FMT_ARGB => {
+                dst[0] = 255;
+                dst[1] = r;
+                dst[2] = g;
+                dst[3] = b;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn fill_1uv_row_fmt<const FMT: u8>(dst: &mut [u8], y_row: &[u8], u_row: &[u8], v_row: &[u8]) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_row.len();
+        if width == 0 {
+            return;
+        }
+        write_pixel_fmt::<FMT>(&mut dst[..bpp], y_row[0], u_row[0], v_row[0]);
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        while yx + 1 < width && cx + 1 < u_row.len() {
+            let u0 = get_fancy_chroma_value(u_row[cx], u_row[cx + 1], u_row[cx], u_row[cx + 1]);
+            let v0 = get_fancy_chroma_value(v_row[cx], v_row[cx + 1], v_row[cx], v_row[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst[yx * bpp..(yx + 1) * bpp], y_row[yx], u0, v0);
+            let u1 = get_fancy_chroma_value(u_row[cx + 1], u_row[cx], u_row[cx + 1], u_row[cx]);
+            let v1 = get_fancy_chroma_value(v_row[cx + 1], v_row[cx], v_row[cx + 1], v_row[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst[(yx + 1) * bpp..(yx + 2) * bpp],
+                y_row[yx + 1],
+                u1,
+                v1,
+            );
+            yx += 2;
+            cx += 1;
+        }
+        if yx < width {
+            let lc = u_row.len() - 1;
+            write_pixel_fmt::<FMT>(
+                &mut dst[yx * bpp..(yx + 1) * bpp],
+                y_row[yx],
+                u_row[lc],
+                v_row[lc],
+            );
+        }
+    }
+
+    /// Paired-row 16-chroma → 32×2 luma-aligned upsampling in 128-bit NEON:
+    /// computes shared `(s, t, k, m1, m2)` once for both rows (`top` and `bot`).
+    /// Returns `(top_lo16, top_hi16, bot_lo16, bot_hi16)`.
+    #[attune(neon, inline(hint))]
+    fn upsample_32_pair_neon(
+        _token: NeonToken,
+        a: uint8x16_t,
+        b: uint8x16_t,
+        c: uint8x16_t,
+        d: uint8x16_t,
+    ) -> (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) {
+        let one = vdupq_n_u8(1);
+        let s = vrhaddq_u8(a, d);
+        let t = vrhaddq_u8(b, c);
+        let st = veorq_u8(s, t);
+        let ad = veorq_u8(a, d);
+        let bc = veorq_u8(b, c);
+
+        let k = vsubq_u8(
+            vrhaddq_u8(s, t),
+            vandq_u8(vorrq_u8(vorrq_u8(ad, bc), st), one),
+        );
+
+        let m1 = vsubq_u8(
+            vrhaddq_u8(k, t),
+            vandq_u8(vorrq_u8(vandq_u8(bc, st), veorq_u8(k, t)), one),
+        );
+        let m2 = vsubq_u8(
+            vrhaddq_u8(k, s),
+            vandq_u8(vorrq_u8(vandq_u8(ad, st), veorq_u8(k, s)), one),
+        );
+
+        let top_d1 = vrhaddq_u8(a, m1);
+        let top_d2 = vrhaddq_u8(b, m2);
+        let bot_d1 = vrhaddq_u8(c, m2);
+        let bot_d2 = vrhaddq_u8(d, m1);
+
+        (
+            vzip1q_u8(top_d1, top_d2),
+            vzip2q_u8(top_d1, top_d2),
+            vzip1q_u8(bot_d1, bot_d2),
+            vzip2q_u8(bot_d1, bot_d2),
+        )
+    }
+
+    #[attune(neon, inline(hint))]
+    fn convert_and_store_16_fmt_neon<const FMT: u8>(
+        token: NeonToken,
+        y_vals: uint8x16_t,
+        u_vals: uint8x16_t,
+        v_vals: uint8x16_t,
+        out: &mut [u8],
+    ) {
+        let (r, g, b) = yuv_to_rgb_16_neon(token, y_vals, u_vals, v_vals);
+        match FMT {
+            FMT_RGB => {
+                simd_mem::vst3q_u8(
+                    <&mut [u8; 48]>::try_from(&mut out[..48]).unwrap(),
+                    uint8x16x3_t(r, g, b),
+                );
+            }
+            FMT_BGR => {
+                simd_mem::vst3q_u8(
+                    <&mut [u8; 48]>::try_from(&mut out[..48]).unwrap(),
+                    uint8x16x3_t(b, g, r),
+                );
+            }
+            FMT_RGBA => {
+                let a = vdupq_n_u8(0xFF);
+                simd_mem::vst4q_u8(
+                    <&mut [u8; 64]>::try_from(&mut out[..64]).unwrap(),
+                    uint8x16x4_t(r, g, b, a),
+                );
+            }
+            FMT_BGRA => {
+                let a = vdupq_n_u8(0xFF);
+                simd_mem::vst4q_u8(
+                    <&mut [u8; 64]>::try_from(&mut out[..64]).unwrap(),
+                    uint8x16x4_t(b, g, r, a),
+                );
+            }
+            FMT_ARGB => {
+                let a = vdupq_n_u8(0xFF);
+                simd_mem::vst4q_u8(
+                    <&mut [u8; 64]>::try_from(&mut out[..64]).unwrap(),
+                    uint8x16x4_t(a, r, g, b),
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[attune(neon, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_2uv_pair_neon<const FMT: u8>(
+        token: NeonToken,
+        dst_top: &mut [u8],
+        dst_bot: &mut [u8],
+        y_top: &[u8],
+        y_bot: &[u8],
+        u_top: &[u8],
+        u_bot: &[u8],
+        v_top: &[u8],
+        v_bot: &[u8],
+    ) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_top.len();
+        let chroma_width = u_top.len();
+        if width == 0 {
+            return;
+        }
+
+        {
+            let ut = get_fancy_chroma_value(u_top[0], u_top[0], u_bot[0], u_bot[0]);
+            let vt = get_fancy_chroma_value(v_top[0], v_top[0], v_bot[0], v_bot[0]);
+            write_pixel_fmt::<FMT>(&mut dst_top[..bpp], y_top[0], ut, vt);
+
+            let ub = get_fancy_chroma_value(u_bot[0], u_bot[0], u_top[0], u_top[0]);
+            let vb = get_fancy_chroma_value(v_bot[0], v_bot[0], v_top[0], v_top[0]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[..bpp], y_bot[0], ub, vb);
+        }
+
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        let mut off = bpp;
+        let step16 = 16 * bpp;
+        let step32 = 32 * bpp;
+
+        // 32 Y pixels × 2 rows = 64 output pixels per NEON iteration
+        while yx + 32 <= width && cx + 17 <= chroma_width {
+            let ut = <&[u8; 17]>::try_from(&u_top[cx..cx + 17]).unwrap();
+            let ub = <&[u8; 17]>::try_from(&u_bot[cx..cx + 17]).unwrap();
+            let vt = <&[u8; 17]>::try_from(&v_top[cx..cx + 17]).unwrap();
+            let vb = <&[u8; 17]>::try_from(&v_bot[cx..cx + 17]).unwrap();
+
+            let (ut0, ut1, ub0, ub1) = upsample_32_pair_neon(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&ut[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&ut[1..17]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&ub[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&ub[1..17]).unwrap()),
+            );
+            let (vt0, vt1, vb0, vb1) = upsample_32_pair_neon(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vt[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vt[1..17]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vb[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vb[1..17]).unwrap()),
+            );
+
+            let yt = <&[u8; 32]>::try_from(&y_top[yx..yx + 32]).unwrap();
+            let yb = <&[u8; 32]>::try_from(&y_bot[yx..yx + 32]).unwrap();
+
+            let (dt0, dt1) = dst_top[off..off + step32].split_at_mut(step16);
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&yt[0..16]).unwrap()),
+                ut0,
+                vt0,
+                dt0,
+            );
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&yt[16..32]).unwrap()),
+                ut1,
+                vt1,
+                dt1,
+            );
+
+            let (db0, db1) = dst_bot[off..off + step32].split_at_mut(step16);
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&yb[0..16]).unwrap()),
+                ub0,
+                vb0,
+                db0,
+            );
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&yb[16..32]).unwrap()),
+                ub1,
+                vb1,
+                db1,
+            );
+
+            yx += 32;
+            cx += 16;
+            off += step32;
+        }
+
+        // 16 Y pixels × 2 rows tail
+        if yx + 16 <= width && cx + 9 <= chroma_width {
+            let ut = <&[u8; 9]>::try_from(&u_top[cx..cx + 9]).unwrap();
+            let ub = <&[u8; 9]>::try_from(&u_bot[cx..cx + 9]).unwrap();
+            let vt = <&[u8; 9]>::try_from(&v_top[cx..cx + 9]).unwrap();
+            let vb = <&[u8; 9]>::try_from(&v_bot[cx..cx + 9]).unwrap();
+
+            let ua = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&ut[0..8]).unwrap());
+            let ub_r = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&ut[1..9]).unwrap());
+            let uc = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&ub[0..8]).unwrap());
+            let ud = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&ub[1..9]).unwrap());
+            let va = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vt[0..8]).unwrap());
+            let vb_r = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vt[1..9]).unwrap());
+            let vc = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vb[0..8]).unwrap());
+            let vd = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vb[1..9]).unwrap());
+
+            let ut_up = upsample_16pixels_neon(token, ua, ub_r, uc, ud);
+            let vt_up = upsample_16pixels_neon(token, va, vb_r, vc, vd);
+            let ub_up = upsample_16pixels_neon(token, uc, ud, ua, ub_r);
+            let vb_up = upsample_16pixels_neon(token, vc, vd, va, vb_r);
+
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&y_top[yx..yx + 16]).unwrap()),
+                ut_up,
+                vt_up,
+                &mut dst_top[off..off + step16],
+            );
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&y_bot[yx..yx + 16]).unwrap()),
+                ub_up,
+                vb_up,
+                &mut dst_bot[off..off + step16],
+            );
+
+            yx += 16;
+            cx += 8;
+            off += step16;
+        }
+
+        // Scalar remainder
+        while yx + 1 < width && cx + 1 < chroma_width {
+            let ut0 = get_fancy_chroma_value(u_top[cx], u_top[cx + 1], u_bot[cx], u_bot[cx + 1]);
+            let vt0 = get_fancy_chroma_value(v_top[cx], v_top[cx + 1], v_bot[cx], v_bot[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst_top[off..off + bpp], y_top[yx], ut0, vt0);
+            let ut1 = get_fancy_chroma_value(u_top[cx + 1], u_top[cx], u_bot[cx + 1], u_bot[cx]);
+            let vt1 = get_fancy_chroma_value(v_top[cx + 1], v_top[cx], v_bot[cx + 1], v_bot[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst_top[off + bpp..off + 2 * bpp],
+                y_top[yx + 1],
+                ut1,
+                vt1,
+            );
+
+            let ub0 = get_fancy_chroma_value(u_bot[cx], u_bot[cx + 1], u_top[cx], u_top[cx + 1]);
+            let vb0 = get_fancy_chroma_value(v_bot[cx], v_bot[cx + 1], v_top[cx], v_top[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[off..off + bpp], y_bot[yx], ub0, vb0);
+            let ub1 = get_fancy_chroma_value(u_bot[cx + 1], u_bot[cx], u_top[cx + 1], u_top[cx]);
+            let vb1 = get_fancy_chroma_value(v_bot[cx + 1], v_bot[cx], v_top[cx + 1], v_top[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst_bot[off + bpp..off + 2 * bpp],
+                y_bot[yx + 1],
+                ub1,
+                vb1,
+            );
+
+            yx += 2;
+            cx += 1;
+            off += 2 * bpp;
+        }
+
+        if yx < width {
+            let lc = chroma_width - 1;
+            let ut = get_fancy_chroma_value(u_top[lc], u_top[lc], u_bot[lc], u_bot[lc]);
+            let vt = get_fancy_chroma_value(v_top[lc], v_top[lc], v_bot[lc], v_bot[lc]);
+            write_pixel_fmt::<FMT>(&mut dst_top[off..off + bpp], y_top[yx], ut, vt);
+
+            let ub = get_fancy_chroma_value(u_bot[lc], u_bot[lc], u_top[lc], u_top[lc]);
+            let vb = get_fancy_chroma_value(v_bot[lc], v_bot[lc], v_top[lc], v_top[lc]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[off..off + bpp], y_bot[yx], ub, vb);
+        }
+    }
+
+    #[attune(neon, inline(hint))]
+    fn fill_2uv_single_neon<const FMT: u8>(
+        token: NeonToken,
+        dst: &mut [u8],
+        y_row: &[u8],
+        u_near: &[u8],
+        u_far: &[u8],
+        v_near: &[u8],
+        v_far: &[u8],
+    ) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_row.len();
+        let chroma_width = u_near.len();
+        if width == 0 {
+            return;
+        }
+        {
+            let u = get_fancy_chroma_value(u_near[0], u_near[0], u_far[0], u_far[0]);
+            let v = get_fancy_chroma_value(v_near[0], v_near[0], v_far[0], v_far[0]);
+            write_pixel_fmt::<FMT>(&mut dst[..bpp], y_row[0], u, v);
+        }
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        let mut off = bpp;
+        let step16 = 16 * bpp;
+        let step32 = 32 * bpp;
+
+        while yx + 32 <= width && cx + 17 <= chroma_width {
+            let un = <&[u8; 17]>::try_from(&u_near[cx..cx + 17]).unwrap();
+            let uf = <&[u8; 17]>::try_from(&u_far[cx..cx + 17]).unwrap();
+            let vn = <&[u8; 17]>::try_from(&v_near[cx..cx + 17]).unwrap();
+            let vf = <&[u8; 17]>::try_from(&v_far[cx..cx + 17]).unwrap();
+
+            let (u0, u1, _, _) = upsample_32_pair_neon(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&un[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&un[1..17]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&uf[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&uf[1..17]).unwrap()),
+            );
+            let (v0, v1, _, _) = upsample_32_pair_neon(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vn[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vn[1..17]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vf[0..16]).unwrap()),
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&vf[1..17]).unwrap()),
+            );
+            let ya = <&[u8; 32]>::try_from(&y_row[yx..yx + 32]).unwrap();
+            let (d0, d1) = dst[off..off + step32].split_at_mut(step16);
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&ya[0..16]).unwrap()),
+                u0,
+                v0,
+                d0,
+            );
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&ya[16..32]).unwrap()),
+                u1,
+                v1,
+                d1,
+            );
+            yx += 32;
+            cx += 16;
+            off += step32;
+        }
+
+        if yx + 16 <= width && cx + 9 <= chroma_width {
+            let un = <&[u8; 9]>::try_from(&u_near[cx..cx + 9]).unwrap();
+            let uf = <&[u8; 9]>::try_from(&u_far[cx..cx + 9]).unwrap();
+            let vn = <&[u8; 9]>::try_from(&v_near[cx..cx + 9]).unwrap();
+            let vf = <&[u8; 9]>::try_from(&v_far[cx..cx + 9]).unwrap();
+            let u_up = upsample_16pixels_neon(
+                token,
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&un[0..8]).unwrap()),
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&un[1..9]).unwrap()),
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&uf[0..8]).unwrap()),
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&uf[1..9]).unwrap()),
+            );
+            let v_up = upsample_16pixels_neon(
+                token,
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vn[0..8]).unwrap()),
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vn[1..9]).unwrap()),
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vf[0..8]).unwrap()),
+                simd_mem::vld1_u8(<&[u8; 8]>::try_from(&vf[1..9]).unwrap()),
+            );
+            convert_and_store_16_fmt_neon::<FMT>(
+                token,
+                simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&y_row[yx..yx + 16]).unwrap()),
+                u_up,
+                v_up,
+                &mut dst[off..off + step16],
+            );
+            yx += 16;
+            cx += 8;
+            off += step16;
+        }
+
+        while yx + 1 < width && cx + 1 < chroma_width {
+            let u0 = get_fancy_chroma_value(u_near[cx], u_near[cx + 1], u_far[cx], u_far[cx + 1]);
+            let v0 = get_fancy_chroma_value(v_near[cx], v_near[cx + 1], v_far[cx], v_far[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst[off..off + bpp], y_row[yx], u0, v0);
+            let u1 = get_fancy_chroma_value(u_near[cx + 1], u_near[cx], u_far[cx + 1], u_far[cx]);
+            let v1 = get_fancy_chroma_value(v_near[cx + 1], v_near[cx], v_far[cx + 1], v_far[cx]);
+            write_pixel_fmt::<FMT>(&mut dst[off + bpp..off + 2 * bpp], y_row[yx + 1], u1, v1);
+            yx += 2;
+            cx += 1;
+            off += 2 * bpp;
+        }
+
+        if yx < width {
+            let lc = chroma_width - 1;
+            let u = get_fancy_chroma_value(u_near[lc], u_near[lc], u_far[lc], u_far[lc]);
+            let v = get_fancy_chroma_value(v_near[lc], v_near[lc], v_far[lc], v_far[lc]);
+            write_pixel_fmt::<FMT>(&mut dst[off..off + bpp], y_row[yx], u, v);
+        }
+    }
+
+    #[attune(neon, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn convert_cache_rows_substrip_fmt_neon<const FMT: u8>(
+        token: NeonToken,
+        cache_y: &[u8],
+        cache_u: &[u8],
+        cache_v: &[u8],
+        cache_y_stride: usize,
+        cache_uv_stride: usize,
+        extra_y_rows: usize,
+        mby: usize,
+        mbheight: usize,
+        width: usize,
+        height: usize,
+        sub_start: usize,
+        sub_count: usize,
+        dst: &mut [u8],
+        dst_stride: usize,
+        prev_last_u_row: &[u8],
+        prev_last_v_row: &[u8],
+    ) {
+        let row_bytes = width * fmt_bpp(FMT);
+        let extra_uv_rows = extra_y_rows / 2;
+        let is_first_row = mby == 0;
+        let (src_y_start, dst_img_y_row, num_y_rows) =
+            super::strip_row_range(mby, mbheight, extra_y_rows, height);
+        debug_assert!(sub_start + sub_count <= num_y_rows);
+
+        let chroma_width = (width + 1) / 2;
+        let first_cache_img_uv = if is_first_row {
+            0isize - extra_uv_rows as isize
+        } else {
+            (mby * 8 - extra_uv_rows) as isize
+        };
+
+        let mut k = 0usize;
+        while k < sub_count {
+            let i = sub_start + k;
+            let cache_y_row = src_y_start + i;
+            let img_y_row = dst_img_y_row + i;
+            let img_uv_row = (img_y_row / 2) as isize;
+            let cache_uv_row = (img_uv_row - first_cache_img_uv) as usize;
+
+            let use_1uv = img_y_row == 0 || (img_y_row == height - 1 && height % 2 == 0);
+            if use_1uv {
+                let y_start = cache_y_row * cache_y_stride;
+                let uv_start = cache_uv_row * cache_uv_stride;
+                let rgb_offset = k * dst_stride;
+                fill_1uv_row_fmt::<FMT>(
+                    &mut dst[rgb_offset..rgb_offset + row_bytes],
+                    &cache_y[y_start..y_start + width],
+                    &cache_u[uv_start..uv_start + chroma_width],
+                    &cache_v[uv_start..uv_start + chroma_width],
+                );
+                k += 1;
+            } else if img_y_row % 2 == 1 {
+                let near_start = cache_uv_row * cache_uv_stride;
+                let far_start = (cache_uv_row + 1) * cache_uv_stride;
+                let u_top = &cache_u[near_start..near_start + chroma_width];
+                let u_bot = &cache_u[far_start..far_start + chroma_width];
+                let v_top = &cache_v[near_start..near_start + chroma_width];
+                let v_bot = &cache_v[far_start..far_start + chroma_width];
+
+                if k + 1 < sub_count {
+                    let y0_start = cache_y_row * cache_y_stride;
+                    let y1_start = (cache_y_row + 1) * cache_y_stride;
+                    let rgb0_off = k * dst_stride;
+                    let pair_out = &mut dst[rgb0_off..rgb0_off + dst_stride + row_bytes];
+                    let (r0_full, r1_full) = pair_out.split_at_mut(dst_stride);
+                    fill_2uv_pair_neon::<FMT>(
+                        token,
+                        &mut r0_full[..row_bytes],
+                        &mut r1_full[..row_bytes],
+                        &cache_y[y0_start..y0_start + width],
+                        &cache_y[y1_start..y1_start + width],
+                        u_top,
+                        u_bot,
+                        v_top,
+                        v_bot,
+                    );
+                    k += 2;
+                } else {
+                    let y_start = cache_y_row * cache_y_stride;
+                    let rgb_offset = k * dst_stride;
+                    fill_2uv_single_neon::<FMT>(
+                        token,
+                        &mut dst[rgb_offset..rgb_offset + row_bytes],
+                        &cache_y[y_start..y_start + width],
+                        u_top,
+                        u_bot,
+                        v_top,
+                        v_bot,
+                    );
+                    k += 1;
+                }
+            } else {
+                let y_start = cache_y_row * cache_y_stride;
+                let rgb_offset = k * dst_stride;
+                let near_start = cache_uv_row * cache_uv_stride;
+                let cache_far_uv = (img_uv_row - 1) - first_cache_img_uv;
+                let (u_far, v_far) = if cache_far_uv < 0 {
+                    (
+                        &prev_last_u_row[..chroma_width],
+                        &prev_last_v_row[..chroma_width],
+                    )
+                } else {
+                    let far_start = cache_far_uv as usize * cache_uv_stride;
+                    (
+                        &cache_u[far_start..far_start + chroma_width],
+                        &cache_v[far_start..far_start + chroma_width],
+                    )
+                };
+                fill_2uv_single_neon::<FMT>(
+                    token,
+                    &mut dst[rgb_offset..rgb_offset + row_bytes],
+                    &cache_y[y_start..y_start + width],
+                    &cache_u[near_start..near_start + chroma_width],
+                    u_far,
+                    &cache_v[near_start..near_start + chroma_width],
+                    v_far,
+                );
+                k += 1;
+            }
+        }
+    }
+
+    #[attune(neon, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn yuv420_to_slice_fmt_neon<const FMT: u8>(
+        token: NeonToken,
+        ybuf: &[u8],
+        ubuf: &[u8],
+        vbuf: &[u8],
+        width: usize,
+        height: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        output: &mut [u8],
+        dst_stride: usize,
+    ) {
+        let row_bytes = width * fmt_bpp(FMT);
+        let chroma_width = (width + 1) / 2;
+
+        fill_1uv_row_fmt::<FMT>(
+            &mut output[..row_bytes],
+            &ybuf[..width],
+            &ubuf[..chroma_width],
+            &vbuf[..chroma_width],
+        );
+
+        let mut y_row_idx = 1usize;
+        let mut uv_row_idx = 0usize;
+
+        while y_row_idx + 1 < height {
+            let y0_start = y_row_idx * y_stride;
+            let y1_start = (y_row_idx + 1) * y_stride;
+            let uv0_start = uv_row_idx * uv_stride;
+            let uv1_start = (uv_row_idx + 1) * uv_stride;
+            let rgb0_start = y_row_idx * dst_stride;
+
+            let pair_out = &mut output[rgb0_start..rgb0_start + dst_stride + row_bytes];
+            let (r0_full, r1_full) = pair_out.split_at_mut(dst_stride);
+            fill_2uv_pair_neon::<FMT>(
+                token,
+                &mut r0_full[..row_bytes],
+                &mut r1_full[..row_bytes],
+                &ybuf[y0_start..y0_start + width],
+                &ybuf[y1_start..y1_start + width],
+                &ubuf[uv0_start..uv0_start + chroma_width],
+                &ubuf[uv1_start..uv1_start + chroma_width],
+                &vbuf[uv0_start..uv0_start + chroma_width],
+                &vbuf[uv1_start..uv1_start + chroma_width],
+            );
+
+            y_row_idx += 2;
+            uv_row_idx += 1;
+        }
+
+        if y_row_idx < height {
+            let y_start = y_row_idx * y_stride;
+            let uv_start = uv_row_idx * uv_stride;
+            let rgb_start = y_row_idx * dst_stride;
+            fill_1uv_row_fmt::<FMT>(
+                &mut output[rgb_start..rgb_start + row_bytes],
+                &ybuf[y_start..y_start + width],
+                &ubuf[uv_start..uv_start + chroma_width],
+                &vbuf[uv_start..uv_start + chroma_width],
+            );
+        }
+    }
+
+    #[attune(wrap)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn convert_cache_rows_substrip_neon(
+        token: NeonToken,
+        cache_y: &[u8],
+        cache_u: &[u8],
+        cache_v: &[u8],
+        cache_y_stride: usize,
+        cache_uv_stride: usize,
+        extra_y_rows: usize,
+        mby: usize,
+        mbheight: usize,
+        width: usize,
+        height: usize,
+        sub_start: usize,
+        sub_count: usize,
+        dst: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+        prev_last_u_row: &[u8],
+        prev_last_v_row: &[u8],
+    ) {
+        macro_rules! go {
+            ($fmt:expr) => {
+                convert_cache_rows_substrip_fmt_neon::<{ $fmt }>(
+                    token,
+                    cache_y,
+                    cache_u,
+                    cache_v,
+                    cache_y_stride,
+                    cache_uv_stride,
+                    extra_y_rows,
+                    mby,
+                    mbheight,
+                    width,
+                    height,
+                    sub_start,
+                    sub_count,
+                    dst,
+                    dst_stride,
+                    prev_last_u_row,
+                    prev_last_v_row,
+                )
+            };
+        }
+        match format {
+            OutputFormat::Rgb => go!(FMT_RGB),
+            OutputFormat::Rgba => go!(FMT_RGBA),
+            OutputFormat::Bgr => go!(FMT_BGR),
+            OutputFormat::Bgra => go!(FMT_BGRA),
+            OutputFormat::Argb => go!(FMT_ARGB),
+        }
+    }
+
+    #[attune(wrap)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn yuv420_to_slice_neon(
+        token: NeonToken,
+        ybuf: &[u8],
+        ubuf: &[u8],
+        vbuf: &[u8],
+        width: usize,
+        height: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        output: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+    ) {
+        macro_rules! go {
+            ($fmt:expr) => {
+                yuv420_to_slice_fmt_neon::<{ $fmt }>(
+                    token, ybuf, ubuf, vbuf, width, height, y_stride, uv_stride, output, dst_stride,
+                )
+            };
+        }
+        match format {
+            OutputFormat::Rgb => go!(FMT_RGB),
+            OutputFormat::Rgba => go!(FMT_RGBA),
+            OutputFormat::Bgr => go!(FMT_BGR),
+            OutputFormat::Bgra => go!(FMT_BGRA),
+            OutputFormat::Argb => go!(FMT_ARGB),
+        }
+    }
 
     // YUV→RGB constants matching libwebp's upsampling_neon.c
     // vqdmulh computes (2*a*b) >> 16, so with a = val<<7:
@@ -2116,12 +2941,12 @@ mod neon_impl {
 }
 
 // ============================================================================
-// wasm32 SIMD128 — delegates to scalar for now
+// wasm32 SIMD128 — paired-row fused upsample + YUV→RGB/RGBA/BGR/BGRA/ARGB
 // ============================================================================
 
 #[cfg(target_arch = "wasm32")]
 fn fill_2uv_row_wasm128_t(
-    _token: archmage::Wasm128Token,
+    token: archmage::Wasm128Token,
     rgb: &mut [u8],
     y_row: &[u8],
     u_near: &[u8],
@@ -2130,7 +2955,797 @@ fn fill_2uv_row_wasm128_t(
     v_far: &[u8],
     bpp: usize,
 ) {
-    fill_2uv_row_generic(rgb, y_row, u_near, u_far, v_near, v_far, bpp);
+    wasm_impl::fill_2uv_row_arcane(token, rgb, y_row, u_near, u_far, v_near, v_far, bpp);
+}
+
+#[cfg(target_arch = "wasm32")]
+mod wasm_impl {
+    use archmage::prelude::*;
+
+    use super::OutputFormat;
+    use crate::decoder::yuv::{get_fancy_chroma_value, yuv_to_b, yuv_to_g, yuv_to_r};
+
+    const FMT_RGB: u8 = 0;
+    const FMT_RGBA: u8 = 1;
+    const FMT_BGR: u8 = 2;
+    const FMT_BGRA: u8 = 3;
+    const FMT_ARGB: u8 = 4;
+
+    #[inline(always)]
+    const fn fmt_bpp(fmt: u8) -> usize {
+        if fmt == FMT_RGB || fmt == FMT_BGR {
+            3
+        } else {
+            4
+        }
+    }
+
+    #[inline(always)]
+    fn write_pixel_fmt<const FMT: u8>(dst: &mut [u8], y: u8, u: u8, v: u8) {
+        let r = yuv_to_r(y, v);
+        let g = yuv_to_g(y, u, v);
+        let b = yuv_to_b(y, u);
+        match FMT {
+            FMT_RGB => {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+            }
+            FMT_RGBA => {
+                dst[0] = r;
+                dst[1] = g;
+                dst[2] = b;
+                dst[3] = 255;
+            }
+            FMT_BGR => {
+                dst[0] = b;
+                dst[1] = g;
+                dst[2] = r;
+            }
+            FMT_BGRA => {
+                dst[0] = b;
+                dst[1] = g;
+                dst[2] = r;
+                dst[3] = 255;
+            }
+            FMT_ARGB => {
+                dst[0] = 255;
+                dst[1] = r;
+                dst[2] = g;
+                dst[3] = b;
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn fill_1uv_row_fmt<const FMT: u8>(dst: &mut [u8], y_row: &[u8], u_row: &[u8], v_row: &[u8]) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_row.len();
+        if width == 0 {
+            return;
+        }
+        write_pixel_fmt::<FMT>(&mut dst[..bpp], y_row[0], u_row[0], v_row[0]);
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        while yx + 1 < width && cx + 1 < u_row.len() {
+            let u0 = get_fancy_chroma_value(u_row[cx], u_row[cx + 1], u_row[cx], u_row[cx + 1]);
+            let v0 = get_fancy_chroma_value(v_row[cx], v_row[cx + 1], v_row[cx], v_row[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst[yx * bpp..(yx + 1) * bpp], y_row[yx], u0, v0);
+            let u1 = get_fancy_chroma_value(u_row[cx + 1], u_row[cx], u_row[cx + 1], u_row[cx]);
+            let v1 = get_fancy_chroma_value(v_row[cx + 1], v_row[cx], v_row[cx + 1], v_row[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst[(yx + 1) * bpp..(yx + 2) * bpp],
+                y_row[yx + 1],
+                u1,
+                v1,
+            );
+            yx += 2;
+            cx += 1;
+        }
+        if yx < width {
+            let lc = u_row.len() - 1;
+            write_pixel_fmt::<FMT>(
+                &mut dst[yx * bpp..(yx + 1) * bpp],
+                y_row[yx],
+                u_row[lc],
+                v_row[lc],
+            );
+        }
+    }
+
+    /// Paired-row 16-chroma → 32×2 luma-aligned upsampling in WASM SIMD128:
+    /// computes shared `(s, t, k, m1, m2)` once for both rows (`top` and `bot`).
+    #[attune(wasm128, inline(hint))]
+    fn upsample_32_pair_wasm(
+        _token: Wasm128Token,
+        a: v128,
+        b: v128,
+        c: v128,
+        d: v128,
+    ) -> (v128, v128, v128, v128) {
+        let one = u8x16_splat(1);
+        let s = u8x16_avgr(a, d);
+        let t = u8x16_avgr(b, c);
+        let st = v128_xor(s, t);
+        let ad = v128_xor(a, d);
+        let bc = v128_xor(b, c);
+
+        let k = u8x16_sub(
+            u8x16_avgr(s, t),
+            v128_and(v128_or(v128_or(ad, bc), st), one),
+        );
+        let m1 = u8x16_sub(
+            u8x16_avgr(k, t),
+            v128_and(v128_or(v128_and(bc, st), v128_xor(k, t)), one),
+        );
+        let m2 = u8x16_sub(
+            u8x16_avgr(k, s),
+            v128_and(v128_or(v128_and(ad, st), v128_xor(k, s)), one),
+        );
+
+        let top_d1 = u8x16_avgr(a, m1);
+        let top_d2 = u8x16_avgr(b, m2);
+        let bot_d1 = u8x16_avgr(c, m2);
+        let bot_d2 = u8x16_avgr(d, m1);
+
+        let top_lo =
+            i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(top_d1, top_d2);
+        let top_hi = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+            top_d1, top_d2,
+        );
+        let bot_lo =
+            i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(bot_d1, bot_d2);
+        let bot_hi = i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+            bot_d1, bot_d2,
+        );
+        (top_lo, top_hi, bot_lo, bot_hi)
+    }
+
+    #[attune(wasm128, inline(hint))]
+    fn mulhi_epu16_wasm(_token: Wasm128Token, a: v128, b: v128) -> v128 {
+        let lo = u32x4_shr(u32x4_extmul_low_u16x8(a, b), 16);
+        let hi = u32x4_shr(u32x4_extmul_high_u16x8(a, b), 16);
+        i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(lo, hi)
+    }
+
+    #[attune(wasm128, inline(hint))]
+    fn yuv_to_rgb_half_wasm(
+        token: Wasm128Token,
+        y16: v128,
+        u16v: v128,
+        v16v: v128,
+    ) -> (v128, v128, v128) {
+        let y_s = u16x8_shl(y16, 8);
+        let u_s = u16x8_shl(u16v, 8);
+        let v_s = u16x8_shl(v16v, 8);
+
+        let y1 = mulhi_epu16_wasm(token, y_s, u16x8_splat(19077));
+        let rv = mulhi_epu16_wasm(token, v_s, u16x8_splat(26149));
+        let r = i16x8_shr(i16x8_sub(i16x8_add(y1, rv), u16x8_splat(14234)), 6);
+
+        let gu = mulhi_epu16_wasm(token, u_s, u16x8_splat(6419));
+        let gv = mulhi_epu16_wasm(token, v_s, u16x8_splat(13320));
+        let g = i16x8_shr(
+            i16x8_sub(i16x8_add(y1, u16x8_splat(8708)), i16x8_add(gu, gv)),
+            6,
+        );
+
+        let bu = mulhi_epu16_wasm(token, u_s, u16x8_splat(33050));
+        let b = i16x8_shr(i16x8_sub(i16x8_add(y1, bu), u16x8_splat(17685)), 6);
+        (r, g, b)
+    }
+
+    #[attune(wasm128, inline(hint))]
+    fn yuv_to_rgb_16_wasm(token: Wasm128Token, y: v128, u: v128, v: v128) -> (v128, v128, v128) {
+        let (r_lo, g_lo, b_lo) = yuv_to_rgb_half_wasm(
+            token,
+            u16x8_extend_low_u8x16(y),
+            u16x8_extend_low_u8x16(u),
+            u16x8_extend_low_u8x16(v),
+        );
+        let (r_hi, g_hi, b_hi) = yuv_to_rgb_half_wasm(
+            token,
+            u16x8_extend_high_u8x16(y),
+            u16x8_extend_high_u8x16(u),
+            u16x8_extend_high_u8x16(v),
+        );
+        (
+            u8x16_narrow_i16x8(r_lo, r_hi),
+            u8x16_narrow_i16x8(g_lo, g_hi),
+            u8x16_narrow_i16x8(b_lo, b_hi),
+        )
+    }
+
+    #[attune(wasm128, inline(hint))]
+    fn store_rgba_4x4_wasm(
+        _token: Wasm128Token,
+        c0: v128,
+        c1: v128,
+        c2: v128,
+        c3: v128,
+        out: &mut [u8],
+    ) {
+        let c01_lo =
+            i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(c0, c1);
+        let c01_hi =
+            i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(c0, c1);
+        let c23_lo =
+            i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(c2, c3);
+        let c23_hi =
+            i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(c2, c3);
+
+        let p0 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(c01_lo, c23_lo);
+        let p1 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(c01_lo, c23_lo);
+        let p2 = i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(c01_hi, c23_hi);
+        let p3 = i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(c01_hi, c23_hi);
+
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[0..16]).unwrap(), p0);
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[16..32]).unwrap(), p1);
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[32..48]).unwrap(), p2);
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[48..64]).unwrap(), p3);
+    }
+
+    #[attune(wasm128, inline(hint))]
+    fn store_rgb_16_wasm(_token: Wasm128Token, c0: v128, c1: v128, c2: v128, out: &mut [u8]) {
+        // Pack 16 planar (c0, c1, c2) pixels into 48 interleaved bytes via three 16-byte stores:
+        // Bytes 0..16:  p0(c0,c1,c2), p1(c0,c1,c2), p2(c0,c1,c2), p3(c0,c1,c2), p4(c0,c1,c2), p5.c0
+        // Bytes 16..32: p5(c1,c2), p6..p9(c0,c1,c2), p10(c0,c1)
+        // Bytes 32..48: p10.c2, p11..p15(c0,c1,c2)
+        let c01_lo =
+            i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(c0, c1);
+        let c01_hi =
+            i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(c0, c1);
+        let w0 = i8x16_shuffle::<0, 1, 16, 2, 3, 17, 4, 5, 18, 6, 7, 19, 8, 9, 20, 10>(c01_lo, c2);
+        let w1a =
+            i8x16_shuffle::<11, 21, 12, 13, 22, 14, 15, 23, 0, 0, 0, 0, 0, 0, 0, 0>(c01_lo, c2);
+        let w1b = i8x16_shuffle::<0, 1, 24, 2, 3, 25, 4, 5, 0, 0, 0, 0, 0, 0, 0, 0>(c01_hi, c2);
+        let w1 = i64x2_shuffle::<0, 2>(w1a, w1b);
+        let w2 =
+            i8x16_shuffle::<26, 6, 7, 27, 8, 9, 28, 10, 11, 29, 12, 13, 30, 14, 15, 31>(c01_hi, c2);
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[0..16]).unwrap(), w0);
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[16..32]).unwrap(), w1);
+        v128_store(<&mut [u8; 16]>::try_from(&mut out[32..48]).unwrap(), w2);
+    }
+
+    #[attune(wasm128, inline(hint))]
+    fn convert_and_store_16_fmt_wasm<const FMT: u8>(
+        token: Wasm128Token,
+        y: v128,
+        u: v128,
+        v: v128,
+        out: &mut [u8],
+    ) {
+        let (r, g, b) = yuv_to_rgb_16_wasm(token, y, u, v);
+        let a = u8x16_splat(0xFF);
+        match FMT {
+            FMT_RGB => store_rgb_16_wasm(token, r, g, b, out),
+            FMT_BGR => store_rgb_16_wasm(token, b, g, r, out),
+            FMT_RGBA => store_rgba_4x4_wasm(token, r, g, b, a, out),
+            FMT_BGRA => store_rgba_4x4_wasm(token, b, g, r, a, out),
+            FMT_ARGB => store_rgba_4x4_wasm(token, a, r, g, b, out),
+            _ => unreachable!(),
+        }
+    }
+
+    #[attune(wasm128, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_2uv_pair_wasm<const FMT: u8>(
+        token: Wasm128Token,
+        dst_top: &mut [u8],
+        dst_bot: &mut [u8],
+        y_top: &[u8],
+        y_bot: &[u8],
+        u_top: &[u8],
+        u_bot: &[u8],
+        v_top: &[u8],
+        v_bot: &[u8],
+    ) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_top.len();
+        let chroma_width = u_top.len();
+        if width == 0 {
+            return;
+        }
+        {
+            let ut = get_fancy_chroma_value(u_top[0], u_top[0], u_bot[0], u_bot[0]);
+            let vt = get_fancy_chroma_value(v_top[0], v_top[0], v_bot[0], v_bot[0]);
+            write_pixel_fmt::<FMT>(&mut dst_top[..bpp], y_top[0], ut, vt);
+
+            let ub = get_fancy_chroma_value(u_bot[0], u_bot[0], u_top[0], u_top[0]);
+            let vb = get_fancy_chroma_value(v_bot[0], v_bot[0], v_top[0], v_top[0]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[..bpp], y_bot[0], ub, vb);
+        }
+
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        let mut off = bpp;
+        let step16 = 16 * bpp;
+        let step32 = 32 * bpp;
+
+        while yx + 32 <= width && cx + 17 <= chroma_width {
+            let ut = <&[u8; 17]>::try_from(&u_top[cx..cx + 17]).unwrap();
+            let ub = <&[u8; 17]>::try_from(&u_bot[cx..cx + 17]).unwrap();
+            let vt = <&[u8; 17]>::try_from(&v_top[cx..cx + 17]).unwrap();
+            let vb = <&[u8; 17]>::try_from(&v_bot[cx..cx + 17]).unwrap();
+
+            let (ut0, ut1, ub0, ub1) = upsample_32_pair_wasm(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&ut[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&ut[1..17]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&ub[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&ub[1..17]).unwrap()),
+            );
+            let (vt0, vt1, vb0, vb1) = upsample_32_pair_wasm(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&vt[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&vt[1..17]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&vb[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&vb[1..17]).unwrap()),
+            );
+
+            let yt = <&[u8; 32]>::try_from(&y_top[yx..yx + 32]).unwrap();
+            let yb = <&[u8; 32]>::try_from(&y_bot[yx..yx + 32]).unwrap();
+
+            let (dt0, dt1) = dst_top[off..off + step32].split_at_mut(step16);
+            convert_and_store_16_fmt_wasm::<FMT>(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&yt[0..16]).unwrap()),
+                ut0,
+                vt0,
+                dt0,
+            );
+            convert_and_store_16_fmt_wasm::<FMT>(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&yt[16..32]).unwrap()),
+                ut1,
+                vt1,
+                dt1,
+            );
+
+            let (db0, db1) = dst_bot[off..off + step32].split_at_mut(step16);
+            convert_and_store_16_fmt_wasm::<FMT>(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&yb[0..16]).unwrap()),
+                ub0,
+                vb0,
+                db0,
+            );
+            convert_and_store_16_fmt_wasm::<FMT>(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&yb[16..32]).unwrap()),
+                ub1,
+                vb1,
+                db1,
+            );
+
+            yx += 32;
+            cx += 16;
+            off += step32;
+        }
+
+        while yx + 1 < width && cx + 1 < chroma_width {
+            let ut0 = get_fancy_chroma_value(u_top[cx], u_top[cx + 1], u_bot[cx], u_bot[cx + 1]);
+            let vt0 = get_fancy_chroma_value(v_top[cx], v_top[cx + 1], v_bot[cx], v_bot[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst_top[off..off + bpp], y_top[yx], ut0, vt0);
+            let ut1 = get_fancy_chroma_value(u_top[cx + 1], u_top[cx], u_bot[cx + 1], u_bot[cx]);
+            let vt1 = get_fancy_chroma_value(v_top[cx + 1], v_top[cx], v_bot[cx + 1], v_bot[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst_top[off + bpp..off + 2 * bpp],
+                y_top[yx + 1],
+                ut1,
+                vt1,
+            );
+
+            let ub0 = get_fancy_chroma_value(u_bot[cx], u_bot[cx + 1], u_top[cx], u_top[cx + 1]);
+            let vb0 = get_fancy_chroma_value(v_bot[cx], v_bot[cx + 1], v_top[cx], v_top[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[off..off + bpp], y_bot[yx], ub0, vb0);
+            let ub1 = get_fancy_chroma_value(u_bot[cx + 1], u_bot[cx], u_top[cx + 1], u_top[cx]);
+            let vb1 = get_fancy_chroma_value(v_bot[cx + 1], v_bot[cx], v_top[cx + 1], v_top[cx]);
+            write_pixel_fmt::<FMT>(
+                &mut dst_bot[off + bpp..off + 2 * bpp],
+                y_bot[yx + 1],
+                ub1,
+                vb1,
+            );
+
+            yx += 2;
+            cx += 1;
+            off += 2 * bpp;
+        }
+
+        if yx < width {
+            let lc = chroma_width - 1;
+            let ut = get_fancy_chroma_value(u_top[lc], u_top[lc], u_bot[lc], u_bot[lc]);
+            let vt = get_fancy_chroma_value(v_top[lc], v_top[lc], v_bot[lc], v_bot[lc]);
+            write_pixel_fmt::<FMT>(&mut dst_top[off..off + bpp], y_top[yx], ut, vt);
+            let ub = get_fancy_chroma_value(u_bot[lc], u_bot[lc], u_top[lc], u_top[lc]);
+            let vb = get_fancy_chroma_value(v_bot[lc], v_bot[lc], v_top[lc], v_top[lc]);
+            write_pixel_fmt::<FMT>(&mut dst_bot[off..off + bpp], y_bot[yx], ub, vb);
+        }
+    }
+
+    #[attune(wasm128, inline(hint))]
+    fn fill_2uv_single_wasm<const FMT: u8>(
+        token: Wasm128Token,
+        dst: &mut [u8],
+        y_row: &[u8],
+        u_near: &[u8],
+        u_far: &[u8],
+        v_near: &[u8],
+        v_far: &[u8],
+    ) {
+        let bpp = fmt_bpp(FMT);
+        let width = y_row.len();
+        let chroma_width = u_near.len();
+        if width == 0 {
+            return;
+        }
+        {
+            let u = get_fancy_chroma_value(u_near[0], u_near[0], u_far[0], u_far[0]);
+            let v = get_fancy_chroma_value(v_near[0], v_near[0], v_far[0], v_far[0]);
+            write_pixel_fmt::<FMT>(&mut dst[..bpp], y_row[0], u, v);
+        }
+        let mut yx = 1usize;
+        let mut cx = 0usize;
+        let mut off = bpp;
+        let step16 = 16 * bpp;
+        let step32 = 32 * bpp;
+
+        while yx + 32 <= width && cx + 17 <= chroma_width {
+            let un = <&[u8; 17]>::try_from(&u_near[cx..cx + 17]).unwrap();
+            let uf = <&[u8; 17]>::try_from(&u_far[cx..cx + 17]).unwrap();
+            let vn = <&[u8; 17]>::try_from(&v_near[cx..cx + 17]).unwrap();
+            let vf = <&[u8; 17]>::try_from(&v_far[cx..cx + 17]).unwrap();
+
+            let (u0, u1, _, _) = upsample_32_pair_wasm(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&un[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&un[1..17]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&uf[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&uf[1..17]).unwrap()),
+            );
+            let (v0, v1, _, _) = upsample_32_pair_wasm(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&vn[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&vn[1..17]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&vf[0..16]).unwrap()),
+                v128_load(<&[u8; 16]>::try_from(&vf[1..17]).unwrap()),
+            );
+            let ya = <&[u8; 32]>::try_from(&y_row[yx..yx + 32]).unwrap();
+            let (d0, d1) = dst[off..off + step32].split_at_mut(step16);
+            convert_and_store_16_fmt_wasm::<FMT>(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&ya[0..16]).unwrap()),
+                u0,
+                v0,
+                d0,
+            );
+            convert_and_store_16_fmt_wasm::<FMT>(
+                token,
+                v128_load(<&[u8; 16]>::try_from(&ya[16..32]).unwrap()),
+                u1,
+                v1,
+                d1,
+            );
+            yx += 32;
+            cx += 16;
+            off += step32;
+        }
+
+        while yx + 1 < width && cx + 1 < chroma_width {
+            let u0 = get_fancy_chroma_value(u_near[cx], u_near[cx + 1], u_far[cx], u_far[cx + 1]);
+            let v0 = get_fancy_chroma_value(v_near[cx], v_near[cx + 1], v_far[cx], v_far[cx + 1]);
+            write_pixel_fmt::<FMT>(&mut dst[off..off + bpp], y_row[yx], u0, v0);
+            let u1 = get_fancy_chroma_value(u_near[cx + 1], u_near[cx], u_far[cx + 1], u_far[cx]);
+            let v1 = get_fancy_chroma_value(v_near[cx + 1], v_near[cx], v_far[cx + 1], v_far[cx]);
+            write_pixel_fmt::<FMT>(&mut dst[off + bpp..off + 2 * bpp], y_row[yx + 1], u1, v1);
+            yx += 2;
+            cx += 1;
+            off += 2 * bpp;
+        }
+
+        if yx < width {
+            let lc = chroma_width - 1;
+            let u = get_fancy_chroma_value(u_near[lc], u_near[lc], u_far[lc], u_far[lc]);
+            let v = get_fancy_chroma_value(v_near[lc], v_near[lc], v_far[lc], v_far[lc]);
+            write_pixel_fmt::<FMT>(&mut dst[off..off + bpp], y_row[yx], u, v);
+        }
+    }
+
+    #[attune(wasm128, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn convert_cache_rows_substrip_fmt_wasm<const FMT: u8>(
+        token: Wasm128Token,
+        cache_y: &[u8],
+        cache_u: &[u8],
+        cache_v: &[u8],
+        cache_y_stride: usize,
+        cache_uv_stride: usize,
+        extra_y_rows: usize,
+        mby: usize,
+        mbheight: usize,
+        width: usize,
+        height: usize,
+        sub_start: usize,
+        sub_count: usize,
+        dst: &mut [u8],
+        dst_stride: usize,
+        prev_last_u_row: &[u8],
+        prev_last_v_row: &[u8],
+    ) {
+        let row_bytes = width * fmt_bpp(FMT);
+        let extra_uv_rows = extra_y_rows / 2;
+        let is_first_row = mby == 0;
+        let (src_y_start, dst_img_y_row, num_y_rows) =
+            super::strip_row_range(mby, mbheight, extra_y_rows, height);
+        debug_assert!(sub_start + sub_count <= num_y_rows);
+
+        let chroma_width = (width + 1) / 2;
+        let first_cache_img_uv = if is_first_row {
+            0isize - extra_uv_rows as isize
+        } else {
+            (mby * 8 - extra_uv_rows) as isize
+        };
+
+        let mut k = 0usize;
+        while k < sub_count {
+            let i = sub_start + k;
+            let cache_y_row = src_y_start + i;
+            let img_y_row = dst_img_y_row + i;
+            let img_uv_row = (img_y_row / 2) as isize;
+            let cache_uv_row = (img_uv_row - first_cache_img_uv) as usize;
+
+            let use_1uv = img_y_row == 0 || (img_y_row == height - 1 && height % 2 == 0);
+            if use_1uv {
+                let y_start = cache_y_row * cache_y_stride;
+                let uv_start = cache_uv_row * cache_uv_stride;
+                let rgb_offset = k * dst_stride;
+                fill_1uv_row_fmt::<FMT>(
+                    &mut dst[rgb_offset..rgb_offset + row_bytes],
+                    &cache_y[y_start..y_start + width],
+                    &cache_u[uv_start..uv_start + chroma_width],
+                    &cache_v[uv_start..uv_start + chroma_width],
+                );
+                k += 1;
+            } else if img_y_row % 2 == 1 {
+                let near_start = cache_uv_row * cache_uv_stride;
+                let far_start = (cache_uv_row + 1) * cache_uv_stride;
+                let u_top = &cache_u[near_start..near_start + chroma_width];
+                let u_bot = &cache_u[far_start..far_start + chroma_width];
+                let v_top = &cache_v[near_start..near_start + chroma_width];
+                let v_bot = &cache_v[far_start..far_start + chroma_width];
+
+                if k + 1 < sub_count {
+                    let y0_start = cache_y_row * cache_y_stride;
+                    let y1_start = (cache_y_row + 1) * cache_y_stride;
+                    let rgb0_off = k * dst_stride;
+                    let pair_out = &mut dst[rgb0_off..rgb0_off + dst_stride + row_bytes];
+                    let (r0_full, r1_full) = pair_out.split_at_mut(dst_stride);
+                    fill_2uv_pair_wasm::<FMT>(
+                        token,
+                        &mut r0_full[..row_bytes],
+                        &mut r1_full[..row_bytes],
+                        &cache_y[y0_start..y0_start + width],
+                        &cache_y[y1_start..y1_start + width],
+                        u_top,
+                        u_bot,
+                        v_top,
+                        v_bot,
+                    );
+                    k += 2;
+                } else {
+                    let y_start = cache_y_row * cache_y_stride;
+                    let rgb_offset = k * dst_stride;
+                    fill_2uv_single_wasm::<FMT>(
+                        token,
+                        &mut dst[rgb_offset..rgb_offset + row_bytes],
+                        &cache_y[y_start..y_start + width],
+                        u_top,
+                        u_bot,
+                        v_top,
+                        v_bot,
+                    );
+                    k += 1;
+                }
+            } else {
+                let y_start = cache_y_row * cache_y_stride;
+                let rgb_offset = k * dst_stride;
+                let near_start = cache_uv_row * cache_uv_stride;
+                let cache_far_uv = (img_uv_row - 1) - first_cache_img_uv;
+                let (u_far, v_far) = if cache_far_uv < 0 {
+                    (
+                        &prev_last_u_row[..chroma_width],
+                        &prev_last_v_row[..chroma_width],
+                    )
+                } else {
+                    let far_start = cache_far_uv as usize * cache_uv_stride;
+                    (
+                        &cache_u[far_start..far_start + chroma_width],
+                        &cache_v[far_start..far_start + chroma_width],
+                    )
+                };
+                fill_2uv_single_wasm::<FMT>(
+                    token,
+                    &mut dst[rgb_offset..rgb_offset + row_bytes],
+                    &cache_y[y_start..y_start + width],
+                    &cache_u[near_start..near_start + chroma_width],
+                    u_far,
+                    &cache_v[near_start..near_start + chroma_width],
+                    v_far,
+                );
+                k += 1;
+            }
+        }
+    }
+
+    #[attune(wasm128, inline(hint))]
+    #[allow(clippy::too_many_arguments)]
+    fn yuv420_to_slice_fmt_wasm<const FMT: u8>(
+        token: Wasm128Token,
+        ybuf: &[u8],
+        ubuf: &[u8],
+        vbuf: &[u8],
+        width: usize,
+        height: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        output: &mut [u8],
+        dst_stride: usize,
+    ) {
+        let row_bytes = width * fmt_bpp(FMT);
+        let chroma_width = (width + 1) / 2;
+
+        fill_1uv_row_fmt::<FMT>(
+            &mut output[..row_bytes],
+            &ybuf[..width],
+            &ubuf[..chroma_width],
+            &vbuf[..chroma_width],
+        );
+
+        let mut y_row_idx = 1usize;
+        let mut uv_row_idx = 0usize;
+
+        while y_row_idx + 1 < height {
+            let y0_start = y_row_idx * y_stride;
+            let y1_start = (y_row_idx + 1) * y_stride;
+            let uv0_start = uv_row_idx * uv_stride;
+            let uv1_start = (uv_row_idx + 1) * uv_stride;
+            let rgb0_start = y_row_idx * dst_stride;
+
+            let pair_out = &mut output[rgb0_start..rgb0_start + dst_stride + row_bytes];
+            let (r0_full, r1_full) = pair_out.split_at_mut(dst_stride);
+            fill_2uv_pair_wasm::<FMT>(
+                token,
+                &mut r0_full[..row_bytes],
+                &mut r1_full[..row_bytes],
+                &ybuf[y0_start..y0_start + width],
+                &ybuf[y1_start..y1_start + width],
+                &ubuf[uv0_start..uv0_start + chroma_width],
+                &ubuf[uv1_start..uv1_start + chroma_width],
+                &vbuf[uv0_start..uv0_start + chroma_width],
+                &vbuf[uv1_start..uv1_start + chroma_width],
+            );
+
+            y_row_idx += 2;
+            uv_row_idx += 1;
+        }
+
+        if y_row_idx < height {
+            let y_start = y_row_idx * y_stride;
+            let uv_start = uv_row_idx * uv_stride;
+            let rgb_start = y_row_idx * dst_stride;
+            fill_1uv_row_fmt::<FMT>(
+                &mut output[rgb_start..rgb_start + row_bytes],
+                &ybuf[y_start..y_start + width],
+                &ubuf[uv_start..uv_start + chroma_width],
+                &vbuf[uv_start..uv_start + chroma_width],
+            );
+        }
+    }
+
+    #[attune(wrap)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn convert_cache_rows_substrip_wasm128(
+        token: Wasm128Token,
+        cache_y: &[u8],
+        cache_u: &[u8],
+        cache_v: &[u8],
+        cache_y_stride: usize,
+        cache_uv_stride: usize,
+        extra_y_rows: usize,
+        mby: usize,
+        mbheight: usize,
+        width: usize,
+        height: usize,
+        sub_start: usize,
+        sub_count: usize,
+        dst: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+        prev_last_u_row: &[u8],
+        prev_last_v_row: &[u8],
+    ) {
+        macro_rules! go {
+            ($fmt:expr) => {
+                convert_cache_rows_substrip_fmt_wasm::<{ $fmt }>(
+                    token,
+                    cache_y,
+                    cache_u,
+                    cache_v,
+                    cache_y_stride,
+                    cache_uv_stride,
+                    extra_y_rows,
+                    mby,
+                    mbheight,
+                    width,
+                    height,
+                    sub_start,
+                    sub_count,
+                    dst,
+                    dst_stride,
+                    prev_last_u_row,
+                    prev_last_v_row,
+                )
+            };
+        }
+        match format {
+            OutputFormat::Rgb => go!(FMT_RGB),
+            OutputFormat::Rgba => go!(FMT_RGBA),
+            OutputFormat::Bgr => go!(FMT_BGR),
+            OutputFormat::Bgra => go!(FMT_BGRA),
+            OutputFormat::Argb => go!(FMT_ARGB),
+        }
+    }
+
+    #[attune(wrap)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn yuv420_to_slice_wasm128(
+        token: Wasm128Token,
+        ybuf: &[u8],
+        ubuf: &[u8],
+        vbuf: &[u8],
+        width: usize,
+        height: usize,
+        y_stride: usize,
+        uv_stride: usize,
+        output: &mut [u8],
+        dst_stride: usize,
+        format: OutputFormat,
+    ) {
+        macro_rules! go {
+            ($fmt:expr) => {
+                yuv420_to_slice_fmt_wasm::<{ $fmt }>(
+                    token, ybuf, ubuf, vbuf, width, height, y_stride, uv_stride, output, dst_stride,
+                )
+            };
+        }
+        match format {
+            OutputFormat::Rgb => go!(FMT_RGB),
+            OutputFormat::Rgba => go!(FMT_RGBA),
+            OutputFormat::Bgr => go!(FMT_BGR),
+            OutputFormat::Bgra => go!(FMT_BGRA),
+            OutputFormat::Argb => go!(FMT_ARGB),
+        }
+    }
+
+    #[attune(wrap)]
+    pub(super) fn fill_2uv_row_arcane(
+        token: Wasm128Token,
+        rgb: &mut [u8],
+        y_row: &[u8],
+        u_near: &[u8],
+        u_far: &[u8],
+        v_near: &[u8],
+        v_far: &[u8],
+        bpp: usize,
+    ) {
+        if bpp == 3 {
+            fill_2uv_single_wasm::<FMT_RGB>(token, rgb, y_row, u_near, u_far, v_near, v_far);
+        } else {
+            fill_2uv_single_wasm::<FMT_RGBA>(token, rgb, y_row, u_near, u_far, v_near, v_far);
+        }
+    }
 }
 
 // ============================================================================
@@ -2151,7 +3766,9 @@ fn write_pixel(dst: &mut [u8], y: u8, u: u8, v: u8) {
 #[cfg(test)]
 mod tests {
     extern crate std;
-    use crate::{DecodeConfig, DecodeRequest, EncodeRequest, EncoderConfig, PixelLayout};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::{DecodeConfig, DecodeRequest};
+    use crate::{EncodeRequest, EncoderConfig, PixelLayout};
     #[allow(unused_imports)]
     use alloc::{vec, vec::Vec};
     use archmage::attuned;

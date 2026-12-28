@@ -180,9 +180,10 @@ fn lib_lossless(pixels: &[u8], fmt: Format, m: u8) -> Vec<u8> {
 }
 
 fn zen_decode_rgba(webp: &[u8]) -> Vec<u8> {
-    zenwebp::oneshot::decode_rgba(webp)
+    zenwebp::decoder::decode_rgba(webp)
         .expect("zen decode_rgba")
-        .0
+        .into_vec::<u8>()
+        .unwrap()
 }
 
 fn lib_decode_rgba(webp: &[u8]) -> Vec<u8> {

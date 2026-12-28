@@ -465,38 +465,67 @@ pub fn modes(k: Kind) -> &'static [&'static str] {
 
 /// zenwebp's output for one mode, as `(bytes, width, height)`.
 pub fn zen_decode(mode: &str, d: &[u8]) -> (Vec<u8>, u32, u32) {
-    use zenwebp::oneshot as o;
+    use zenwebp::decoder as dec;
+    let flat = |r: zenwebp::DecodeResult<zenpixels::PixelBuf>| {
+        r.map(|b| {
+            let (w, h) = (b.width(), b.height());
+            (b.into_vec::<u8>().unwrap(), w, h)
+        })
+    };
+    let to_argb = |(mut rgba, w, h): (Vec<u8>, u32, u32)| {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [px[3], px[0], px[1], px[2]];
+        }
+        (rgba, w, h)
+    };
+    let pack16 = |(rgba, w, h): (Vec<u8>, u32, u32), pack: fn(&[u8; 4]) -> [u8; 2]| {
+        let mut out = Vec::with_capacity((w * h * 2) as usize);
+        for px in rgba.as_chunks::<4>().0 {
+            out.extend_from_slice(&pack(px));
+        }
+        (out, w, h)
+    };
     let r = match mode {
-        "rgba" => o::decode_rgba(d),
-        "rgb" => o::decode_rgb(d),
-        "bgra" => o::decode_bgra(d),
-        "bgr" => o::decode_bgr(d),
-        "argb" => o::decode_argb(d),
-        "rgbA" => o::decode_rgba_premultiplied(d),
-        "bgrA" => o::decode_bgra_premultiplied(d),
-        "Argb" => o::decode_argb_premultiplied(d),
-        "rgb565" => o::decode_rgb565(d),
-        "rgba4444" => o::decode_rgba4444(d),
+        "rgba" => flat(dec::decode_rgba(d)),
+        "rgb" => flat(dec::decode_rgb(d)),
+        "bgra" => flat(dec::decode_bgra(d)),
+        "bgr" => flat(dec::decode_bgr(d)),
+        "argb" => flat(dec::decode_rgba(d)).map(to_argb),
+        "rgbA" => flat(dec::decode_rgba_premultiplied(d)),
+        "bgrA" => flat(dec::decode_bgra_premultiplied(d)),
+        "Argb" => flat(dec::decode_rgba_premultiplied(d)).map(to_argb),
+        "rgb565" => flat(dec::decode_rgba(d)).map(|img| {
+            pack16(img, |p| {
+                [
+                    (p[0] & 0xf8) | (p[1] >> 5),
+                    ((p[1] << 3) & 0xe0) | (p[2] >> 3),
+                ]
+            })
+        }),
+        "rgba4444" => flat(dec::decode_rgba(d)).map(|img| {
+            pack16(img, |p| {
+                [(p[0] & 0xf0) | (p[1] >> 4), (p[2] & 0xf0) | (p[3] >> 4)]
+            })
+        }),
         "rgba_nofancy" => {
             let c = DecodeConfig::default().upsampling(UpsamplingMethod::Simple);
-            DecodeRequest::new(&c, d).decode_rgba().map(|b| {
-                let (w, h) = (b.width(), b.height());
-                (b.into_vec::<u8>().unwrap(), w, h)
-            })
+            flat(DecodeRequest::new(&c, d).decode_rgba())
         }
         "rgba_dither50" => {
             let c = DecodeConfig::default().with_dithering_strength(50);
-            DecodeRequest::new(&c, d).decode_rgba().map(|b| {
-                let (w, h) = (b.width(), b.height());
-                (b.into_vec::<u8>().unwrap(), w, h)
-            })
+            flat(DecodeRequest::new(&c, d).decode_rgba())
         }
         "yuv" => {
-            let p = o::decode_yuv420(d).unwrap();
-            let mut b = p.y.clone();
-            b.extend_from_slice(&p.u);
-            b.extend_from_slice(&p.v);
-            return (b, p.y_width, p.y_height);
+            let p = dec::decode_yuv420(d).unwrap();
+            let v = p.as_view();
+            let (yv, cbv, crv, _) = v.ycbcra_planes().unwrap();
+            let mut b = Vec::new();
+            for plane in [yv, cbv, crv] {
+                for row in 0..plane.height() {
+                    b.extend_from_slice(plane.row(row));
+                }
+            }
+            return (b, p.width(), p.height());
         }
         "anim" => {
             let mut dec = AnimationDecoder::new(d).unwrap();

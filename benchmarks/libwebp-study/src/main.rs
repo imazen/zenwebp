@@ -7,10 +7,10 @@ use butteraugli::ButteraugliMetric;
 use cvvdp::display::DisplayPreset;
 use cvvdp::zenpsy::CvvdpSpatial;
 use fast_ssim2::zenpsy::Ssimulacra2;
-use zensim::ZensimProfile;
 use zensim::zenpsy::ZenpsyMetric;
-use zenwebp::zenpsy_api::zenpixels::{PixelView, formats};
-use zenwebp::zenpsy_api::{EvalOpts, FrameView, PrepareReference, prepare_reference};
+use zensim::ZensimProfile;
+use zenwebp::zenpsy_api::zenpixels::{formats, PixelView};
+use zenwebp::zenpsy_api::{prepare_reference, EvalOpts, FrameView, PrepareReference};
 use zenwebp::{EncodeRequest, LosslessConfig, LossyConfig, PixelLayout};
 
 unsafe extern "C" {
@@ -50,7 +50,7 @@ unsafe extern "C" {
     ) -> i32;
     fn libwebp_decode_rgb_alloc(data: *const u8, size: usize, w: *mut i32, h: *mut i32) -> *mut u8;
     fn libwebp_decode_rgba_alloc(data: *const u8, size: usize, w: *mut i32, h: *mut i32)
-    -> *mut u8;
+        -> *mut u8;
     fn libwebp_free_buf(buf: *mut u8);
 }
 
@@ -381,7 +381,7 @@ fn run_speed_parts(imgs: &[Img]) {
         "{:<28} | {:>22} | {:>22} | {:>18} | Faster",
         "Method", "zenwebp", "libwebp", "lib/zen speedup"
     );
-    for method in [0u8, 2, 4, 5, 6] {
+    for method in [0u8, 1, 2, 3, 4, 5, 6] {
         let mut rows = Vec::with_capacity(imgs.len());
         for (idx, img) in imgs.iter().enumerate() {
             let cfg = LossyConfig::new().with_quality(75.0).with_method(method);
@@ -445,7 +445,10 @@ fn run_speed_parts(imgs: &[Img]) {
         for bytes in [&lib_vp8[idx], &zen_vp8[idx]] {
             let mut z_out = vec![0u8; (img.w * img.h * 3) as usize];
             let mut l_out = vec![0u8; (img.w * img.h * 3) as usize];
-            zenwebp::oneshot::decode_rgb_into(bytes, &mut z_out, img.w).unwrap();
+            let fmt = zenpixels::PixelFormat::RGB8_SRGB;
+            let mut zv =
+                zenpixels::PixelViewMut::from_bytes(&mut z_out, img.w, img.h, &fmt).unwrap();
+            zenwebp::decoder::decode_into(bytes, &mut zv).unwrap();
             lib_decode_rgb_into(bytes, &mut l_out, img.w);
             if z_out != l_out {
                 lossy_diffs += 1;
@@ -468,12 +471,16 @@ fn run_speed_parts(imgs: &[Img]) {
             let mp = (img.w as f64 * img.h as f64) / 1_000_000.0;
             let mut z_rgb = vec![0u8; (img.w * img.h * 3) as usize];
             let mut l_rgb = vec![0u8; (img.w * img.h * 3) as usize];
+            let rgb_fmt = zenpixels::PixelFormat::RGB8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgb_into(black_box(wb), &mut z_rgb, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgb, img.w, img.h, &rgb_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgb[0]);
                 },
                 || {
@@ -485,12 +492,16 @@ fn run_speed_parts(imgs: &[Img]) {
 
             let mut z_rgba = vec![0u8; (img.w * img.h * 4) as usize];
             let mut l_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+            let rgba_fmt = zenpixels::PixelFormat::RGBA8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgba_into(black_box(wb), &mut z_rgba, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgba, img.w, img.h, &rgba_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgba[0]);
                 },
                 || {
@@ -505,8 +516,8 @@ fn run_speed_parts(imgs: &[Img]) {
                 15,
                 idx % 2 == 1,
                 || {
-                    let (v, _, _) = zenwebp::oneshot::decode_rgb(black_box(wb)).unwrap();
-                    black_box(v[0]);
+                    let v = zenwebp::decoder::decode_rgb(black_box(wb)).unwrap();
+                    black_box(v.as_contiguous_bytes().unwrap()[0]);
                 },
                 || {
                     black_box(lib_decode_rgb_alloc(black_box(wb)));
@@ -519,8 +530,8 @@ fn run_speed_parts(imgs: &[Img]) {
                 15,
                 idx % 2 == 1,
                 || {
-                    let (v, _, _) = zenwebp::oneshot::decode_rgba(black_box(wb)).unwrap();
-                    black_box(v[0]);
+                    let v = zenwebp::decoder::decode_rgba(black_box(wb)).unwrap();
+                    black_box(v.as_contiguous_bytes().unwrap()[0]);
                 },
                 || {
                     black_box(lib_decode_rgba_alloc(black_box(wb)));
@@ -533,6 +544,60 @@ fn run_speed_parts(imgs: &[Img]) {
         summarize_speed(&format!("VP8 {src_label} RGB alloc"), &r_rgb_alloc);
         summarize_speed(&format!("VP8 {src_label} RGBA alloc"), &r_rgba_alloc);
     }
+
+    // VP8+ALPH lossy+alpha RGBA decode (directly exercises DispatchAlpha_SSE2 / apply_alpha SIMD RMW).
+    let zen_vp8_alpha: Vec<Vec<u8>> = imgs
+        .iter()
+        .map(|img| {
+            let mut rgba = Vec::with_capacity((img.w * img.h * 4) as usize);
+            for (i, px) in img.rgb.chunks_exact(3).enumerate() {
+                let x = i as u32 % img.w;
+                let y = i as u32 / img.w;
+                let a = ((x.wrapping_mul(3) ^ y.wrapping_mul(5)) & 0xff) as u8;
+                rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
+            }
+            let cfg = zenwebp::LossyConfig::new()
+                .with_quality(75.0)
+                .with_method(4);
+            zenwebp::EncodeRequest::lossy(&cfg, &rgba, zenwebp::PixelLayout::Rgba8, img.w, img.h)
+                .encode()
+                .unwrap()
+        })
+        .collect();
+    let mut alpha_diffs = 0usize;
+    let mut r_alpha_into = Vec::new();
+    let rgba_fmt = zenpixels::PixelFormat::RGBA8_SRGB;
+    for (idx, img) in imgs.iter().enumerate() {
+        let wb = &zen_vp8_alpha[idx];
+        let mp = (img.w as f64 * img.h as f64) / 1_000_000.0;
+        let mut z_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+        let mut l_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+        let (zm, lm) = time_interleaved(
+            3,
+            15,
+            idx % 2 == 1,
+            || {
+                let mut zv =
+                    zenpixels::PixelViewMut::from_bytes(&mut z_rgba, img.w, img.h, &rgba_fmt)
+                        .unwrap();
+                zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
+                black_box(z_rgba[0]);
+            },
+            || {
+                lib_decode_rgba_into(black_box(wb), &mut l_rgba, img.w);
+                black_box(l_rgba[0]);
+            },
+        );
+        if z_rgba != l_rgba {
+            alpha_diffs += 1;
+        }
+        r_alpha_into.push((img.cat, zm, lm, mp));
+    }
+    assert_eq!(
+        alpha_diffs, 0,
+        "lossy+alpha decoder pixel mismatch vs libwebp!"
+    );
+    summarize_speed("VP8+ALPH RGBA into", &r_alpha_into);
 }
 
 fn run_lossless_parts(imgs: &[Img]) {
@@ -549,7 +614,11 @@ fn run_lossless_parts(imgs: &[Img]) {
     let mut zen_vp8l_m4 = Vec::with_capacity(imgs.len());
     for &(method, q, iters) in &[
         (0u8, 75.0f32, 3usize),
+        (1, 75.0, 3),
+        (2, 75.0, 3),
+        (3, 75.0, 3),
         (4, 75.0, 3),
+        (5, 75.0, 3),
         (6, 75.0, 3),
         (6, 100.0, 1),
     ] {
@@ -654,12 +723,16 @@ fn run_lossless_parts(imgs: &[Img]) {
             let mp = (img.w as f64 * img.h as f64) / 1_000_000.0;
             let mut z_rgb = vec![0u8; (img.w * img.h * 3) as usize];
             let mut l_rgb = vec![0u8; (img.w * img.h * 3) as usize];
+            let rgb_fmt = zenpixels::PixelFormat::RGB8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgb_into(black_box(wb), &mut z_rgb, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgb, img.w, img.h, &rgb_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgb[0]);
                 },
                 || {
@@ -672,12 +745,16 @@ fn run_lossless_parts(imgs: &[Img]) {
 
             let mut z_rgba = vec![0u8; (img.w * img.h * 4) as usize];
             let mut l_rgba = vec![0u8; (img.w * img.h * 4) as usize];
+            let rgba_fmt = zenpixels::PixelFormat::RGBA8_SRGB;
             let (zm, lm) = time_interleaved(
                 3,
                 15,
                 idx % 2 == 1,
                 || {
-                    zenwebp::oneshot::decode_rgba_into(black_box(wb), &mut z_rgba, img.w).unwrap();
+                    let mut zv =
+                        zenpixels::PixelViewMut::from_bytes(&mut z_rgba, img.w, img.h, &rgba_fmt)
+                            .unwrap();
+                    zenwebp::decoder::decode_into(black_box(wb), &mut zv).unwrap();
                     black_box(z_rgba[0]);
                 },
                 || {
@@ -692,8 +769,8 @@ fn run_lossless_parts(imgs: &[Img]) {
                 15,
                 idx % 2 == 1,
                 || {
-                    let (v, _, _) = zenwebp::oneshot::decode_rgba(black_box(wb)).unwrap();
-                    black_box(v[0]);
+                    let v = zenwebp::decoder::decode_rgba(black_box(wb)).unwrap();
+                    black_box(v.as_contiguous_bytes().unwrap()[0]);
                 },
                 || {
                     black_box(lib_decode_rgba_alloc(black_box(wb)));
@@ -783,13 +860,86 @@ fn score_all(
 }
 
 fn run_quality_part(imgs: &[Img]) {
-    let m_ssim2 = Ssimulacra2;
-    let m_ba = ButteraugliMetric::new();
-    let m_cvvdp = CvvdpSpatial::new(DisplayPreset::StandardFhd);
-    let m_zenb = ZenpsyMetric::new(ZensimProfile::B);
-
     let qs = [15.0f32, 25.0, 40.0, 55.0, 70.0, 82.0, 92.0];
-    let methods = [0u8, 4, 5, 6];
+    let methods = [0u8, 1, 2, 3, 4, 5, 6];
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let mut per_img: Vec<Option<(BTreeMap<u8, Vec<Pt>>, BTreeMap<u8, Vec<Pt>>)>> =
+        (0..imgs.len()).map(|_| None).collect();
+    let results_mutex = std::sync::Mutex::new(&mut per_img);
+
+    std::thread::scope(|s| {
+        for _ in 0..n_threads {
+            let next_idx = &next_idx;
+            let results_mutex = &results_mutex;
+            s.spawn(move || {
+                let m_ssim2 = Ssimulacra2;
+                let m_ba = ButteraugliMetric::new();
+                let m_cvvdp = CvvdpSpatial::new(DisplayPreset::StandardFhd);
+                let m_zenb = ZenpsyMetric::new(ZensimProfile::B);
+                loop {
+                    let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= imgs.len() {
+                        break;
+                    }
+                    let img = &imgs[idx];
+                    let rv = FrameView::from(
+                        PixelView::from_bytes(&img.rgb, img.w, img.h, &formats::RGB8_SRGB).unwrap(),
+                    );
+                    let mut p_ssim2 = prepare_reference(&m_ssim2, &rv, EvalOpts::new()).unwrap();
+                    let mut p_ba = prepare_reference(&m_ba, &rv, EvalOpts::new()).unwrap();
+                    let mut p_cvvdp = prepare_reference(&m_cvvdp, &rv, EvalOpts::new()).unwrap();
+                    let mut p_zenb = prepare_reference(&m_zenb, &rv, EvalOpts::new()).unwrap();
+
+                    let mut lmap = BTreeMap::new();
+                    let mut zmap = BTreeMap::new();
+                    for &m in &methods {
+                        let mut lpts = Vec::with_capacity(qs.len());
+                        let mut zpts = Vec::with_capacity(qs.len());
+                        for &q in &qs {
+                            let wl = lib_encode_lossy(&img.rgb, img.w, img.h, m, q);
+                            lpts.push(score_all(
+                                &img.rgb,
+                                img.w,
+                                img.h,
+                                &wl,
+                                &mut p_ssim2,
+                                &mut p_ba,
+                                &mut p_cvvdp,
+                                &mut p_zenb,
+                            ));
+
+                            let wz = EncodeRequest::lossy(
+                                &LossyConfig::new().with_quality(q).with_method(m),
+                                &img.rgb,
+                                PixelLayout::Rgb8,
+                                img.w,
+                                img.h,
+                            )
+                            .encode()
+                            .unwrap();
+                            zpts.push(score_all(
+                                &img.rgb,
+                                img.w,
+                                img.h,
+                                &wz,
+                                &mut p_ssim2,
+                                &mut p_ba,
+                                &mut p_cvvdp,
+                                &mut p_zenb,
+                            ));
+                        }
+                        lmap.insert(m, lpts);
+                        zmap.insert(m, zpts);
+                    }
+                    results_mutex.lock().unwrap()[idx] = Some((lmap, zmap));
+                }
+            });
+        }
+    });
 
     let mut lib_curves: BTreeMap<u8, Vec<Vec<Pt>>> = BTreeMap::new();
     let mut zen_curves: BTreeMap<u8, Vec<Vec<Pt>>> = BTreeMap::new();
@@ -797,54 +947,17 @@ fn run_quality_part(imgs: &[Img]) {
         lib_curves.insert(m, Vec::with_capacity(imgs.len()));
         zen_curves.insert(m, Vec::with_capacity(imgs.len()));
     }
-
-    for img in imgs {
-        let rv = FrameView::from(
-            PixelView::from_bytes(&img.rgb, img.w, img.h, &formats::RGB8_SRGB).unwrap(),
-        );
-        let mut p_ssim2 = prepare_reference(&m_ssim2, &rv, EvalOpts::new()).unwrap();
-        let mut p_ba = prepare_reference(&m_ba, &rv, EvalOpts::new()).unwrap();
-        let mut p_cvvdp = prepare_reference(&m_cvvdp, &rv, EvalOpts::new()).unwrap();
-        let mut p_zenb = prepare_reference(&m_zenb, &rv, EvalOpts::new()).unwrap();
-
+    for slot in per_img {
+        let (mut lmap, mut zmap) = slot.unwrap();
         for &m in &methods {
-            let mut lpts = Vec::with_capacity(qs.len());
-            let mut zpts = Vec::with_capacity(qs.len());
-            for &q in &qs {
-                let wl = lib_encode_lossy(&img.rgb, img.w, img.h, m, q);
-                lpts.push(score_all(
-                    &img.rgb,
-                    img.w,
-                    img.h,
-                    &wl,
-                    &mut p_ssim2,
-                    &mut p_ba,
-                    &mut p_cvvdp,
-                    &mut p_zenb,
-                ));
-
-                let wz = EncodeRequest::lossy(
-                    &LossyConfig::new().with_quality(q).with_method(m),
-                    &img.rgb,
-                    PixelLayout::Rgb8,
-                    img.w,
-                    img.h,
-                )
-                .encode()
-                .unwrap();
-                zpts.push(score_all(
-                    &img.rgb,
-                    img.w,
-                    img.h,
-                    &wz,
-                    &mut p_ssim2,
-                    &mut p_ba,
-                    &mut p_cvvdp,
-                    &mut p_zenb,
-                ));
-            }
-            lib_curves.get_mut(&m).unwrap().push(lpts);
-            zen_curves.get_mut(&m).unwrap().push(zpts);
+            lib_curves
+                .get_mut(&m)
+                .unwrap()
+                .push(lmap.remove(&m).unwrap());
+            zen_curves
+                .get_mut(&m)
+                .unwrap()
+                .push(zmap.remove(&m).unwrap());
         }
     }
 
@@ -859,9 +972,13 @@ fn run_quality_part(imgs: &[Img]) {
 
     let comps = [
         ("zen m0 vs lib m0", 0u8, 0u8),
+        ("zen m1 vs lib m1", 1, 1),
+        ("zen m2 vs lib m2", 2, 2),
+        ("zen m3 vs lib m3", 3, 3),
         ("zen m4 vs lib m4", 4, 4),
         ("zen m5 vs lib m5", 5, 5),
         ("zen m6 vs lib m6", 6, 6),
+        ("zen m3 vs lib m4", 3, 4),
         ("zen m4 vs lib m6", 4, 6),
         ("zen m5 vs lib m6", 5, 6),
     ];
@@ -1027,7 +1144,7 @@ fn main() {
     if part == "all" || part == "quality" {
         run_quality_part(&imgs);
     }
-    if part == "all" || part == "speed" {
+    if part == "all" || part == "speed" || part == "lossy" {
         run_speed_parts(&imgs);
     }
     if part == "all" || part == "speed" || part == "lossless" {

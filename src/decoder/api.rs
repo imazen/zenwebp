@@ -524,7 +524,7 @@ impl<'a> DecodeRequest<'a> {
     /// [`PixelFormat`](zenpixels::PixelFormat) and [`ColorOrigin`](zenpixels::ColorOrigin)
     /// when present; otherwise tags the buffer as sRGB.
     ///
-    /// For flat raw byte tuples `(Vec<u8>, u32, u32)`, use [`crate::oneshot`].
+    /// Returns a color-tagged [`zenpixels::PixelBuf`].
     pub fn decode(self) -> DecodeResult<zenpixels::PixelBuf> {
         self.decode_format_buf(None, false)
     }
@@ -619,15 +619,15 @@ impl<'a> DecodeRequest<'a> {
     /// cancellation (for example, VP8 decoded before an invalid `ALPH` chunk),
     /// `output` may contain partial decoded rows.
     ///
-    /// Returns the decoded image's authoritative [`zenpixels::PixelFormat`]
-    /// (with the embedded `ICCP` profile when present, or sRGB otherwise).
-    /// Note that `output` and its owning buffer retain their prior format,
-    /// `ColorOrigin`, and pending `Orientation` metadata; if you need those
-    /// tags alongside the pixels, prefer [`Self::decode`] / [`crate::decoder::decode`].
+    /// Returns the decoded image's authoritative [`DecodedInfo`] (format,
+    /// [`ColorOrigin`](zenpixels::ColorOrigin), and pending EXIF
+    /// [`Orientation`](zenpixels::Orientation)). Note that `output` and its
+    /// owning buffer retain their prior metadata; apply the returned
+    /// [`DecodedInfo`] when wrapping or forwarding the buffer.
     pub fn decode_into(
         self,
         output: &mut zenpixels::PixelViewMut<'_>,
-    ) -> DecodeResult<zenpixels::PixelFormat> {
+    ) -> DecodeResult<DecodedInfo> {
         let layout = output.format().layout();
         let format = if layout == zenpixels::SampleLayout::RGBA8 {
             OutputFormat::Rgba
@@ -674,8 +674,13 @@ impl<'a> DecodeRequest<'a> {
             ))));
         }
         let output_bytes = decoder.packed_size(format)?;
-        let (spec, _, _) =
+        let (spec, origin, orientation) =
             decoder.decoded_color_and_orientation(layout, premultiplied, output_bytes)?;
+        let info = DecodedInfo {
+            format: spec,
+            color_origin: origin,
+            orientation,
+        };
 
         // VP8L's alpha hint can be false. Both strided and banded Opaque
         // views must remain untouched until we have inspected actual alpha.
@@ -688,7 +693,7 @@ impl<'a> DecodeRequest<'a> {
                 if premultiplied {
                     decoder.premultiply(dst, stride)?;
                 }
-                return Ok(spec);
+                return Ok(info);
             }
         }
 
@@ -706,7 +711,7 @@ impl<'a> DecodeRequest<'a> {
             check_cancel(self.stop, self.pulse)?;
             dst.copy_from_slice(src);
         }
-        Ok(spec)
+        Ok(info)
     }
 
     fn decode_format_buf(
@@ -724,7 +729,7 @@ impl<'a> DecodeRequest<'a> {
             OutputFormat::Bgra => zenpixels::SampleLayout::BGRA8,
             OutputFormat::Argb => {
                 return Err(at!(DecodeError::InvalidParameter(String::from(
-                    "ARGB8 has no zenpixels::SampleLayout; use oneshot::decode_argb"
+                    "ARGB8 has no zenpixels::SampleLayout"
                 ))));
             }
         };
@@ -782,33 +787,6 @@ impl<'a> DecodeRequest<'a> {
         Ok(buf)
     }
 
-    /// Decode directly into a caller-supplied raw slice with pixel stride.
-    ///
-    /// Used by `crate::oneshot::decode_*_into` so raw-buffer adaptation lives
-    /// only in the `oneshot` layer with a single header walk. Validates
-    /// embedded ICC profile compatibility *before* writing any bytes
-    /// (matching the core `decoder::*` / `oneshot::decode_*` policy).
-    pub(crate) fn decode_into_raw_pixels(
-        self,
-        output: &mut [u8],
-        stride_pixels: u32,
-        format: OutputFormat,
-    ) -> DecodeResult<(u32, u32)> {
-        let mut decoder = self.open()?;
-        let (w, h) = decoder.dimensions();
-        let bpp = format.bpp();
-        let dst_stride = validate_output_stride(output.len(), w, h, bpp, Some(stride_pixels))?;
-        let layout = match format {
-            OutputFormat::Rgb => zenpixels::SampleLayout::RGB8,
-            OutputFormat::Rgba | OutputFormat::Argb => zenpixels::SampleLayout::RGBA8,
-            OutputFormat::Bgr => zenpixels::SampleLayout::BGR8,
-            OutputFormat::Bgra => zenpixels::SampleLayout::BGRA8,
-        };
-        decoder.decoded_color_and_orientation(layout, false, decoder.packed_size(format)?)?;
-        decoder.read_packed_into(output, dst_stride, format)?;
-        Ok((w, h))
-    }
-
     /// Decode directly into a packed buffer in any supported [`OutputFormat`].
     ///
     /// Static VP8 and VP8L images decode in a single pass and single allocation
@@ -847,18 +825,39 @@ impl<'a> DecodeRequest<'a> {
         ImageInfo::from_webp(self.data)
     }
 
-    /// Decode to YUV 4:2:0 planes.
+    /// Decode to a [`zenpixels::PlanarBuf`] containing Y, Cb, and Cr 4:2:0 planes.
+    ///
+    /// Tags the returned buffer with WebP VP8's native YCbCr 4:2:0 metadata
+    /// ([`ChromaSiting::Center`](zenpixels::ChromaSiting::Center),
+    /// [`MatrixCoefficients::BT601`](zenpixels::MatrixCoefficients::BT601),
+    /// [`SignalRange::Narrow`](zenpixels::SignalRange::Narrow)), the embedded
+    /// `ICCP` profile (or `ColorSpace::SRGB` when untagged),
+    /// [`ColorOrigin`](zenpixels::ColorOrigin), and pending EXIF
+    /// [`Orientation`](zenpixels::Orientation).
     ///
     /// For lossy VP8 images, returns native YUV planes without upsampling. For
     /// lossless VP8L images, decodes to RGB and converts with libwebp's exact
-    /// RGB→YUV import. Animated files are refused.
+    /// RGB→YUV import (ignoring alpha). Animated files are refused.
     ///
     /// Honors the request's [`Limits`](super::limits::Limits), `stop`, and
     /// `pulse` controls (#78-B).
-    pub fn decode_yuv420(self) -> DecodeResult<YuvPlanes> {
+    pub fn decode_yuv420(self) -> DecodeResult<zenpixels::PlanarBuf> {
         let mut decoder = self.open()?;
         refuse_animation(&decoder)?;
         let (w, h) = decoder.dimensions();
+        let uv_w = w.div_ceil(2);
+        let uv_h = h.div_ceil(2);
+        let tight_bytes = (w as usize).saturating_mul(h as usize).saturating_add(
+            (uv_w as usize)
+                .saturating_mul(uv_h as usize)
+                .saturating_mul(2),
+        );
+        decoder.limits.check_memory(tight_bytes)?;
+        let (spec, origin, orientation) = decoder.decoded_color_and_orientation(
+            zenpixels::SampleLayout::RGB8,
+            false,
+            tight_bytes,
+        )?;
         let (y, u, v) = if decoder.is_lossy()
             && let Some(range) = decoder.chunks.get(&WebPRiffChunk::VP8)
         {
@@ -895,7 +894,7 @@ impl<'a> DecodeRequest<'a> {
                 self.pulse,
             )?
         };
-        decoder.tight_yuv(y, u, v)
+        decoder.tight_yuv_planar(y, u, v, spec.color().clone(), origin, orientation)
     }
 
     /// Decode lossy VP8 to RGB.
@@ -2402,38 +2401,6 @@ fn emit_rows_for_format(format: OutputFormat) -> EmitRowsFn {
     }
 }
 
-/// Validate output buffer length and pixel stride, returning `dst_stride` in bytes.
-fn validate_output_stride(
-    output_len: usize,
-    w: u32,
-    h: u32,
-    bpp: usize,
-    stride_pixels: Option<u32>,
-) -> DecodeResult<usize> {
-    let wu = w as usize;
-    let hu = h as usize;
-    let stride_px = stride_pixels.unwrap_or(w) as usize;
-    if stride_px < wu {
-        return Err(at!(DecodeError::InvalidParameter(format!(
-            "stride_pixels {} < width {}",
-            stride_px, w
-        ))));
-    }
-    let dst_stride = stride_px
-        .checked_mul(bpp)
-        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-    let required = dst_stride
-        .checked_mul(hu)
-        .ok_or_else(|| at!(DecodeError::ImageTooLarge))?;
-    if output_len < required {
-        return Err(at!(DecodeError::InvalidParameter(format!(
-            "output buffer too small: got {}, need {}",
-            output_len, required
-        ))));
-    }
-    Ok(dst_stride)
-}
-
 /// Validate output buffer length and arbitrary byte stride, returning `dst_stride_bytes`.
 ///
 /// Matches `zenpixels` strided-slice bounds: `dst_stride_bytes >= w * bpp` and, for `h > 0`,
@@ -2602,7 +2569,7 @@ impl WebPDecoder<'_> {
 
 // ============================================================================
 // Core zenpixels-native free decode functions
-// (Raw flat-buffer adapters live in `crate::oneshot`.)
+// Core color- and orientation-tagged free functions.
 // ============================================================================
 
 /// Decode WebP data to its native pixel format as a [`zenpixels::PixelBuf`].
@@ -2623,10 +2590,43 @@ pub fn decode(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
     DecodeRequest::new(&DecodeConfig::default(), data).decode()
 }
 
+/// Authoritative format, color origin, and pending orientation metadata
+/// returned by [`DecodeRequest::decode_into`], [`decode_into`], and
+/// [`StreamingDecoder::finish_into`](super::StreamingDecoder::finish_into).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DecodedInfo {
+    format: zenpixels::PixelFormat,
+    color_origin: zenpixels::ColorOrigin,
+    orientation: zenpixels::Orientation,
+}
+
+impl DecodedInfo {
+    /// Authoritative decoded [`zenpixels::PixelFormat`] (layout, color space, and alpha mode).
+    #[inline]
+    #[must_use]
+    pub fn format(&self) -> &zenpixels::PixelFormat {
+        &self.format
+    }
+
+    /// Original container color signaling ([`zenpixels::ColorOrigin`]).
+    #[inline]
+    #[must_use]
+    pub fn color_origin(&self) -> &zenpixels::ColorOrigin {
+        &self.color_origin
+    }
+
+    /// Pending EXIF [`zenpixels::Orientation`] parsed from the container.
+    #[inline]
+    #[must_use]
+    pub fn orientation(&self) -> zenpixels::Orientation {
+        self.orientation
+    }
+}
+
 /// Decode WebP data to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGBA8`](zenpixels::SampleLayout::RGBA8).
 ///
 /// Attaches the embedded ICC profile (`ICCP` chunk) when present or sRGB otherwise.
-/// For a flat `(Vec<u8>, u32, u32)` tuple, use [`crate::oneshot::decode_rgba`].
 #[track_caller]
 pub fn decode_rgba(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
     DecodeRequest::new(&DecodeConfig::default(), data).decode_rgba()
@@ -2635,7 +2635,6 @@ pub fn decode_rgba(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
 /// Decode WebP data to a [`zenpixels::PixelBuf`] in [`SampleLayout::RGB8`](zenpixels::SampleLayout::RGB8).
 ///
 /// Attaches the embedded ICC profile (`ICCP` chunk) when present or sRGB otherwise.
-/// For a flat `(Vec<u8>, u32, u32)` tuple, use [`crate::oneshot::decode_rgb`].
 #[track_caller]
 pub fn decode_rgb(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
     DecodeRequest::new(&DecodeConfig::default(), data).decode_rgb()
@@ -2646,12 +2645,14 @@ pub fn decode_rgb(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
 /// Supports `RGB8`, `RGBA8`, `BGR8`, and `BGRA8` (including premultiplied alpha
 /// on alpha layouts), both single-slab strided and banded views.
 ///
-/// Returns the decoded image's authoritative [`zenpixels::PixelFormat`].
+/// Returns the decoded image's authoritative [`DecodedInfo`] (format,
+/// [`ColorOrigin`](zenpixels::ColorOrigin), and pending EXIF
+/// [`Orientation`](zenpixels::Orientation)).
 #[track_caller]
 pub fn decode_into(
     data: &[u8],
     output: &mut zenpixels::PixelViewMut<'_>,
-) -> DecodeResult<zenpixels::PixelFormat> {
+) -> DecodeResult<DecodedInfo> {
     DecodeRequest::new(&DecodeConfig::default(), data).decode_into(output)
 }
 
@@ -2787,94 +2788,9 @@ impl core::fmt::Display for BitstreamFormat {
     }
 }
 
-/// Decoded YUV 4:2:0 planar image data.
-///
-/// Contains separate Y, U, and V planes at their native resolutions.
-/// Y is full resolution, U and V are half resolution in each dimension.
-#[derive(Debug, Clone)]
-pub struct YuvPlanes {
-    /// Luma plane (full resolution).
-    pub y: Vec<u8>,
-    /// Chroma blue plane (half resolution in each dimension).
-    pub u: Vec<u8>,
-    /// Chroma red plane (half resolution in each dimension).
-    pub v: Vec<u8>,
-    /// Width of the luma plane in pixels.
-    pub y_width: u32,
-    /// Height of the luma plane in pixels.
-    pub y_height: u32,
-    /// Width of each chroma plane in pixels.
-    pub uv_width: u32,
-    /// Height of each chroma plane in pixels.
-    pub uv_height: u32,
-}
-
-impl YuvPlanes {
-    /// Borrow these planes as a zero-copy [`zenpixels::PlanarView`].
-    ///
-    /// Tags the view with WebP VP8's native YCbCr 4:2:0 metadata:
-    /// [`ChromaSiting::Center`](zenpixels::ChromaSiting::Center),
-    /// [`MatrixCoefficients::BT601`](zenpixels::MatrixCoefficients::BT601), and
-    /// [`SignalRange::Narrow`](zenpixels::SignalRange::Narrow).
-    pub fn as_planar_view(
-        &self,
-    ) -> core::result::Result<zenpixels::PlanarView<'_>, whereat::At<zenpixels::BufferError>> {
-        use zenpixels::{
-            ChromaSiting, MatrixCoefficients, PlanarView, PlaneFormat, PlaneRole, PlaneView,
-            SampleType, SignalRange,
-        };
-        let y_fmt = PlaneFormat::new(PlaneRole::Y, SampleType::U8);
-        let u_fmt = PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420();
-        let v_fmt = PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420();
-        let y = PlaneView::from_bytes(&self.y, self.y_width, self.y_height, y_fmt)?;
-        let u = PlaneView::from_bytes(&self.u, self.uv_width, self.uv_height, u_fmt)?;
-        let v = PlaneView::from_bytes(&self.v, self.uv_width, self.uv_height, v_fmt)?;
-        Ok(PlanarView::new_with_crop_origin(
-            self.y_width,
-            self.y_height,
-            (0, 0),
-            ChromaSiting::Center,
-            &[y, u, v],
-        )?
-        .with_matrix_coefficients(MatrixCoefficients::BT601)
-        .with_range_override(SignalRange::Narrow))
-    }
-
-    /// Move these planes into an owned [`zenpixels::PlanarBuf`] without copying pixel data.
-    ///
-    /// Tags the buffer with WebP VP8's native YCbCr 4:2:0 metadata:
-    /// [`ChromaSiting::Center`](zenpixels::ChromaSiting::Center),
-    /// [`MatrixCoefficients::BT601`](zenpixels::MatrixCoefficients::BT601), and
-    /// [`SignalRange::Narrow`](zenpixels::SignalRange::Narrow).
-    pub fn into_planar_buf(
-        self,
-    ) -> core::result::Result<zenpixels::PlanarBuf, whereat::At<zenpixels::BufferError>> {
-        use zenpixels::{
-            ChromaSiting, MatrixCoefficients, PlanarBuf, PlaneBuf, PlaneFormat, PlaneRole,
-            SampleType, SignalRange,
-        };
-        let y_fmt = PlaneFormat::new(PlaneRole::Y, SampleType::U8);
-        let u_fmt = PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420();
-        let v_fmt = PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420();
-        let y = PlaneBuf::from_samples(self.y, self.y_width, self.y_height, y_fmt)?;
-        let u = PlaneBuf::from_samples(self.u, self.uv_width, self.uv_height, u_fmt)?;
-        let v = PlaneBuf::from_samples(self.v, self.uv_width, self.uv_height, v_fmt)?;
-        Ok(PlanarBuf::new_with_crop_origin(
-            self.y_width,
-            self.y_height,
-            (0, 0),
-            ChromaSiting::Center,
-            alloc::vec![y, u, v],
-        )?
-        .with_matrix_coefficients(MatrixCoefficients::BT601)
-        .with_range_override(SignalRange::Narrow))
-    }
-}
-
 /// Decode WebP data to a [`zenpixels::PixelBuf`] in [`SampleLayout::BGRA8`](zenpixels::SampleLayout::BGRA8).
 ///
 /// Attaches the embedded ICC profile (`ICCP` chunk) when present or sRGB otherwise.
-/// For a flat `(Vec<u8>, u32, u32)` tuple, use [`crate::oneshot::decode_bgra`].
 #[track_caller]
 pub fn decode_bgra(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
     DecodeRequest::new(&DecodeConfig::default(), data).decode_bgra()
@@ -2883,29 +2799,41 @@ pub fn decode_bgra(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
 /// Decode WebP data to a [`zenpixels::PixelBuf`] in [`SampleLayout::BGR8`](zenpixels::SampleLayout::BGR8).
 ///
 /// Attaches the embedded ICC profile (`ICCP` chunk) when present or sRGB otherwise.
-/// For a flat `(Vec<u8>, u32, u32)` tuple, use [`crate::oneshot::decode_bgr`].
 #[track_caller]
 pub fn decode_bgr(data: &[u8]) -> DecodeResult<zenpixels::PixelBuf> {
     DecodeRequest::new(&DecodeConfig::default(), data).decode_bgr()
 }
 
-/// Decode WebP data to raw YUV 4:2:0 planes.
+/// Decode WebP data to a [`zenpixels::PlanarBuf`] containing Y, Cb, and Cr 4:2:0 planes.
+///
+/// Tags the buffer with WebP VP8's native YCbCr 4:2:0 metadata
+/// ([`ChromaSiting::Center`](zenpixels::ChromaSiting::Center),
+/// [`MatrixCoefficients::BT601`](zenpixels::MatrixCoefficients::BT601),
+/// [`SignalRange::Narrow`](zenpixels::SignalRange::Narrow)), the embedded
+/// `ICCP` profile (or `ColorSpace::SRGB` when untagged),
+/// [`ColorOrigin`](zenpixels::ColorOrigin), and pending EXIF
+/// [`Orientation`](zenpixels::Orientation).
 ///
 /// For VP8 lossy images, returns the native YUV planes without upsampling.
 /// For VP8L lossless images, decodes to RGB, then converts with libwebp's
 /// encoder RGB->YUV import, as libwebp does after 1.6.0. Animated files are
 /// refused, as libwebp does.
-///
-/// # Returns
-/// [`YuvPlanes`] containing separate Y, U, and V buffers.
 #[track_caller]
-pub fn decode_yuv420(data: &[u8]) -> DecodeResult<YuvPlanes> {
+pub fn decode_yuv420(data: &[u8]) -> DecodeResult<zenpixels::PlanarBuf> {
     DecodeRequest::new(&DecodeConfig::default(), data).decode_yuv420()
 }
 
 impl WebPDecoder<'_> {
     // Both VP8 and the lossless RGB import produce macroblock-padded planes.
-    fn tight_yuv(&self, mut y: Vec<u8>, mut u: Vec<u8>, mut v: Vec<u8>) -> DecodeResult<YuvPlanes> {
+    fn tight_yuv_planar(
+        &self,
+        mut y: Vec<u8>,
+        mut u: Vec<u8>,
+        mut v: Vec<u8>,
+        color: zenpixels::ColorSpace,
+        origin: zenpixels::ColorOrigin,
+        orientation: zenpixels::Orientation,
+    ) -> DecodeResult<zenpixels::PlanarBuf> {
         let (w, h) = self.dimensions();
         let uv_w = w.div_ceil(2);
         let uv_h = h.div_ceil(2);
@@ -2944,15 +2872,35 @@ impl WebPDecoder<'_> {
             }
             (y, u, v) = (luma, cb, cr);
         }
-        Ok(YuvPlanes {
-            y,
-            u,
-            v,
-            y_width: w,
-            y_height: h,
-            uv_width: uv_w,
-            uv_height: uv_h,
-        })
+        use zenpixels::{
+            ChromaSiting, MatrixCoefficients, PlanarBuf, PlaneBuf, PlaneFormat, PlaneRole,
+            SampleType, SignalRange,
+        };
+        let y_fmt = PlaneFormat::new(PlaneRole::Y, SampleType::U8);
+        let u_fmt = PlaneFormat::new(PlaneRole::Cb, SampleType::U8).with_subsampling_420();
+        let v_fmt = PlaneFormat::new(PlaneRole::Cr, SampleType::U8).with_subsampling_420();
+        let map_buf = |e: whereat::At<zenpixels::BufferError>| {
+            e.at()
+                .at_crate(crate::at_crate_info())
+                .map_error(|err| DecodeError::InvalidParameter(alloc::format!("{err}")))
+        };
+        let yp = PlaneBuf::from_samples(y, w, h, y_fmt).map_err(map_buf)?;
+        let up = PlaneBuf::from_samples(u, uv_w, uv_h, u_fmt).map_err(map_buf)?;
+        let vp = PlaneBuf::from_samples(v, uv_w, uv_h, v_fmt).map_err(map_buf)?;
+        let mut buf = PlanarBuf::new_with_crop_origin(
+            w,
+            h,
+            (0, 0),
+            ChromaSiting::Center,
+            alloc::vec![yp, up, vp],
+        )
+        .map_err(map_buf)?
+        .with_matrix_coefficients(MatrixCoefficients::BT601)
+        .with_range_override(SignalRange::Narrow)
+        .with_color(color)
+        .with_origin(origin);
+        buf.set_orientation(orientation);
+        Ok(buf)
     }
 }
 
@@ -3222,8 +3170,18 @@ mod yuv420_config_tests {
         let ok = DecodeRequest::new(&DecodeConfig::default(), &webp)
             .decode_yuv420()
             .expect("32x32 decodes under default limits");
-        assert_eq!((ok.y_width, ok.y_height), (32, 32));
-        assert_eq!(ok.y.len(), 32 * 32);
+        assert_eq!((ok.width(), ok.height()), (32, 32));
+        assert_eq!(
+            ok.as_view()
+                .ycbcra_planes()
+                .unwrap()
+                .0
+                .as_strided()
+                .unwrap()
+                .0
+                .len(),
+            32 * 32
+        );
 
         let tight = DecodeConfig::default().limits(Limits::default().max_dimensions(8, 8));
         assert!(
@@ -3240,7 +3198,13 @@ mod yuv420_config_tests {
         let planes = |pref: AllocPreference| {
             let cfg = DecodeConfig::default().limits(Limits::default().with_alloc_pref(pref));
             let p = DecodeRequest::new(&cfg, &webp).decode_yuv420().unwrap();
-            (p.y, p.u, p.v)
+            let v = p.as_view();
+            let (y, u, cr, _) = v.ycbcra_planes().unwrap();
+            (
+                y.as_strided().unwrap().0.to_vec(),
+                u.as_strided().unwrap().0.to_vec(),
+                cr.as_strided().unwrap().0.to_vec(),
+            )
         };
         let base = planes(AllocPreference::CodecDefault);
         assert_eq!(base, planes(AllocPreference::Fallible));
@@ -3344,7 +3308,7 @@ mod byte_stride_and_format_tests {
     }
 
     #[test]
-    fn decode_format_and_odd_byte_strides_match_oneshot() {
+    fn decode_format_and_odd_byte_strides_match_decoder() {
         let formats = [
             OutputFormat::Rgb,
             OutputFormat::Rgba,
@@ -3357,15 +3321,37 @@ mod byte_stride_and_format_tests {
         for (label, webp) in fixtures() {
             for fmt in formats {
                 let (expected, ew, eh) = match fmt {
-                    OutputFormat::Rgb => crate::oneshot::decode_rgb(&webp).unwrap(),
-                    OutputFormat::Rgba => crate::oneshot::decode_rgba(&webp).unwrap(),
-                    OutputFormat::Bgr => crate::oneshot::decode_bgr(&webp).unwrap(),
-                    OutputFormat::Bgra => crate::oneshot::decode_bgra(&webp).unwrap(),
-                    OutputFormat::Argb => crate::oneshot::decode_argb(&webp).unwrap(),
+                    OutputFormat::Rgb => {
+                        let b = crate::decoder::decode_rgb(&webp).unwrap();
+                        let (w, h) = (b.width(), b.height());
+                        (b.into_vec::<u8>().unwrap(), w, h)
+                    }
+                    OutputFormat::Rgba => {
+                        let b = crate::decoder::decode_rgba(&webp).unwrap();
+                        let (w, h) = (b.width(), b.height());
+                        (b.into_vec::<u8>().unwrap(), w, h)
+                    }
+                    OutputFormat::Bgr => {
+                        let b = crate::decoder::decode_bgr(&webp).unwrap();
+                        let (w, h) = (b.width(), b.height());
+                        (b.into_vec::<u8>().unwrap(), w, h)
+                    }
+                    OutputFormat::Bgra => {
+                        let b = crate::decoder::decode_bgra(&webp).unwrap();
+                        let (w, h) = (b.width(), b.height());
+                        (b.into_vec::<u8>().unwrap(), w, h)
+                    }
+                    OutputFormat::Argb => {
+                        let b = crate::decoder::decode_rgba(&webp).unwrap();
+                        let (w, h) = (b.width(), b.height());
+                        let mut v = b.into_vec::<u8>().unwrap();
+                        crate::packed_pixels::rgba_to_argb_inplace(&mut v).unwrap();
+                        (v, w, h)
+                    }
                 };
                 assert_eq!((ew, eh), (W, H), "{label} {fmt:?}");
 
-                // Packed decode_format must match oneshot bit-for-bit.
+                // Packed decode_format must match decoder::decode_* bit-for-bit.
                 let (got, gw, gh) = DecodeRequest::new(&cfg, &webp).decode_format(fmt).unwrap();
                 assert_eq!((gw, gh), (W, H), "{label} {fmt:?}");
                 assert_eq!(got, expected, "decode_format mismatch on {label} {fmt:?}");

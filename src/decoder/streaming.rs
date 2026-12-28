@@ -229,12 +229,13 @@ impl StreamingDecoder {
     /// Consume the decoder and decode directly into a caller-owned
     /// [`zenpixels::PixelViewMut`].
     ///
-    /// Returns the decoded image's authoritative [`zenpixels::PixelFormat`],
-    /// or an error if data is incomplete.
+    /// Returns the decoded image's authoritative
+    /// [`DecodedInfo`](super::DecodedInfo) (format, color origin, and pending
+    /// EXIF orientation), or an error if data is incomplete.
     pub fn finish_into(
         self,
         output: &mut zenpixels::PixelViewMut<'_>,
-    ) -> DecodeResult<zenpixels::PixelFormat> {
+    ) -> DecodeResult<super::DecodedInfo> {
         self.ensure_complete().at()?;
         super::api::DecodeRequest::new(&self.config, &self.buf).decode_into(output)
     }

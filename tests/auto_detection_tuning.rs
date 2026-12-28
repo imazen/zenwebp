@@ -52,7 +52,9 @@ fn encode_wpx_bytes(rgb: &[u8], w: u32, h: u32, preset: webpx::Preset) -> Vec<u8
 }
 
 fn ssim2(original_rgb: &[u8], webp_bytes: &[u8], w: u32, h: u32) -> f64 {
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgb(webp_bytes).unwrap();
+    let __decoded_buf = zenwebp::decoder::decode_rgb(webp_bytes).unwrap();
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     ssim2_metric::score_rgb8(original_rgb, &decoded, w, h).unwrap()
 }
@@ -61,7 +63,9 @@ fn butteraugli_score(original_rgb: &[u8], webp_bytes: &[u8], w: u32, h: u32) -> 
     use butteraugli::{ButteraugliParams, RGB8, butteraugli};
     use imgref::Img;
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgb(webp_bytes).unwrap();
+    let __decoded_buf = zenwebp::decoder::decode_rgb(webp_bytes).unwrap();
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     // Convert to RGB8 pixel slices

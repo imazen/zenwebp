@@ -99,8 +99,10 @@ fn finish_rgba_into_matches() {
     let mut out = vec![0u8; (w * h * 4) as usize];
     let fmt_rgba = zenpixels::PixelFormat::RGBA8_SRGB;
     let mut dst = zenpixels::PixelViewMut::from_bytes(&mut out, w, h, &fmt_rgba).unwrap();
-    let fmt = dec.finish_into(&mut dst).unwrap();
-    assert_eq!(fmt, *reference.format());
+    let info = dec.finish_into(&mut dst).unwrap();
+    assert_eq!(info.format(), reference.format());
+    assert_eq!(info.color_origin(), reference.origin());
+    assert_eq!(info.orientation(), reference.orientation());
     assert_eq!(out.as_slice(), reference.as_contiguous_bytes().unwrap());
 }
 

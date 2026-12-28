@@ -12,12 +12,12 @@ set -euo pipefail
 #   LIMIT=2 ./benchmarks/libwebp-study/run.sh          # Quick smoke test (2 images/category)
 #
 # Optional env vars:
-#   LIBWEBP_COMMIT    Pinned upstream libwebp commit (default: 8d94efe)
+#   LIBWEBP_COMMIT    Pinned upstream libwebp ref/commit (default: v1.6.0; use 7dbad401 for main)
 #   LIBWEBP_STUDY_DIR Directory to clone & build libwebp (default: /tmp/libwebp-study)
 #   CODEC_CORPUS_DIR  Existing imazen/codec-corpus checkout (auto-fetched via codec-corpus if unset)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LIBWEBP_COMMIT="${LIBWEBP_COMMIT:-8d94efe}"
+LIBWEBP_COMMIT="${LIBWEBP_COMMIT:-v1.6.0}"
 LIBWEBP_STUDY_DIR="${LIBWEBP_STUDY_DIR:-/tmp/libwebp-study}"
 export LIBWEBP_STUDY_DIR
 
@@ -26,10 +26,12 @@ if [[ ! -d "$LIBWEBP_STUDY_DIR/.git" ]]; then
     git clone --quiet https://chromium.googlesource.com/webm/libwebp "$LIBWEBP_STUDY_DIR"
 fi
 
-CURRENT_REV="$(git -C "$LIBWEBP_STUDY_DIR" rev-parse --short HEAD 2>/dev/null || true)"
-if [[ "$CURRENT_REV" != "${LIBWEBP_COMMIT:0:${#CURRENT_REV}}" ]]; then
-    git -C "$LIBWEBP_STUDY_DIR" fetch --quiet origin
+WANT_REV="$(git -C "$LIBWEBP_STUDY_DIR" rev-parse --verify "${LIBWEBP_COMMIT}^{commit}" 2>/dev/null || true)"
+CURRENT_REV="$(git -C "$LIBWEBP_STUDY_DIR" rev-parse HEAD 2>/dev/null || true)"
+if [[ -z "$WANT_REV" || "$CURRENT_REV" != "$WANT_REV" ]]; then
+    git -C "$LIBWEBP_STUDY_DIR" fetch --quiet --tags origin
     git -C "$LIBWEBP_STUDY_DIR" checkout --quiet "$LIBWEBP_COMMIT"
+    rm -rf "$LIBWEBP_STUDY_DIR/build"
 fi
 
 if [[ ! -f "$LIBWEBP_STUDY_DIR/build/libwebp.a" ]]; then

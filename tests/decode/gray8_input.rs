@@ -61,7 +61,9 @@ fn lossless_l8_roundtrip_is_byte_exact() {
         .encode()
         .expect("lossless L8 encode");
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     for (i, px) in decoded.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(
@@ -82,7 +84,9 @@ fn lossy_l8_roundtrip_within_tolerance_and_neutral_chroma() {
         .encode()
         .expect("lossy L8 encode");
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     // Decoded output must be true grayscale (R=G=B) — confirms the chroma
@@ -126,7 +130,9 @@ fn zencodec_gray8_passthrough_lossless_byte_exact() {
         .data()
         .to_vec();
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&bytes).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&bytes).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     for (i, px) in decoded.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(
@@ -164,7 +170,9 @@ fn zencodec_gray8_padded_stride_lossless_byte_exact() {
         .data()
         .to_vec();
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&bytes).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&bytes).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     for (i, px) in decoded.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(
@@ -251,7 +259,9 @@ fn lossless_la8_no_larger_than_gray_expanded_rgba() {
 
     // And it must still round-trip byte-exactly (exact=true keeps RGB under
     // transparent pixels).
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&la8_webp).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&la8_webp).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     for (i, px) in decoded.as_chunks::<4>().0.iter().enumerate() {
         assert_eq!(

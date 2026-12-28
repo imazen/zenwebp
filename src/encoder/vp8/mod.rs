@@ -364,45 +364,54 @@ struct QuantizedMbCoeffs {
 }
 
 impl QuantizedMbCoeffs {
-    /// Pre-allocated zero coefficients for skipped macroblocks.
-    const ZERO: Self = Self {
-        y2_zigzag: [0; 16],
-        y1_zigzag: [[0; 16]; 16],
-        u_zigzag: [[0; 16]; 4],
-        v_zigzag: [[0; 16]; 4],
-    };
+    /// Check if all coefficients are zero from direct references (avoids
+    /// copying 800 bytes into a `QuantizedMbCoeffs` temporary).
+    #[inline]
+    fn is_all_zero_parts(
+        is_i4: bool,
+        first_coeff_y1: usize,
+        y2_zigzag: &[i16; 16],
+        y1_zigzag: &[[i16; 16]; 16],
+        u_zigzag: &[[i16; 16]; 4],
+        v_zigzag: &[[i16; 16]; 4],
+    ) -> bool {
+        let mut acc: u32 = 0;
+        if !is_i4 {
+            for &c in y2_zigzag {
+                acc |= c as u32;
+            }
+        }
+        for block in y1_zigzag {
+            for &c in &block[first_coeff_y1..] {
+                acc |= c as u32;
+            }
+        }
+        for block in u_zigzag {
+            for &c in block {
+                acc |= c as u32;
+            }
+        }
+        for block in v_zigzag {
+            for &c in block {
+                acc |= c as u32;
+            }
+        }
+        acc == 0
+    }
 
     /// Check if all coefficients are zero (for skip detection).
     /// Uses bitwise OR accumulator — faster than iterating with early-exit
     /// because it avoids branch mispredictions on the common non-zero case.
     #[inline]
     fn is_all_zero(&self, is_i4: bool, first_coeff_y1: usize) -> bool {
-        let mut acc: u32 = 0;
-        // Check Y2 (only for I16 mode)
-        if !is_i4 {
-            for &c in &self.y2_zigzag {
-                acc |= c as u32;
-            }
-        }
-        // Check Y1 blocks
-        for block in &self.y1_zigzag {
-            for &c in &block[first_coeff_y1..] {
-                acc |= c as u32;
-            }
-        }
-        // Check U blocks
-        for block in &self.u_zigzag {
-            for &c in block {
-                acc |= c as u32;
-            }
-        }
-        // Check V blocks
-        for block in &self.v_zigzag {
-            for &c in block {
-                acc |= c as u32;
-            }
-        }
-        acc == 0
+        Self::is_all_zero_parts(
+            is_i4,
+            first_coeff_y1,
+            &self.y2_zigzag,
+            &self.y1_zigzag,
+            &self.u_zigzag,
+            &self.v_zigzag,
+        )
     }
 
     /// Returns true if this MB matches libwebp's "blocky I16" gating
@@ -600,6 +609,14 @@ struct Vp8Encoder<'a> {
     /// `cfg(debug_assertions)` but kept on the struct unconditionally so
     /// the field offsets match between debug and release builds.
     verified_trellis_reuse: bool,
+    /// Whether to compute per-MB source-vs-recon SSE for `EncodeStats.psnr` /
+    /// `target_psnr` (mirrors libwebp's `pic->stats != NULL` gate).
+    compute_psnr: bool,
+    /// True once `fast_probe_stat_limit` (m0, 25% of MBs) has finalized
+    /// probabilities & skip flag, flushed the buffered prefix into
+    /// `partitions[0]`, and switched the remaining 75% of MBs to direct
+    /// arithmetic coding without `TokenBuffer` overhead.
+    direct_emit_active: bool,
 }
 
 impl<'a> Vp8Encoder<'a> {
@@ -623,6 +640,8 @@ impl<'a> Vp8Encoder<'a> {
             proba_stats: ProbaStats::new(),
             fast_probe_stat_limit: None,
             fast_probe_snapshot: None,
+            compute_psnr: true,
+            direct_emit_active: false,
             fast_probe_skip_count: None,
             updated_probs: None,
             level_costs: LevelCosts::new(),
@@ -893,11 +912,11 @@ impl<'a> Vp8Encoder<'a> {
     /// `StoreMaxDelta` from `PickBestIntra16` — the RD path (method >= 3); at
     /// m0-2 (`RefineUsingDistortion`/`SimpleQuantize`) it never accumulates, so
     /// `max_edge` stays 0 and the filter is left at its analysis-time level.
-    /// zenwebp historically accumulated at all methods (helps smooth-gradient
-    /// filtering at low q — #44); under StrictLibwebpParity we restrict it to
-    /// the RD path to match libwebp's per-segment filter levels at m0-2.
+    /// (At m0-2 `intra16_d` is pre-quantization `SSE(src, pred)` rather than
+    /// post-quantization `SSE(src, recon)`, so firing the gate there over-bumps
+    /// the loop filter and degrades perceptual quality at m2.)
     fn store_max_edge_active(&self) -> bool {
-        self.method >= 3 || self.cost_model != super::api::CostModel::StrictLibwebpParity
+        self.method >= 3
     }
 
     fn store_max_delta(&mut self, segment_id: usize, y2_zigzag: &[i16; 16]) {
@@ -1457,10 +1476,12 @@ impl<'a> Vp8Encoder<'a> {
         crate::decoder::yuv::pad_yuv_mb_edges(y_bytes, u_bytes, v_bytes, w, h);
     }
 
-    /// Whether ZenwebpDefault's perceptual luma DC/Y2 quant deltas (`-6`) apply.
+    /// Whether ZenwebpDefault's perceptual luma DC/Y2 quant deltas (`-6..=0`)
+    /// and cleaner edge-preserving loop filter apply (zero speed cost,
+    /// substantial perceptual BD-rate win across all methods m0-m6).
     #[inline]
     fn use_perceptual_dc_quant(&self) -> bool {
-        self.cost_model == super::api::CostModel::ZenwebpDefault && self.method >= 4
+        self.cost_model == super::api::CostModel::ZenwebpDefault
     }
 
     /// Compute the frame-level perceptual luma DC/Y2 quantizer delta (`-6..=0`)
@@ -1478,11 +1499,15 @@ impl<'a> Vp8Encoder<'a> {
 
     /// Whether ZenwebpDefault's cleaner edge-preserving loop filter
     /// (`sharpness 0 -> 1` and `179/256 ≈ 0.70x` strength) applies: active at
-    /// `method >= 4` when loop filtering is enabled and the caller/preset left
-    /// sharpness at its default `0`.
+    /// `method >= 2` when loop filtering is enabled and the caller/preset left
+    /// sharpness at its default `0`. (`m0`-`m1` keep full loop filtering to
+    /// prevent blocking on smooth low-q gradients without I4-vs-I16 bailout.)
     #[inline]
     fn use_clean_loop_filter(&self) -> bool {
-        self.use_perceptual_dc_quant() && self.filter_strength > 0 && self.filter_sharpness == 0
+        self.use_perceptual_dc_quant()
+            && self.method >= 2
+            && self.filter_strength > 0
+            && self.filter_sharpness == 0
     }
 
     /// Effective loop-filter sharpness written to the VP8 header and used to
@@ -1611,6 +1636,7 @@ impl<'a> Vp8Encoder<'a> {
             || self.cost_model != super::api::CostModel::StrictLibwebpParity;
         self.multi_pass_stats = params.multi_pass_stats;
         self.do_search = params.target_size > 0 || params.target_psnr > 0.0;
+        self.compute_psnr = params.compute_psnr || params.target_psnr > 0.0;
         self.segment_quant_overrides = params.segment_quant_overrides;
         if let Some(plan) = &params.spatial_guidance {
             self.mb_lambda_scale = plan.mb_lambda_scale.clone();
@@ -1691,8 +1717,10 @@ impl<'a> Vp8Encoder<'a> {
         stop: &dyn enough::Stop,
         progress: &dyn super::api::EncodeProgress,
     ) -> super::api::EncodeResult<super::api::EncodeStats> {
-        // Calculate initial level costs for mode selection and trellis
-        if self.level_costs.is_dirty() {
+        // Calculate initial level costs only when RD mode selection or trellis
+        // will consult them (RD_OPT_NONE m0-m2 without RD fallback never reads them).
+        let needs_level_costs = self.method >= 3 || self.partition_limit >= 100;
+        if needs_level_costs && self.level_costs.is_dirty() {
             self.level_costs.calculate(&self.token_probs);
         }
 
@@ -1790,17 +1818,22 @@ impl<'a> Vp8Encoder<'a> {
         for pass in 0..num_passes {
             let is_last_pass = pass == num_passes - 1;
 
-            // Clear token buffer for this pass
-            let mut tb = residuals::TokenBuffer::with_estimated_capacity(num_mb);
-            // libwebp picks its coefficient recorder by which encode loop runs:
-            // `use_tokens = (rd_opt >= RD_OPT_BASIC)` sends m3-m6 through
-            // `VP8EncTokenLoop` -> `VP8RecordCoeffTokens` (Cat5/6 statistic goes
-            // to node 9), while m0-m2 (RD_OPT_NONE) run plain `VP8EncLoop` ->
-            // `RecordResiduals` -> `VP8RecordCoeffs`, whose level-code table
-            // records node 10. The two upstream paths genuinely disagree, so
-            // parity has to follow the method. The tuned default keeps zenwebp's
-            // prior node-10 accounting for every method, leaving its bytes
-            // unchanged. See `TokenBuffer::cat56_stat_node9`. (#38)
+            self.fast_probe_snapshot = None;
+            self.fast_probe_skip_count = None;
+            self.direct_emit_active = false;
+            self.fast_probe_stat_limit = if self.method == 0 && !self.do_search {
+                Some(if num_mb > 200 { num_mb >> 2 } else { 50 })
+            } else {
+                None
+            };
+
+            // Clear token buffer for this pass. Under m0 fast_probe, only the
+            // first `limit` MBs (25%) are buffered before switching to direct
+            // emission, so size the buffer to that prefix (4× smaller).
+            let buf_mbs = self
+                .fast_probe_stat_limit
+                .map_or(num_mb, |limit| limit.min(num_mb));
+            let mut tb = residuals::TokenBuffer::with_estimated_capacity(buf_mbs);
             tb.set_cat56_stat_node9(
                 self.cost_model == super::api::CostModel::StrictLibwebpParity && self.method >= 3,
             );
@@ -1812,41 +1845,6 @@ impl<'a> Vp8Encoder<'a> {
             if pass == 0 || is_last_pass {
                 self.proba_stats.reset();
             }
-
-            // libwebp fast_probe subset (method-0 StatLoop): the emitted
-            // coefficient probas are finalized from only the first
-            // (num_mb>>2 | 50) MBs. Arm the snapshot boundary under parity so
-            // the final `compute_updated_probabilities` uses that subset. If
-            // the frame has fewer MBs than the limit, the snapshot never fires
-            // and the whole frame is used — matching libwebp, which also
-            // records every MB in that case.
-            // libwebp's `StatLoop` shortens the stats pass for m0 and m3:
-            //   fast_probe = ((method == 0 || method == 3) && !do_search)
-            //   m3: nb_mbs = (nb_mbs > 200) ? nb_mbs >> 1 : 100  // needs more
-            //                                                    // stats to be
-            //                                                    // reliable
-            //   m0: nb_mbs = (nb_mbs > 200) ? nb_mbs >> 2 : 50
-            // so the emitted probas are finalized from only that many MBs. m4-m6
-            // use the whole frame. `do_search` is libwebp's target-size search,
-            // which disables fast_probe entirely.
-            // NOTE: libwebp's `fast_probe` also shortens the m3 stats pass
-            // (`nb_mbs = (nb_mbs > 200) ? nb_mbs >> 1 : 100`), but that belongs
-            // to `StatLoop`, which zen does not have. Applying the m3 limit to
-            // this mid-row refresh instead is NOT equivalent and was measured as
-            // part of the rejected two-pass attempt above. Keep it m0-only until
-            // StatLoop itself is ported. (`self.do_search` carries libwebp's
-            // `enc->do_search`, which gates `fast_probe`, ready for that port.)
-            self.fast_probe_snapshot = None;
-            self.fast_probe_skip_count = None;
-            self.fast_probe_stat_limit = if self.cost_model
-                == super::api::CostModel::StrictLibwebpParity
-                && self.method == 0
-                && !self.do_search
-            {
-                Some(if num_mb > 200 { num_mb >> 2 } else { 50 })
-            } else {
-                None
-            };
 
             // Clear stored info - we only keep the last pass's results
             self.stored_mb_info.clear();
@@ -1951,71 +1949,36 @@ impl<'a> Vp8Encoder<'a> {
             //     decoder sees the residuals exactly where it expects them.
             // This is the full #25 fix — the gate now fires whenever `prob >= 250`, not only
             // when `skip_mb == 0`.
-            if self.cost_model == super::api::CostModel::StrictLibwebpParity {
-                if self.method >= 3 {
-                    // m3-m6 run libwebp's `VP8EncTokenLoop`, which asserts
-                    // `proba->use_skip_proba == 0` at entry (`frame_enc.c:816`)
-                    // — the flag is never enabled on the token path, so parity
-                    // emits all coefficient tokens and no skip flag. (An
-                    // earlier revision forced this for EVERY method, claiming
-                    // libwebp never enables the flag; that was only ever
-                    // verified at sns0/flt0/segs1, where libwebp's skip count
-                    // happens to land at use_skip=0 too. Disproven at m0-m2
-                    // with SNS/multi-segment configs.) (#38)
-                    self.macroblock_no_skip_coeff = None;
-                } else if !self.segments_enabled {
-                    // m0-m2 with a single effective segment: `StatLoop` bails
-                    // out early — `OneStatPass` returns `size_p0 = ΣH +
-                    // segment_hdr.size`, which is 0 at RD_OPT_NONE without a
-                    // segment header, and `StatLoop` treats that as failure,
-                    // returning BEFORE `FinalizeSkipProba` ever runs. The flag
-                    // keeps its `VP8DefaultProbas` value of 0. Same upstream
-                    // quirk `compute_updated_probabilities` reproduces for the
-                    // coefficient probas (dumped via SKIPDBG: at q5/m1/sns0/
-                    // segs1 libwebp counts nb_skip=53 in the stats pass but
-                    // never finalizes, shipping use_skip=0). (#38)
-                    self.macroblock_no_skip_coeff = None;
-                } else {
-                    // m0-m2 run plain `VP8EncLoop`, whose StatLoop DOES
-                    // finalize the skip probability (`frame_enc.c:679`):
-                    //   - `nb_skip` is counted in `OneStatPass` over the stats
-                    //     subset only — m0 `fast_probe` shortens the pass to
-                    //     `total>200 ? total>>2 : 50` MBs; m1/m2 cover the
-                    //     whole frame (`frame_enc.c:629,644-650`).
-                    //   - `FinalizeSkipProba` then divides by the FULL frame:
-                    //     `skip_proba = (total - nb) * 255 / total` — truncated
-                    //     integer division, NO clamp (`CalcSkipProba`,
-                    //     `frame_enc.c:113`), and
-                    //     `use_skip_proba = (skip_proba < 250)`.
-                    // The stats-pass skip decisions equal the emission-pass
-                    // ones at RD_OPT_NONE (`RefineUsingDistortion` uses fixed
-                    // mode costs, never the adapted level costs), so zen's
-                    // per-MB skip count over the same subset reproduces
-                    // `nb_skip` exactly. (#38)
-                    let total = u64::from(total_mb);
-                    let nb_skip = u64::from(self.fast_probe_skip_count.unwrap_or(skip_mb));
-                    let skip_proba =
-                        ((total - nb_skip) * 255).checked_div(total).unwrap_or(255) as u8;
-                    const SKIP_PROBA_THRESHOLD: u8 = 250; // frame_enc.c:111
-                    self.macroblock_no_skip_coeff = if skip_proba < SKIP_PROBA_THRESHOLD {
-                        Some(skip_proba)
+            if !self.direct_emit_active {
+                if self.cost_model == super::api::CostModel::StrictLibwebpParity {
+                    if self.method >= 3 || !self.segments_enabled {
+                        self.macroblock_no_skip_coeff = None;
                     } else {
-                        None
-                    };
+                        let total = u64::from(total_mb);
+                        let nb_skip = u64::from(self.fast_probe_skip_count.unwrap_or(skip_mb));
+                        let skip_proba =
+                            ((total - nb_skip) * 255).checked_div(total).unwrap_or(255) as u8;
+                        const SKIP_PROBA_THRESHOLD: u8 = 250; // frame_enc.c:111
+                        self.macroblock_no_skip_coeff = if skip_proba < SKIP_PROBA_THRESHOLD {
+                            Some(skip_proba)
+                        } else {
+                            None
+                        };
+                    }
+                } else if total_mb > 0 {
+                    let non_skip_mb = total_mb - skip_mb;
+                    let prob = ((255 * non_skip_mb + total_mb / 2) / total_mb).min(255) as u8;
+                    const SKIP_PROBA_THRESHOLD: u8 = 250;
+                    if prob >= SKIP_PROBA_THRESHOLD {
+                        self.macroblock_no_skip_coeff = None;
+                    } else {
+                        self.macroblock_no_skip_coeff = Some(prob.clamp(1, 254));
+                    }
                 }
-            } else if total_mb > 0 {
-                let non_skip_mb = total_mb - skip_mb;
-                let prob = ((255 * non_skip_mb + total_mb / 2) / total_mb).min(255) as u8;
-                const SKIP_PROBA_THRESHOLD: u8 = 250;
-                if prob >= SKIP_PROBA_THRESHOLD {
-                    self.macroblock_no_skip_coeff = None;
-                } else {
-                    self.macroblock_no_skip_coeff = Some(prob.clamp(1, 254));
-                }
-            }
 
-            // Finalize probabilities from this pass (used by next pass or final emission)
-            self.compute_updated_probabilities();
+                // Finalize probabilities from this pass (used by next pass or final emission)
+                self.compute_updated_probabilities();
+            }
 
             // Save stats from final pass
             final_sse_y = sse_y;
@@ -2063,14 +2026,17 @@ impl<'a> Vp8Encoder<'a> {
         // already written into the header — the decoder reads no residuals for them.
         // When the gate fires (`= None`), every MB's tokens are emitted unconditionally,
         // matching libwebp's `use_skip_proba=0` path. (#25)
-        let final_probs = self.updated_probs.as_ref().unwrap_or(&self.token_probs);
-        let token_buf = self.token_buffer.take().unwrap();
-        if self.macroblock_no_skip_coeff.is_some() {
-            // Build skip mask from stored MB info (already moved out into local `stored_mb_info`).
-            let skip_mask: Vec<bool> = stored_mb_info.iter().map(|m| m.coeffs_skipped).collect();
-            token_buf.emit_tokens_filtered(&mut self.partitions[0], final_probs, &skip_mask);
-        } else {
-            token_buf.emit_tokens(&mut self.partitions[0], final_probs);
+        if !self.direct_emit_active {
+            let final_probs = self.updated_probs.as_ref().unwrap_or(&self.token_probs);
+            let token_buf = self.token_buffer.take().unwrap();
+            if self.macroblock_no_skip_coeff.is_some() {
+                // Build skip mask from stored MB info (already moved out into local `stored_mb_info`).
+                let skip_mask: Vec<bool> =
+                    stored_mb_info.iter().map(|m| m.coeffs_skipped).collect();
+                token_buf.emit_tokens_filtered(&mut self.partitions[0], final_probs, &skip_mask);
+            } else {
+                token_buf.emit_tokens(&mut self.partitions[0], final_probs);
+            }
         }
 
         // Assemble output
@@ -2180,6 +2146,7 @@ impl<'a> Vp8Encoder<'a> {
         self.left_border_u = [129u8; 8 + 1];
         self.left_border_v = [129u8; 8 + 1];
 
+        let needs_mid_row_refresh = self.method >= 3 || self.partition_limit >= 100;
         for mbx in 0..self.macroblock_width {
             // Check for cancellation every 16 macroblocks
             if row_state.total_mb & 15 == 0 {
@@ -2187,60 +2154,37 @@ impl<'a> Vp8Encoder<'a> {
             }
 
             // Mid-stream probability refresh (like libwebp's VP8EncTokenLoop).
-            //
-            // We refresh `updated_probs` periodically so the eventual emission
-            // pass picks up evolving statistics, but we deliberately do NOT
-            // rebuild `self.level_costs` at the same time. Empirically:
-            // refreshing probs alone helps slightly (1.0111x → 1.0101x);
-            // also rebuilding level_costs mid-row hurts (1.0101x → 1.0114x).
-            //
-            // Effect on this pass is therefore weak: cost-driven mode
-            // selection inside the row continues to use the level_costs
-            // computed at pass start. The real per-pass cost refresh happens
-            // through the multi-pass loop (see #27 / two-pass at m4 path).
-            // This call is mostly bookkeeping so the final probability
-            // emission reflects accumulated stats. (#35-#6)
-            row_state.refresh_countdown -= 1;
-            if row_state.refresh_countdown < 0 {
-                let _changed = self.compute_updated_probabilities();
-                #[cfg(feature = "__mode_debug")]
-                if std::env::var("REFRESHDBG").is_ok() {
-                    let s = self.proba_stats.stats[3][1][2];
-                    let split = |v: u32| (v & 0xffff, (v >> 16) & 0xffff); // (nb, total)
-                    eprintln!(
-                        "REFRESH at mb({mbx},{mby}) changed={_changed} prob[3][1][2]={:?}",
-                        self.updated_probs.as_ref().map(|p| p[3][1][2])
-                    );
-                    eprintln!(
-                        "  stats[3][1][2] (nb,total) per proba idx: {:?}",
-                        (0..11).map(|i| split(s[i])).collect::<alloc::vec::Vec<_>>()
-                    );
+            // Only needed when mid-frame RD mode selection reads `updated_probs`
+            // or `level_costs`; RD_OPT_NONE (m0-m2 without RD fallback) only
+            // finalizes probabilities once at frame end.
+            if needs_mid_row_refresh {
+                row_state.refresh_countdown -= 1;
+                if row_state.refresh_countdown < 0 {
+                    let _changed = self.compute_updated_probabilities();
+                    #[cfg(feature = "__mode_debug")]
+                    if std::env::var("REFRESHDBG").is_ok() {
+                        let s = self.proba_stats.stats[3][1][2];
+                        let split = |v: u32| (v & 0xffff, (v >> 16) & 0xffff); // (nb, total)
+                        eprintln!(
+                            "REFRESH at mb({mbx},{mby}) changed={_changed} prob[3][1][2]={:?}",
+                            self.updated_probs.as_ref().map(|p| p[3][1][2])
+                        );
+                        eprintln!(
+                            "  stats[3][1][2] (nb,total) per proba idx: {:?}",
+                            (0..11).map(|i| split(s[i])).collect::<alloc::vec::Vec<_>>()
+                        );
+                    }
+                    let tuned_refresh = self.cost_model == super::api::CostModel::ZenwebpDefault
+                        && (3..=4).contains(&self.method);
+                    if (self.cost_model == super::api::CostModel::StrictLibwebpParity
+                        || tuned_refresh)
+                        && let Some(updated) = self.updated_probs
+                    {
+                        self.level_costs.mark_dirty();
+                        self.level_costs.calculate(&updated);
+                    }
+                    row_state.refresh_countdown = max_count;
                 }
-                // libwebp's token loop refreshes the level-cost tables
-                // alongside the probabilities every `max_count` MBs
-                // (`VP8CalculateLevelCosts` right after `FinalizeTokenProbas`,
-                // frame_enc.c:834-836), so mode-selection coefficient costs
-                // track the evolving distribution for the rest of the pass.
-                // Parity always matches libwebp (without this, chroma-UV costs
-                // run ~1.5× high and flip the DC/TM choice on later rows —
-                // e.g. 382297 m3 mb(4,4)). The tuned default adopts it at the
-                // non-trellis RD tiers (m3-m4): measured −0.17%/−0.15%
-                // matched-zsim on the 15-image corpus AND it closes the
-                // scans-class pocket at m4 (1.024 → 1.002 vs libwebp; the
-                // stationary token statistics of document scans are exactly
-                // where image-adapted cost tables pay). At m5-m6 the refresh
-                // also feeds the trellis DP and measured a broad LOSS
-                // (+0.44%, 10/15 images) — the trellis tiers keep the
-                // pass-start tables. See benchmarks/rd_round3_2026-07-16.md.
-                let tuned_refresh = self.cost_model == super::api::CostModel::ZenwebpDefault
-                    && (3..=4).contains(&self.method);
-                if (self.cost_model == super::api::CostModel::StrictLibwebpParity || tuned_refresh)
-                    && let Some(updated) = self.updated_probs
-                {
-                    self.level_costs.mark_dirty();
-                    self.level_costs.calculate(&updated);
-                }
-                row_state.refresh_countdown = max_count;
             }
 
             self.encode_macroblock(mbx, mby, y_stride, uv_stride, num_passes, row_state);
@@ -2315,28 +2259,32 @@ impl<'a> Vp8Encoder<'a> {
             uv_carry,
         );
 
-        // Accumulate SSE for PSNR computation (source vs reconstructed)
-        row_state.sse_y += u64::from(sse_16x16_luma(
-            &self.frame.ybuf,
-            y_stride,
-            usize::from(mbx),
-            usize::from(mby),
-            &y_block_data.pred_block,
-        ));
-        row_state.sse_u += u64::from(sse_8x8_chroma(
-            &self.frame.ubuf,
-            uv_stride,
-            usize::from(mbx),
-            usize::from(mby),
-            &u_block_data.pred_block,
-        ));
-        row_state.sse_v += u64::from(sse_8x8_chroma(
-            &self.frame.vbuf,
-            uv_stride,
-            usize::from(mbx),
-            usize::from(mby),
-            &v_block_data.pred_block,
-        ));
+        // Accumulate SSE for PSNR computation only when the caller needs
+        // EncodeStats PSNR or target_psnr search (matches libwebp's
+        // `if (enc->pic->stats != NULL)` gate).
+        if self.compute_psnr {
+            row_state.sse_y += u64::from(sse_16x16_luma(
+                &self.frame.ybuf,
+                y_stride,
+                usize::from(mbx),
+                usize::from(mby),
+                &y_block_data.pred_block,
+            ));
+            row_state.sse_u += u64::from(sse_8x8_chroma(
+                &self.frame.ubuf,
+                uv_stride,
+                usize::from(mbx),
+                usize::from(mby),
+                &u_block_data.pred_block,
+            ));
+            row_state.sse_v += u64::from(sse_8x8_chroma(
+                &self.frame.vbuf,
+                uv_stride,
+                usize::from(mbx),
+                usize::from(mby),
+                &v_block_data.pred_block,
+            ));
+        }
 
         // Count block types
         if macroblock_info.luma_mode == LumaMode::B {
@@ -2368,10 +2316,12 @@ impl<'a> Vp8Encoder<'a> {
         // omitted (`= None`), every MB's tokens are emitted, so the
         // EOB tokens we record below for skipped MBs are exactly what
         // the decoder expects (matches libwebp #25).
-        self.token_buffer
-            .as_mut()
-            .expect("token buffer not initialized")
-            .begin_mb();
+        if !self.direct_emit_active {
+            self.token_buffer
+                .as_mut()
+                .expect("token buffer not initialized")
+                .begin_mb();
+        }
 
         if self.do_trellis && self.cost_model == crate::encoder::api::CostModel::StrictLibwebpParity
         {
@@ -2491,11 +2441,42 @@ impl<'a> Vp8Encoder<'a> {
             if store_coeffs {
                 self.stored_mb_coeffs.push(stored_coeffs);
             }
+        } else if self.direct_emit_active {
+            // Post-fast_probe direct emission (m0, remaining 75% of MBs):
+            // probabilities and skip flag are finalized, so encode straight
+            // into `partitions[0]` without touching `TokenBuffer`.
+            let all_zero = (y_block_data.nz_mask
+                | u32::from(u_block_data.nz_mask)
+                | u32::from(v_block_data.nz_mask))
+                == 0;
+            if all_zero {
+                row_state.skip_mb += 1;
+                mb_info.coeffs_skipped = true;
+                self.emit_all_zero_mb_direct(
+                    is_i4,
+                    mbx as usize,
+                    self.macroblock_no_skip_coeff.is_some(),
+                );
+            } else {
+                self.emit_mb_direct(
+                    is_i4,
+                    mbx as usize,
+                    &y_block_data.y2_zigzag,
+                    &y_block_data.y1_zigzag,
+                    &u_block_data.zigzag,
+                    &v_block_data.zigzag,
+                    y_block_data.nz_mask,
+                    u_block_data.nz_mask,
+                    v_block_data.nz_mask,
+                );
+            }
         } else {
-            // Non-trellis path: quantize once, skip-check, record from stored.
-            let stored_coeffs =
-                self.quantize_mb_coeffs(&y_block_data, &u_block_data, &v_block_data);
-            let all_zero = stored_coeffs.is_all_zero(is_i4, first_coeff_y1);
+            // Non-trellis path: 1-instruction skip & blocky check via precomputed
+            // per-block `nz_mask`, then record directly from block references.
+            let all_zero = (y_block_data.nz_mask
+                | u32::from(u_block_data.nz_mask)
+                | u32::from(v_block_data.nz_mask))
+                == 0;
             // libwebp records max_edge inside PickBestIntra16, which runs before
             // both the I4 override AND the skip decision — so it must fire here
             // regardless of `is_i4` or `all_zero`. See the trellis branch above.
@@ -2508,15 +2489,11 @@ impl<'a> Vp8Encoder<'a> {
                 let y2 = macroblock_info.intra16_y2_zz;
                 self.store_max_delta(mb_segment_id, &y2);
             }
+            let update_stats = self.fast_probe_snapshot.is_none();
             if all_zero {
                 row_state.skip_mb += 1;
                 mb_info.coeffs_skipped = true;
-                // Same EOB-token recording as the trellis path above.
-                self.record_from_stored_coeffs(
-                    &macroblock_info,
-                    mbx as usize,
-                    &QuantizedMbCoeffs::ZERO,
-                );
+                self.record_all_zero_mb(is_i4, mbx as usize, update_stats);
             } else {
                 // Track edge magnitude for I16 "blocky" MBs (#34).
                 // See trellis branch above for the `D > min_disto`
@@ -2524,39 +2501,87 @@ impl<'a> Vp8Encoder<'a> {
                 if self.cost_model != crate::encoder::api::CostModel::StrictLibwebpParity
                     && self.store_max_edge_active()
                     && !is_i4
-                    && stored_coeffs.is_blocky_i16()
+                    && (y_block_data.nz_mask & 0x1_FFFF) == 0x1_0000
                 {
                     let d = macroblock_info.intra16_d.unwrap_or(0);
                     if d > self.segments[mb_segment_id].min_disto {
-                        self.store_max_delta(mb_segment_id, &stored_coeffs.y2_zigzag);
+                        self.store_max_delta(mb_segment_id, &y_block_data.y2_zigzag);
                     }
                 }
-                self.record_from_stored_coeffs(&macroblock_info, mbx as usize, &stored_coeffs);
+                self.record_from_parts(
+                    is_i4,
+                    mbx as usize,
+                    &y_block_data.y2_zigzag,
+                    &y_block_data.y1_zigzag,
+                    &u_block_data.zigzag,
+                    &v_block_data.zigzag,
+                    y_block_data.nz_mask,
+                    u_block_data.nz_mask,
+                    v_block_data.nz_mask,
+                    update_stats,
+                );
             }
             // Only store quantized coefficients when multi-pass needs them
             if store_coeffs {
+                let stored_coeffs =
+                    self.quantize_mb_coeffs(&y_block_data, &u_block_data, &v_block_data);
                 self.stored_mb_coeffs.push(stored_coeffs);
             }
         }
 
+        // Store macroblock info for header writing
+        self.stored_mb_info.push(mb_info);
+
         // Freeze the proba-stat histogram at the libwebp fast_probe boundary
-        // (method-0 StatLoop subset). `total_mb` is 1-based here (incremented
-        // above, before recording), so `== limit` fires right after the
-        // `limit`-th MB's residuals were recorded — the same MB count libwebp
-        // processes in its stats pass. Later MBs keep accumulating into
-        // `proba_stats` (harmless; the snapshot is what emission uses).
+        // (method-0 StatLoop subset, 25% of MBs). When more MBs remain,
+        // finalize probabilities & skip_proba immediately, flush the buffered
+        // prefix into `partitions[0]`, drop `TokenBuffer`, and switch the
+        // remaining 75% of the frame to zero-buffer direct arithmetic coding.
         if let Some(limit) = self.fast_probe_stat_limit
             && row_state.total_mb as usize == limit
             && self.fast_probe_snapshot.is_none()
         {
             self.fast_probe_snapshot = Some(self.proba_stats.clone());
-            // Freeze the skip count at the same boundary: libwebp's
-            // `OneStatPass` accumulates `nb_skip` over exactly these MBs. (#38)
             self.fast_probe_skip_count = Some(row_state.skip_mb);
+            let total_mbs =
+                usize::from(self.macroblock_width) * usize::from(self.macroblock_height);
+            if num_passes == 1 && limit < total_mbs {
+                self.compute_updated_probabilities();
+                if self.cost_model == super::api::CostModel::StrictLibwebpParity
+                    && !self.segments_enabled
+                {
+                    self.macroblock_no_skip_coeff = None;
+                } else {
+                    let total = total_mbs as u64;
+                    let nb_skip = u64::from(row_state.skip_mb);
+                    let skip_proba =
+                        ((total - nb_skip) * 255).checked_div(total).unwrap_or(255) as u8;
+                    const SKIP_PROBA_THRESHOLD: u8 = 250;
+                    self.macroblock_no_skip_coeff = if skip_proba < SKIP_PROBA_THRESHOLD {
+                        Some(skip_proba)
+                    } else {
+                        None
+                    };
+                }
+                let final_probs = *self.updated_probs.as_ref().unwrap_or(&self.token_probs);
+                let token_buf = self.token_buffer.take().unwrap();
+                if self.macroblock_no_skip_coeff.is_some() {
+                    let skip_mask: Vec<bool> = self
+                        .stored_mb_info
+                        .iter()
+                        .map(|m| m.coeffs_skipped)
+                        .collect();
+                    token_buf.emit_tokens_filtered(
+                        &mut self.partitions[0],
+                        &final_probs,
+                        &skip_mask,
+                    );
+                } else {
+                    token_buf.emit_tokens(&mut self.partitions[0], &final_probs);
+                }
+                self.direct_emit_active = true;
+            }
         }
-
-        // Store macroblock info for header writing
-        self.stored_mb_info.push(mb_info);
     }
 
     /// Merge segments with identical quantizer and filter settings.
@@ -4321,19 +4346,23 @@ mod openloop_aq_tests {
         let mut buf = Vec::new();
         let mut enc = Vp8Encoder::new(&mut buf);
 
-        // Default m4: perceptual DC deltas, zero HF sharpen, sharpness 0->1 and 0.70x filter.
-        enc.apply_encoder_params(&LossyConfig::new().with_method(4).to_params());
-        assert!(enc.use_perceptual_dc_quant());
-        assert!(enc.use_clean_loop_filter());
-        assert_eq!(enc.effective_filter_sharpness(), 1);
-        assert_eq!(enc.scale_filter_level(40), 28);
+        // m2-m6: perceptual DC deltas + sharpness 0->1 and 0.70x clean filter.
+        for m in [2, 3, 4] {
+            enc.apply_encoder_params(&LossyConfig::new().with_method(m).to_params());
+            assert!(enc.use_perceptual_dc_quant());
+            assert!(enc.use_clean_loop_filter());
+            assert_eq!(enc.effective_filter_sharpness(), 1);
+            assert_eq!(enc.scale_filter_level(40), 28);
+        }
 
-        // m3 stays untouched.
-        enc.apply_encoder_params(&LossyConfig::new().with_method(3).to_params());
-        assert!(!enc.use_perceptual_dc_quant());
-        assert!(!enc.use_clean_loop_filter());
-        assert_eq!(enc.effective_filter_sharpness(), 0);
-        assert_eq!(enc.scale_filter_level(40), 40);
+        // m0-m1: perceptual DC deltas active, full loop filter preserved.
+        for m in [0, 1] {
+            enc.apply_encoder_params(&LossyConfig::new().with_method(m).to_params());
+            assert!(enc.use_perceptual_dc_quant());
+            assert!(!enc.use_clean_loop_filter());
+            assert_eq!(enc.effective_filter_sharpness(), 0);
+            assert_eq!(enc.scale_filter_level(40), 40);
+        }
 
         // Explicit filter_strength = 0 stays disabled.
         enc.apply_encoder_params(

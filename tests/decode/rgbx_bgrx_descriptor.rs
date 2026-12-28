@@ -63,7 +63,9 @@ fn encode_rgbx_lossless_roundtrip() {
     let output = encoder.encode(ps).expect("encode");
     assert!(!output.data().is_empty());
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(output.data()).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(output.data()).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     // Padding byte must not leak into decoded alpha; RGB must match.
@@ -102,7 +104,9 @@ fn encode_bgrx_lossless_roundtrip() {
     let output = encoder.encode(ps).expect("encode");
     assert!(!output.data().is_empty());
 
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(output.data()).expect("decode");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(output.data()).expect("decode");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
 
     for i in 0..(w * h) as usize {

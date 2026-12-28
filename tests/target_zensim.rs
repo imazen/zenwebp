@@ -342,7 +342,7 @@ fn metrics_no_target_helper_exists() {
 /// converges, and emits a non-empty WebP that decodes back as RGBA.
 #[test]
 fn target_zensim_accepts_rgba_input() {
-    use zenwebp::oneshot::decode_rgba;
+    use zenwebp::decoder::decode_rgba;
 
     let (rgba, w, h) = mixed_content_rgba_256();
     let cfg = LossyConfig::new()
@@ -363,7 +363,9 @@ fn target_zensim_accepts_rgba_input() {
     // Round-trip: the converged bytes must decode back as RGBA at the
     // original dimensions. This proves the encoder produced an
     // alpha-bearing WebP, not RGB-only output.
-    let (decoded_rgba, dw, dh) = decode_rgba(&bytes).expect("decode_rgba on converged bytes");
+    let decoded_buf = decode_rgba(&bytes).expect("decode_rgba on converged bytes");
+    let (dw, dh) = (decoded_buf.width(), decoded_buf.height());
+    let decoded_rgba = decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     assert_eq!(decoded_rgba.len(), (w * h * 4) as usize);
     let _: ZensimEncodeMetrics = m;

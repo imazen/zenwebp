@@ -45,8 +45,8 @@ pub(crate) mod vp8v2;
 
 // Re-export public API
 pub use api::{
-    BitstreamFormat, DecodeConfig, DecodeError, DecodeRequest, DecodeResult, ImageInfo, LoopCount,
-    UpsamplingMethod, WebPDecoder, YuvPlanes, decode, decode_bgr, decode_bgra,
+    BitstreamFormat, DecodeConfig, DecodeError, DecodeRequest, DecodeResult, DecodedInfo,
+    ImageInfo, LoopCount, UpsamplingMethod, WebPDecoder, decode, decode_bgr, decode_bgra,
     decode_bgra_premultiplied, decode_into, decode_rgb, decode_rgba, decode_rgba_premultiplied,
     decode_yuv420,
 };

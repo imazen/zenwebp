@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use archmage::prelude::*;
 #[allow(unused_imports)]
 use whereat::{ResultAtExt, at};
 
@@ -335,6 +336,9 @@ pub(crate) fn unfilter_alpha_chunk_inplace(
 
 /// Unfilter `alpha_chunk.data` in-place and scatter into the alpha byte of a
 /// strided 4-bpp output buffer (`alpha_offset` is 3 for RGBA/BGRA, 0 for ARGB).
+///
+/// Uses cached SIMD read-modify-write (no non-temporal `MASKMOVDQU`) across
+/// AVX2 (`v3`), SSE2 (`v1`), NEON, WASM128, and scalar.
 pub(crate) fn apply_alpha_to_strided_output(
     alpha_chunk: &mut AlphaChunk,
     width: usize,
@@ -346,9 +350,235 @@ pub(crate) fn apply_alpha_to_strided_output(
     if width == 0 || height == 0 {
         return;
     }
+    debug_assert!(alpha_offset == 0 || alpha_offset == 3);
     unfilter_alpha_chunk_inplace(alpha_chunk, width, height);
     let data = &alpha_chunk.data[..width * height];
+    attuned!(
+        dispatch_alpha_rows_impl(data, width, height, output, dst_stride, alpha_offset),
+        [_v4(cfg(avx512)), _v3, _v1, _neon, _wasm128, _scalar]
+    );
+}
 
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+#[arcane]
+fn dispatch_alpha_rows_impl_v4_t(
+    _token: X64V4Token,
+    data: &[u8],
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    use archmage::intrinsics::x86_64 as simd_mem;
+    use core::arch::x86_64::*;
+
+    let shift_hi = alpha_offset == 3;
+    // Byte mask selecting byte 3 (RGBA/BGRA) or byte 0 (ARGB) in every 4-byte pixel across 16 pixels.
+    let byte_mask: u64 = if shift_hi {
+        0x8888_8888_8888_8888
+    } else {
+        0x1111_1111_1111_1111
+    };
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        let (src_chunks, src_rem) = src_row.as_chunks::<16>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<64>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let mut a_vec = _mm512_cvtepu8_epi32(simd_mem::_mm_loadu_si128(sc));
+            if shift_hi {
+                a_vec = _mm512_slli_epi32::<24>(a_vec);
+            }
+            let d = simd_mem::_mm512_loadu_si512(&*dc);
+            let out = _mm512_mask_mov_epi8(d, byte_mask, a_vec);
+            simd_mem::_mm512_storeu_si512(dc, out);
+        }
+        for (px, &a) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
+}
+
+#[attune(_v3_t, import_intrinsics)]
+fn dispatch_alpha_rows_impl(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    let shift_hi = alpha_offset == 3;
+    let mask = if shift_hi {
+        _mm256_set1_epi32(0xFF00_0000_u32 as i32)
+    } else {
+        _mm256_set1_epi32(0x0000_00FF_u32 as i32)
+    };
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<32>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let a_bytes = i64::from_le_bytes(*sc);
+            let mut a_vec = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(a_bytes));
+            if shift_hi {
+                a_vec = _mm256_slli_epi32::<24>(a_vec);
+            }
+            let d = _mm256_loadu_si256(dc);
+            let out = _mm256_or_si256(_mm256_andnot_si256(mask, d), a_vec);
+            _mm256_storeu_si256(dc, out);
+        }
+        for (px, &a) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
+}
+
+#[attune(_v1_t, import_intrinsics)]
+fn dispatch_alpha_rows_impl(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    let shift_hi = alpha_offset == 3;
+    let zero = _mm_setzero_si128();
+    let mask = if shift_hi {
+        _mm_set1_epi32(0xFF00_0000_u32 as i32)
+    } else {
+        _mm_set1_epi32(0x0000_00FF_u32 as i32)
+    };
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        let (src_chunks, src_rem) = src_row.as_chunks::<4>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<16>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let a_i32 = i32::from_le_bytes(*sc);
+            let a0 = _mm_cvtsi32_si128(a_i32);
+            let a1 = _mm_unpacklo_epi8(a0, zero);
+            let mut a_vec = _mm_unpacklo_epi16(a1, zero);
+            if shift_hi {
+                a_vec = _mm_slli_epi32::<24>(a_vec);
+            }
+            let d = _mm_loadu_si128(dc);
+            let out = _mm_or_si128(_mm_andnot_si128(mask, d), a_vec);
+            _mm_storeu_si128(dc, out);
+        }
+        for (px, &a) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
+}
+
+#[attune(_neon_t, import_intrinsics)]
+fn dispatch_alpha_rows_impl(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        let (src_chunks, src_rem) = src_row.as_chunks::<16>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<64>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let a = vld1q_u8(sc);
+            let mut px = vld4q_u8(dc);
+            if alpha_offset == 3 {
+                px.3 = a;
+            } else {
+                px.0 = a;
+            }
+            vst4q_u8(dc, px);
+        }
+        for (px, &a) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
+}
+
+#[attune(_wasm128_t, import_intrinsics)]
+fn dispatch_alpha_rows_impl(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
+    let shift_hi = alpha_offset == 3;
+    let mask = if shift_hi {
+        u32x4_splat(0xFF00_0000)
+    } else {
+        u32x4_splat(0x0000_00FF)
+    };
+    for y in 0..height {
+        let src_row = &data[y * width..(y + 1) * width];
+        let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
+        let (src_chunks, src_rem) = src_row.as_chunks::<4>();
+        let (dst_chunks, dst_rem) = dst_row.as_chunks_mut::<16>();
+        for (dc, sc) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+            let mut a_vec = u32x4(
+                u32::from(sc[0]),
+                u32::from(sc[1]),
+                u32::from(sc[2]),
+                u32::from(sc[3]),
+            );
+            if shift_hi {
+                a_vec = u32x4_shl(a_vec, 24);
+            }
+            let d = v128_load(dc);
+            let out = v128_or(v128_andnot(d, mask), a_vec);
+            v128_store(dc, out);
+        }
+        for (px, &a) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.iter())
+        {
+            px[alpha_offset] = a;
+        }
+    }
+}
+
+#[attune(_scalar_t)]
+fn dispatch_alpha_rows_impl(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    output: &mut [u8],
+    dst_stride: usize,
+    alpha_offset: usize,
+) {
     for y in 0..height {
         let src_row = &data[y * width..(y + 1) * width];
         let dst_row = &mut output[y * dst_stride..y * dst_stride + width * 4];
@@ -650,5 +880,42 @@ mod tests {
         // Pixels outside both rectangles should be untouched (0xAA).
         let pixel = &canvas[7 * 4..7 * 4 + 4]; // (7,0) — outside both
         assert_eq!(pixel, [0xAA, 0xAA, 0xAA, 0xAA], "untouched pixel modified");
+    }
+
+    #[test]
+    fn apply_alpha_simd_matches_scalar_all_widths_and_offsets() {
+        for &alpha_offset in &[0usize, 3usize] {
+            for w in 0..=67usize {
+                let h = 3usize;
+                let stride = w * 4 + 12;
+                let alpha_src: Vec<u8> = (0..w * h).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+                let base_out: Vec<u8> = (0..stride * h)
+                    .map(|i| ((i * 53 + 7) & 0xff) as u8)
+                    .collect();
+
+                let mut expected = base_out.clone();
+                dispatch_alpha_rows_impl_scalar_t(
+                    ScalarToken,
+                    &alpha_src,
+                    w,
+                    h,
+                    &mut expected,
+                    stride,
+                    alpha_offset,
+                );
+
+                let mut chunk = AlphaChunk {
+                    _preprocessing: false,
+                    data: alpha_src.clone(),
+                    filtering_method: FilteringMethod::None,
+                };
+                let mut got = base_out.clone();
+                apply_alpha_to_strided_output(&mut chunk, w, h, &mut got, stride, alpha_offset);
+                assert_eq!(
+                    got, expected,
+                    "mismatch for w={w} alpha_offset={alpha_offset}"
+                );
+            }
+        }
     }
 }

@@ -4750,11 +4750,17 @@ fn load_16x4_neon(
     point: usize,
     stride: usize,
 ) -> (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) {
-    let p1 =
-        simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point - 2 * stride..][..16]).unwrap());
-    let p0 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point - stride..][..16]).unwrap());
-    let q0 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point..][..16]).unwrap());
-    let q1 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point + stride..][..16]).unwrap());
+    assert!(stride <= MAX_STRIDE);
+    let base = point - 2 * stride;
+    let region = &buf[base..base + 3 * stride + 16];
+    let p1 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&region[..16]).unwrap());
+    let p0 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&region[stride..stride + 16]).unwrap());
+    let q0 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[2 * stride..2 * stride + 16]).unwrap(),
+    );
+    let q1 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[3 * stride..3 * stride + 16]).unwrap(),
+    );
     (p1, p0, q0, q1)
 }
 
@@ -4776,19 +4782,29 @@ fn load_16x8_neon(
     uint8x16_t,
     uint8x16_t,
 ) {
-    let p3 =
-        simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point - 4 * stride..][..16]).unwrap());
-    let p2 =
-        simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point - 3 * stride..][..16]).unwrap());
-    let p1 =
-        simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point - 2 * stride..][..16]).unwrap());
-    let p0 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point - stride..][..16]).unwrap());
-    let q0 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point..][..16]).unwrap());
-    let q1 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point + stride..][..16]).unwrap());
-    let q2 =
-        simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point + 2 * stride..][..16]).unwrap());
-    let q3 =
-        simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[point + 3 * stride..][..16]).unwrap());
+    assert!(stride <= MAX_STRIDE);
+    let base = point - 4 * stride;
+    let region = &buf[base..base + 7 * stride + 16];
+    let p3 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&region[..16]).unwrap());
+    let p2 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&region[stride..stride + 16]).unwrap());
+    let p1 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[2 * stride..2 * stride + 16]).unwrap(),
+    );
+    let p0 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[3 * stride..3 * stride + 16]).unwrap(),
+    );
+    let q0 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[4 * stride..4 * stride + 16]).unwrap(),
+    );
+    let q1 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[5 * stride..5 * stride + 16]).unwrap(),
+    );
+    let q2 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[6 * stride..6 * stride + 16]).unwrap(),
+    );
+    let q3 = simd_mem_neon::vld1q_u8(
+        <&[u8; 16]>::try_from(&region[7 * stride..7 * stride + 16]).unwrap(),
+    );
     (p3, p2, p1, p0, q0, q1, q2, q3)
 }
 
@@ -4803,12 +4819,12 @@ fn store_16x2_neon(
     p0: uint8x16_t,
     q0: uint8x16_t,
 ) {
+    assert!(stride <= MAX_STRIDE);
+    let base = point - stride;
+    let region = &mut buf[base..base + stride + 16];
+    simd_mem_neon::vst1q_u8(<&mut [u8; 16]>::try_from(&mut region[..16]).unwrap(), p0);
     simd_mem_neon::vst1q_u8(
-        <&mut [u8; 16]>::try_from(&mut buf[point - stride..][..16]).unwrap(),
-        p0,
-    );
-    simd_mem_neon::vst1q_u8(
-        <&mut [u8; 16]>::try_from(&mut buf[point..][..16]).unwrap(),
+        <&mut [u8; 16]>::try_from(&mut region[stride..stride + 16]).unwrap(),
         q0,
     );
 }
@@ -4833,40 +4849,29 @@ fn load_8x8x2_neon(
     uint8x16_t,
     uint8x16_t,
 ) {
-    // Pack U in low half, V in high half
-    let p3 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point - 4 * stride..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point - 4 * stride..][..8]).unwrap()),
-    );
-    let p2 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point - 3 * stride..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point - 3 * stride..][..8]).unwrap()),
-    );
-    let p1 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point - 2 * stride..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point - 2 * stride..][..8]).unwrap()),
-    );
-    let p0 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point - stride..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point - stride..][..8]).unwrap()),
-    );
-    let q0 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point..][..8]).unwrap()),
-    );
-    let q1 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point + stride..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point + stride..][..8]).unwrap()),
-    );
-    let q2 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point + 2 * stride..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point + 2 * stride..][..8]).unwrap()),
-    );
-    let q3 = vcombine_u8(
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[point + 3 * stride..][..8]).unwrap()),
-        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[point + 3 * stride..][..8]).unwrap()),
-    );
-    (p3, p2, p1, p0, q0, q1, q2, q3)
+    assert!(stride <= MAX_STRIDE);
+    let base = point - 4 * stride;
+    let u_reg = &u_buf[base..base + 7 * stride + 8];
+    let v_reg = &v_buf[base..base + 7 * stride + 8];
+    macro_rules! ld_uv {
+        ($r:expr) => {{
+            let o = $r * stride;
+            vcombine_u8(
+                simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_reg[o..o + 8]).unwrap()),
+                simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_reg[o..o + 8]).unwrap()),
+            )
+        }};
+    }
+    (
+        ld_uv!(0),
+        ld_uv!(1),
+        ld_uv!(2),
+        ld_uv!(3),
+        ld_uv!(4),
+        ld_uv!(5),
+        ld_uv!(6),
+        ld_uv!(7),
+    )
 }
 
 /// Store 8x2x2: store U+V packed results back to separate buffers (2 rows)
@@ -4882,21 +4887,25 @@ fn store_8x2x2_neon(
     v_point: usize,
     stride: usize,
 ) {
-    // low half = U, high half = V
+    assert!(stride <= MAX_STRIDE);
+    let u_base = u_point - stride;
+    let v_base = v_point - stride;
+    let u_reg = &mut u_buf[u_base..u_base + stride + 8];
+    let v_reg = &mut v_buf[v_base..v_base + stride + 8];
     simd_mem_neon::vst1_u8(
-        <&mut [u8; 8]>::try_from(&mut u_buf[u_point - stride..][..8]).unwrap(),
+        <&mut [u8; 8]>::try_from(&mut u_reg[..8]).unwrap(),
         vget_low_u8(p0),
     );
     simd_mem_neon::vst1_u8(
-        <&mut [u8; 8]>::try_from(&mut u_buf[u_point..][..8]).unwrap(),
+        <&mut [u8; 8]>::try_from(&mut u_reg[stride..stride + 8]).unwrap(),
         vget_low_u8(q0),
     );
     simd_mem_neon::vst1_u8(
-        <&mut [u8; 8]>::try_from(&mut v_buf[v_point - stride..][..8]).unwrap(),
+        <&mut [u8; 8]>::try_from(&mut v_reg[..8]).unwrap(),
         vget_high_u8(p0),
     );
     simd_mem_neon::vst1_u8(
-        <&mut [u8; 8]>::try_from(&mut v_buf[v_point..][..8]).unwrap(),
+        <&mut [u8; 8]>::try_from(&mut v_reg[stride..stride + 8]).unwrap(),
         vget_high_u8(q0),
     );
 }
@@ -4982,10 +4991,29 @@ fn store_8x6x2_neon(
 // Horizontal filter load/store (transpose-based for vertical edges)
 // =============================================================================
 
-/// Load 4 columns from 16 rows as transposed uint8x16_t vectors.
-/// Loads 4 bytes per row, packs into u32x4 registers, and transposes.
-/// buf[y_start + row * stride + x0 - 2 .. x0 + 2] for row 0..16
+/// Transpose 4×16 block (4 rows per uint8x16_t, 4 bytes per row) into 4 column vectors.
+#[rite]
+fn transpose_4x16_neon(
+    _token: NeonToken,
+    r0: uint8x16_t,
+    r1: uint8x16_t,
+    r2: uint8x16_t,
+    r3: uint8x16_t,
+) -> (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) {
+    let u0 = vuzp1q_u8(r0, r1);
+    let u1 = vuzp2q_u8(r0, r1);
+    let u2 = vuzp1q_u8(r2, r3);
+    let u3 = vuzp2q_u8(r2, r3);
+    (
+        vuzp1q_u8(u0, u2),
+        vuzp1q_u8(u1, u3),
+        vuzp2q_u8(u0, u2),
+        vuzp2q_u8(u1, u3),
+    )
+}
 
+/// Load 4 columns from 16 rows as transposed uint8x16_t vectors using NEON `vuzp`.
+/// Reads `buf[(y_start + row) * stride + x0 - 2 .. x0 + 2]` for `row in 0..16`.
 #[rite]
 fn load_4x16_neon(
     _token: NeonToken,
@@ -4994,32 +5022,32 @@ fn load_4x16_neon(
     y_start: usize,
     stride: usize,
 ) -> (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) {
-    // Build column vectors directly: byte[i] = column value for row i.
-    // This matches store_4x16_neon which writes byte[i] → row i.
+    assert!(stride <= MAX_STRIDE);
     let base = y_start * stride + x0 - 2;
-    let mut col0 = [0u8; 16];
-    let mut col1 = [0u8; 16];
-    let mut col2 = [0u8; 16];
-    let mut col3 = [0u8; 16];
-
-    for i in 0..16 {
-        let offset = base + i * stride;
-        col0[i] = buf[offset];
-        col1[i] = buf[offset + 1];
-        col2[i] = buf[offset + 2];
-        col3[i] = buf[offset + 3];
+    let region = &buf[base..base + 15 * stride + 4];
+    macro_rules! load4 {
+        ($r:expr) => {{
+            let o0 = $r * stride;
+            let o1 = ($r + 1) * stride;
+            let o2 = ($r + 2) * stride;
+            let o3 = ($r + 3) * stride;
+            let words = [
+                u32::from_ne_bytes(region[o0..o0 + 4].try_into().unwrap()),
+                u32::from_ne_bytes(region[o1..o1 + 4].try_into().unwrap()),
+                u32::from_ne_bytes(region[o2..o2 + 4].try_into().unwrap()),
+                u32::from_ne_bytes(region[o3..o3 + 4].try_into().unwrap()),
+            ];
+            vreinterpretq_u8_u32(simd_mem_neon::vld1q_u32(&words))
+        }};
     }
-
-    let p1 = simd_mem_neon::vld1q_u8(&col0);
-    let p0 = simd_mem_neon::vld1q_u8(&col1);
-    let q0 = simd_mem_neon::vld1q_u8(&col2);
-    let q1 = simd_mem_neon::vld1q_u8(&col3);
-
-    (p1, p0, q0, q1)
+    let r0 = load4!(0);
+    let r1 = load4!(4);
+    let r2 = load4!(8);
+    let r3 = load4!(12);
+    transpose_4x16_neon(_token, r0, r1, r2, r3)
 }
 
-/// Load 8 columns from 16 rows (for normal horizontal filter)
-
+/// Load 8 columns from 16 rows using 3-pass NEON 8×16 `vtrn` transpose.
 #[rite]
 fn load_8x16_neon(
     _token: NeonToken,
@@ -5037,16 +5065,60 @@ fn load_8x16_neon(
     uint8x16_t,
     uint8x16_t,
 ) {
-    // Load columns x0-4..x0+4 from 16 rows, transposed
-    // Load the left 4 columns and right 4 columns separately
-    let (p3, p2, p1, p0) = load_4x16_neon(_token, buf, x0 - 2, y_start, stride);
-    let (q0, q1, q2, q3) = load_4x16_neon(_token, buf, x0 + 2, y_start, stride);
-    (p3, p2, p1, p0, q0, q1, q2, q3)
+    assert!(stride <= MAX_STRIDE);
+    let base = y_start * stride + x0 - 4;
+    let region = &buf[base..base + 15 * stride + 8];
+    macro_rules! load_pair {
+        ($i:expr) => {{
+            let lo = simd_mem_neon::vld1_u8(
+                <&[u8; 8]>::try_from(&region[$i * stride..$i * stride + 8]).unwrap(),
+            );
+            let hi = simd_mem_neon::vld1_u8(
+                <&[u8; 8]>::try_from(&region[($i + 8) * stride..($i + 8) * stride + 8]).unwrap(),
+            );
+            vcombine_u8(lo, hi)
+        }};
+    }
+    let a0 = load_pair!(0);
+    let a1 = load_pair!(1);
+    let a2 = load_pair!(2);
+    let a3 = load_pair!(3);
+    let a4 = load_pair!(4);
+    let a5 = load_pair!(5);
+    let a6 = load_pair!(6);
+    let a7 = load_pair!(7);
+
+    let b0 = vreinterpretq_u16_u8(vtrn1q_u8(a0, a1));
+    let b1 = vreinterpretq_u16_u8(vtrn2q_u8(a0, a1));
+    let b2 = vreinterpretq_u16_u8(vtrn1q_u8(a2, a3));
+    let b3 = vreinterpretq_u16_u8(vtrn2q_u8(a2, a3));
+    let b4 = vreinterpretq_u16_u8(vtrn1q_u8(a4, a5));
+    let b5 = vreinterpretq_u16_u8(vtrn2q_u8(a4, a5));
+    let b6 = vreinterpretq_u16_u8(vtrn1q_u8(a6, a7));
+    let b7 = vreinterpretq_u16_u8(vtrn2q_u8(a6, a7));
+
+    let c0 = vreinterpretq_u32_u16(vtrn1q_u16(b0, b2));
+    let c2 = vreinterpretq_u32_u16(vtrn2q_u16(b0, b2));
+    let c1 = vreinterpretq_u32_u16(vtrn1q_u16(b1, b3));
+    let c3 = vreinterpretq_u32_u16(vtrn2q_u16(b1, b3));
+    let c4 = vreinterpretq_u32_u16(vtrn1q_u16(b4, b6));
+    let c6 = vreinterpretq_u32_u16(vtrn2q_u16(b4, b6));
+    let c5 = vreinterpretq_u32_u16(vtrn1q_u16(b5, b7));
+    let c7 = vreinterpretq_u32_u16(vtrn2q_u16(b5, b7));
+
+    (
+        vreinterpretq_u8_u32(vtrn1q_u32(c0, c4)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c1, c5)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c2, c6)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c3, c7)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c0, c4)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c1, c5)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c2, c6)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c3, c7)),
+    )
 }
 
-/// Store 2 transposed columns back to 16 rows
-/// Writes p0 and q0 to columns (x0-1) and (x0) for 16 rows
-
+/// Store 2 transposed columns back to 16 rows (`x0 - 1 .. x0 + 1`).
 #[rite]
 fn store_2x16_neon(
     _token: NeonToken,
@@ -5057,28 +5129,37 @@ fn store_2x16_neon(
     y_start: usize,
     stride: usize,
 ) {
-    // Extract each lane pair and write 2 bytes per row
-    for i in 0..16 {
-        let offset = (y_start + i) * stride + x0 - 1;
-        buf[offset] = vgetq_lane_u8::<0>(vextq_u8::<0>(p0, p0)); // placeholder
-        // This needs per-lane extraction. Let's use a different approach.
+    assert!(stride <= MAX_STRIDE);
+    let base = y_start * stride + x0 - 1;
+    let region = &mut buf[base..base + 15 * stride + 2];
+    let lo = vreinterpretq_u16_u8(vzip1q_u8(p0, q0));
+    let hi = vreinterpretq_u16_u8(vzip2q_u8(p0, q0));
+    macro_rules! st2 {
+        ($vec:expr, $lane:literal, $row:expr) => {{
+            let off = $row * stride;
+            let v: u16 = vgetq_lane_u16::<$lane>($vec);
+            region[off..off + 2].copy_from_slice(&v.to_ne_bytes());
+        }};
     }
-    // Actually, extract all values at once
-    let mut p0_bytes = [0u8; 16];
-    let mut q0_bytes = [0u8; 16];
-    simd_mem_neon::vst1q_u8(&mut p0_bytes, p0);
-    simd_mem_neon::vst1q_u8(&mut q0_bytes, q0);
-
-    for i in 0..16 {
-        let offset = (y_start + i) * stride + x0 - 1;
-        buf[offset] = p0_bytes[i];
-        buf[offset + 1] = q0_bytes[i];
-    }
+    st2!(lo, 0, 0);
+    st2!(lo, 1, 1);
+    st2!(lo, 2, 2);
+    st2!(lo, 3, 3);
+    st2!(lo, 4, 4);
+    st2!(lo, 5, 5);
+    st2!(lo, 6, 6);
+    st2!(lo, 7, 7);
+    st2!(hi, 0, 8);
+    st2!(hi, 1, 9);
+    st2!(hi, 2, 10);
+    st2!(hi, 3, 11);
+    st2!(hi, 4, 12);
+    st2!(hi, 5, 13);
+    st2!(hi, 6, 14);
+    st2!(hi, 7, 15);
 }
 
-/// Store 4 transposed columns back to 16 rows
-/// Writes p1, p0, q0, q1 to columns (x0-2)..(x0+2) for 16 rows
-
+/// Store 4 transposed columns back to 16 rows (`x0 - 2 .. x0 + 2`).
 #[rite]
 fn store_4x16_neon(
     _token: NeonToken,
@@ -5091,26 +5172,75 @@ fn store_4x16_neon(
     y_start: usize,
     stride: usize,
 ) {
-    let mut p1_bytes = [0u8; 16];
-    let mut p0_bytes = [0u8; 16];
-    let mut q0_bytes = [0u8; 16];
-    let mut q1_bytes = [0u8; 16];
-    simd_mem_neon::vst1q_u8(&mut p1_bytes, p1);
-    simd_mem_neon::vst1q_u8(&mut p0_bytes, p0);
-    simd_mem_neon::vst1q_u8(&mut q0_bytes, q0);
-    simd_mem_neon::vst1q_u8(&mut q1_bytes, q1);
-
-    for i in 0..16 {
-        let offset = (y_start + i) * stride + x0 - 2;
-        buf[offset] = p1_bytes[i];
-        buf[offset + 1] = p0_bytes[i];
-        buf[offset + 2] = q0_bytes[i];
-        buf[offset + 3] = q1_bytes[i];
+    assert!(stride <= MAX_STRIDE);
+    let base = y_start * stride + x0 - 2;
+    let region = &mut buf[base..base + 15 * stride + 4];
+    let t0 = vreinterpretq_u16_u8(vzip1q_u8(p1, p0));
+    let t1 = vreinterpretq_u16_u8(vzip2q_u8(p1, p0));
+    let t2 = vreinterpretq_u16_u8(vzip1q_u8(q0, q1));
+    let t3 = vreinterpretq_u16_u8(vzip2q_u8(q0, q1));
+    let w0 = vreinterpretq_u32_u16(vzip1q_u16(t0, t2));
+    let w1 = vreinterpretq_u32_u16(vzip2q_u16(t0, t2));
+    let w2 = vreinterpretq_u32_u16(vzip1q_u16(t1, t3));
+    let w3 = vreinterpretq_u32_u16(vzip2q_u16(t1, t3));
+    macro_rules! st4 {
+        ($vec:expr, $base_row:expr) => {{
+            let o0 = $base_row * stride;
+            let o1 = ($base_row + 1) * stride;
+            let o2 = ($base_row + 2) * stride;
+            let o3 = ($base_row + 3) * stride;
+            region[o0..o0 + 4].copy_from_slice(&vgetq_lane_u32::<0>($vec).to_ne_bytes());
+            region[o1..o1 + 4].copy_from_slice(&vgetq_lane_u32::<1>($vec).to_ne_bytes());
+            region[o2..o2 + 4].copy_from_slice(&vgetq_lane_u32::<2>($vec).to_ne_bytes());
+            region[o3..o3 + 4].copy_from_slice(&vgetq_lane_u32::<3>($vec).to_ne_bytes());
+        }};
     }
+    st4!(w0, 0);
+    st4!(w1, 4);
+    st4!(w2, 8);
+    st4!(w3, 12);
 }
 
-/// Store 6 transposed columns back to 16 rows (for normal h-filter edge)
+/// Store 3 transposed columns (`op2, op1, op0`) to `x0 - 3 .. x0` for 16 rows.
+#[rite]
+fn store_3x16_neon(
+    _token: NeonToken,
+    op2: uint8x16_t,
+    op1: uint8x16_t,
+    op0: uint8x16_t,
+    buf: &mut [u8],
+    x0: usize,
+    y_start: usize,
+    stride: usize,
+) {
+    assert!(stride <= MAX_STRIDE);
+    store_2x16_neon(_token, op2, op1, buf, x0 - 2, y_start, stride);
+    let base = y_start * stride + x0 - 1;
+    let region = &mut buf[base..base + 15 * stride + 1];
+    macro_rules! st1 {
+        ($lane:literal) => {
+            region[$lane * stride] = vgetq_lane_u8::<$lane>(op0);
+        };
+    }
+    st1!(0);
+    st1!(1);
+    st1!(2);
+    st1!(3);
+    st1!(4);
+    st1!(5);
+    st1!(6);
+    st1!(7);
+    st1!(8);
+    st1!(9);
+    st1!(10);
+    st1!(11);
+    st1!(12);
+    st1!(13);
+    st1!(14);
+    st1!(15);
+}
 
+/// Store 6 transposed columns back to 16 rows (`x0 - 3 .. x0 + 3`).
 #[rite]
 fn store_6x16_neon(
     _token: NeonToken,
@@ -5125,36 +5255,15 @@ fn store_6x16_neon(
     y_start: usize,
     stride: usize,
 ) {
-    let mut b2 = [0u8; 16];
-    let mut b1 = [0u8; 16];
-    let mut b0 = [0u8; 16];
-    let mut a0 = [0u8; 16];
-    let mut a1 = [0u8; 16];
-    let mut a2 = [0u8; 16];
-    simd_mem_neon::vst1q_u8(&mut b2, op2);
-    simd_mem_neon::vst1q_u8(&mut b1, op1);
-    simd_mem_neon::vst1q_u8(&mut b0, op0);
-    simd_mem_neon::vst1q_u8(&mut a0, oq0);
-    simd_mem_neon::vst1q_u8(&mut a1, oq1);
-    simd_mem_neon::vst1q_u8(&mut a2, oq2);
-
-    for i in 0..16 {
-        let offset = (y_start + i) * stride + x0 - 3;
-        buf[offset] = b2[i];
-        buf[offset + 1] = b1[i];
-        buf[offset + 2] = b0[i];
-        buf[offset + 3] = a0[i];
-        buf[offset + 4] = a1[i];
-        buf[offset + 5] = a2[i];
-    }
+    store_4x16_neon(_token, op2, op1, op0, oq0, buf, x0 - 1, y_start, stride);
+    store_2x16_neon(_token, oq1, oq2, buf, x0 + 2, y_start, stride);
 }
 
 // =============================================================================
 // UV horizontal filter load/store (transpose 8 rows from U + 8 from V)
 // =============================================================================
 
-/// Load 4 columns from 8 U rows + 8 V rows, packed in uint8x16_t (transposed)
-
+/// Load 4 columns from 8 U rows + 8 V rows, packed in uint8x16_t (transposed).
 #[rite]
 fn load_4x8x2_neon(
     _token: NeonToken,
@@ -5164,38 +5273,33 @@ fn load_4x8x2_neon(
     y_start: usize,
     stride: usize,
 ) -> (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) {
-    // Build column vectors directly: bytes 0-7 = U rows 0-7, bytes 8-15 = V rows 0-7.
-    // This matches store_4x8x2_neon which writes bytes[0..8] → U, bytes[8..16] → V.
-    let base_u = y_start * stride + x0 - 2;
-    let base_v = y_start * stride + x0 - 2;
-    let mut col0 = [0u8; 16];
-    let mut col1 = [0u8; 16];
-    let mut col2 = [0u8; 16];
-    let mut col3 = [0u8; 16];
-
-    for i in 0..8 {
-        let u_off = base_u + i * stride;
-        let v_off = base_v + i * stride;
-        col0[i] = u_buf[u_off];
-        col1[i] = u_buf[u_off + 1];
-        col2[i] = u_buf[u_off + 2];
-        col3[i] = u_buf[u_off + 3];
-        col0[8 + i] = v_buf[v_off];
-        col1[8 + i] = v_buf[v_off + 1];
-        col2[8 + i] = v_buf[v_off + 2];
-        col3[8 + i] = v_buf[v_off + 3];
+    assert!(stride <= MAX_STRIDE);
+    let base = y_start * stride + x0 - 2;
+    let u_reg = &u_buf[base..base + 7 * stride + 4];
+    let v_reg = &v_buf[base..base + 7 * stride + 4];
+    macro_rules! load4_plane {
+        ($reg:expr, $r:expr) => {{
+            let o0 = $r * stride;
+            let o1 = ($r + 1) * stride;
+            let o2 = ($r + 2) * stride;
+            let o3 = ($r + 3) * stride;
+            let words = [
+                u32::from_ne_bytes($reg[o0..o0 + 4].try_into().unwrap()),
+                u32::from_ne_bytes($reg[o1..o1 + 4].try_into().unwrap()),
+                u32::from_ne_bytes($reg[o2..o2 + 4].try_into().unwrap()),
+                u32::from_ne_bytes($reg[o3..o3 + 4].try_into().unwrap()),
+            ];
+            vreinterpretq_u8_u32(simd_mem_neon::vld1q_u32(&words))
+        }};
     }
-
-    let p1 = simd_mem_neon::vld1q_u8(&col0);
-    let p0 = simd_mem_neon::vld1q_u8(&col1);
-    let q0 = simd_mem_neon::vld1q_u8(&col2);
-    let q1 = simd_mem_neon::vld1q_u8(&col3);
-
-    (p1, p0, q0, q1)
+    let r0 = load4_plane!(u_reg, 0);
+    let r1 = load4_plane!(u_reg, 4);
+    let r2 = load4_plane!(v_reg, 0);
+    let r3 = load4_plane!(v_reg, 4);
+    transpose_4x16_neon(_token, r0, r1, r2, r3)
 }
 
-/// Load 8 columns from 8 U rows + 8 V rows for normal horizontal chroma filter
-
+/// Load 8 columns from 8 U rows + 8 V rows using 3-pass NEON 8×16 `vtrn` transpose.
 #[rite]
 fn load_8x8x2_h_neon(
     _token: NeonToken,
@@ -5214,15 +5318,58 @@ fn load_8x8x2_h_neon(
     uint8x16_t,
     uint8x16_t,
 ) {
-    // Load left 4 and right 4 columns separately
-    let (p3, p2, p1, p0) = load_4x8x2_neon(_token, u_buf, v_buf, x0 - 2, y_start, stride);
-    // For the right side, shift x0 by 2 (the load_4x8x2 already does x0-2 internally)
-    let (q0, q1, q2, q3) = load_4x8x2_neon(_token, u_buf, v_buf, x0 + 2, y_start, stride);
-    (p3, p2, p1, p0, q0, q1, q2, q3)
+    assert!(stride <= MAX_STRIDE);
+    let base = y_start * stride + x0 - 4;
+    let u_reg = &u_buf[base..base + 7 * stride + 8];
+    let v_reg = &v_buf[base..base + 7 * stride + 8];
+    macro_rules! load_uv {
+        ($i:expr) => {{
+            let off = $i * stride;
+            let lo = simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_reg[off..off + 8]).unwrap());
+            let hi = simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_reg[off..off + 8]).unwrap());
+            vcombine_u8(lo, hi)
+        }};
+    }
+    let a0 = load_uv!(0);
+    let a1 = load_uv!(1);
+    let a2 = load_uv!(2);
+    let a3 = load_uv!(3);
+    let a4 = load_uv!(4);
+    let a5 = load_uv!(5);
+    let a6 = load_uv!(6);
+    let a7 = load_uv!(7);
+
+    let b0 = vreinterpretq_u16_u8(vtrn1q_u8(a0, a1));
+    let b1 = vreinterpretq_u16_u8(vtrn2q_u8(a0, a1));
+    let b2 = vreinterpretq_u16_u8(vtrn1q_u8(a2, a3));
+    let b3 = vreinterpretq_u16_u8(vtrn2q_u8(a2, a3));
+    let b4 = vreinterpretq_u16_u8(vtrn1q_u8(a4, a5));
+    let b5 = vreinterpretq_u16_u8(vtrn2q_u8(a4, a5));
+    let b6 = vreinterpretq_u16_u8(vtrn1q_u8(a6, a7));
+    let b7 = vreinterpretq_u16_u8(vtrn2q_u8(a6, a7));
+
+    let c0 = vreinterpretq_u32_u16(vtrn1q_u16(b0, b2));
+    let c2 = vreinterpretq_u32_u16(vtrn2q_u16(b0, b2));
+    let c1 = vreinterpretq_u32_u16(vtrn1q_u16(b1, b3));
+    let c3 = vreinterpretq_u32_u16(vtrn2q_u16(b1, b3));
+    let c4 = vreinterpretq_u32_u16(vtrn1q_u16(b4, b6));
+    let c6 = vreinterpretq_u32_u16(vtrn2q_u16(b4, b6));
+    let c5 = vreinterpretq_u32_u16(vtrn1q_u16(b5, b7));
+    let c7 = vreinterpretq_u32_u16(vtrn2q_u16(b5, b7));
+
+    (
+        vreinterpretq_u8_u32(vtrn1q_u32(c0, c4)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c1, c5)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c2, c6)),
+        vreinterpretq_u8_u32(vtrn1q_u32(c3, c7)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c0, c4)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c1, c5)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c2, c6)),
+        vreinterpretq_u8_u32(vtrn2q_u32(c3, c7)),
+    )
 }
 
-/// Store 2 transposed columns back to 8 U rows + 8 V rows
-#[allow(dead_code)]
+/// Store 2 transposed columns back to 8 U rows + 8 V rows (`x0 - 1 .. x0 + 1`).
 #[rite]
 fn store_2x8x2_neon(
     _token: NeonToken,
@@ -5234,25 +5381,35 @@ fn store_2x8x2_neon(
     y_start: usize,
     stride: usize,
 ) {
-    let mut p0_bytes = [0u8; 16];
-    let mut q0_bytes = [0u8; 16];
-    simd_mem_neon::vst1q_u8(&mut p0_bytes, p0);
-    simd_mem_neon::vst1q_u8(&mut q0_bytes, q0);
-
-    for i in 0..8 {
-        let offset = (y_start + i) * stride + x0 - 1;
-        u_buf[offset] = p0_bytes[i];
-        u_buf[offset + 1] = q0_bytes[i];
+    assert!(stride <= MAX_STRIDE);
+    let base = y_start * stride + x0 - 1;
+    let u_reg = &mut u_buf[base..base + 7 * stride + 2];
+    let v_reg = &mut v_buf[base..base + 7 * stride + 2];
+    let lo = vreinterpretq_u16_u8(vzip1q_u8(p0, q0));
+    let hi = vreinterpretq_u16_u8(vzip2q_u8(p0, q0));
+    macro_rules! st2_plane {
+        ($reg:expr, $vec:expr) => {{
+            $reg[0..2].copy_from_slice(&vgetq_lane_u16::<0>($vec).to_ne_bytes());
+            $reg[stride..stride + 2].copy_from_slice(&vgetq_lane_u16::<1>($vec).to_ne_bytes());
+            $reg[2 * stride..2 * stride + 2]
+                .copy_from_slice(&vgetq_lane_u16::<2>($vec).to_ne_bytes());
+            $reg[3 * stride..3 * stride + 2]
+                .copy_from_slice(&vgetq_lane_u16::<3>($vec).to_ne_bytes());
+            $reg[4 * stride..4 * stride + 2]
+                .copy_from_slice(&vgetq_lane_u16::<4>($vec).to_ne_bytes());
+            $reg[5 * stride..5 * stride + 2]
+                .copy_from_slice(&vgetq_lane_u16::<5>($vec).to_ne_bytes());
+            $reg[6 * stride..6 * stride + 2]
+                .copy_from_slice(&vgetq_lane_u16::<6>($vec).to_ne_bytes());
+            $reg[7 * stride..7 * stride + 2]
+                .copy_from_slice(&vgetq_lane_u16::<7>($vec).to_ne_bytes());
+        }};
     }
-    for i in 0..8 {
-        let offset = (y_start + i) * stride + x0 - 1;
-        v_buf[offset] = p0_bytes[8 + i];
-        v_buf[offset + 1] = q0_bytes[8 + i];
-    }
+    st2_plane!(u_reg, lo);
+    st2_plane!(v_reg, hi);
 }
 
-/// Store 4 transposed columns back to 8 U rows + 8 V rows
-
+/// Store 4 transposed columns back to 8 U rows + 8 V rows (`x0 - 2 .. x0 + 2`).
 #[rite]
 fn store_4x8x2_neon(
     _token: NeonToken,
@@ -5266,33 +5423,73 @@ fn store_4x8x2_neon(
     y_start: usize,
     stride: usize,
 ) {
-    let mut b1 = [0u8; 16];
-    let mut b0 = [0u8; 16];
-    let mut a0 = [0u8; 16];
-    let mut a1 = [0u8; 16];
-    simd_mem_neon::vst1q_u8(&mut b1, p1);
-    simd_mem_neon::vst1q_u8(&mut b0, p0);
-    simd_mem_neon::vst1q_u8(&mut a0, q0);
-    simd_mem_neon::vst1q_u8(&mut a1, q1);
-
-    for i in 0..8 {
-        let offset = (y_start + i) * stride + x0 - 2;
-        u_buf[offset] = b1[i];
-        u_buf[offset + 1] = b0[i];
-        u_buf[offset + 2] = a0[i];
-        u_buf[offset + 3] = a1[i];
+    assert!(stride <= MAX_STRIDE);
+    let base = y_start * stride + x0 - 2;
+    let u_reg = &mut u_buf[base..base + 7 * stride + 4];
+    let v_reg = &mut v_buf[base..base + 7 * stride + 4];
+    let t0 = vreinterpretq_u16_u8(vzip1q_u8(p1, p0));
+    let t1 = vreinterpretq_u16_u8(vzip2q_u8(p1, p0));
+    let t2 = vreinterpretq_u16_u8(vzip1q_u8(q0, q1));
+    let t3 = vreinterpretq_u16_u8(vzip2q_u8(q0, q1));
+    let w0 = vreinterpretq_u32_u16(vzip1q_u16(t0, t2));
+    let w1 = vreinterpretq_u32_u16(vzip2q_u16(t0, t2));
+    let w2 = vreinterpretq_u32_u16(vzip1q_u16(t1, t3));
+    let w3 = vreinterpretq_u32_u16(vzip2q_u16(t1, t3));
+    macro_rules! st4_plane {
+        ($reg:expr, $vec:expr, $base_row:expr) => {{
+            let o0 = $base_row * stride;
+            let o1 = ($base_row + 1) * stride;
+            let o2 = ($base_row + 2) * stride;
+            let o3 = ($base_row + 3) * stride;
+            $reg[o0..o0 + 4].copy_from_slice(&vgetq_lane_u32::<0>($vec).to_ne_bytes());
+            $reg[o1..o1 + 4].copy_from_slice(&vgetq_lane_u32::<1>($vec).to_ne_bytes());
+            $reg[o2..o2 + 4].copy_from_slice(&vgetq_lane_u32::<2>($vec).to_ne_bytes());
+            $reg[o3..o3 + 4].copy_from_slice(&vgetq_lane_u32::<3>($vec).to_ne_bytes());
+        }};
     }
-    for i in 0..8 {
-        let offset = (y_start + i) * stride + x0 - 2;
-        v_buf[offset] = b1[8 + i];
-        v_buf[offset + 1] = b0[8 + i];
-        v_buf[offset + 2] = a0[8 + i];
-        v_buf[offset + 3] = a1[8 + i];
-    }
+    st4_plane!(u_reg, w0, 0);
+    st4_plane!(u_reg, w1, 4);
+    st4_plane!(v_reg, w2, 0);
+    st4_plane!(v_reg, w3, 4);
 }
 
-/// Store 6 transposed columns back to 8 U rows + 8 V rows (6-tap edge filter)
+/// Store 3 transposed columns (`op2, op1, op0`) to `x0 - 3 .. x0` for 8 U + 8 V rows.
+#[rite]
+fn store_3x8x2_neon(
+    _token: NeonToken,
+    op2: uint8x16_t,
+    op1: uint8x16_t,
+    op0: uint8x16_t,
+    u_buf: &mut [u8],
+    v_buf: &mut [u8],
+    x0: usize,
+    y_start: usize,
+    stride: usize,
+) {
+    assert!(stride <= MAX_STRIDE);
+    store_2x8x2_neon(_token, op2, op1, u_buf, v_buf, x0 - 2, y_start, stride);
+    let base = y_start * stride + x0 - 1;
+    let u_reg = &mut u_buf[base..base + 7 * stride + 1];
+    let v_reg = &mut v_buf[base..base + 7 * stride + 1];
+    u_reg[0] = vgetq_lane_u8::<0>(op0);
+    u_reg[stride] = vgetq_lane_u8::<1>(op0);
+    u_reg[2 * stride] = vgetq_lane_u8::<2>(op0);
+    u_reg[3 * stride] = vgetq_lane_u8::<3>(op0);
+    u_reg[4 * stride] = vgetq_lane_u8::<4>(op0);
+    u_reg[5 * stride] = vgetq_lane_u8::<5>(op0);
+    u_reg[6 * stride] = vgetq_lane_u8::<6>(op0);
+    u_reg[7 * stride] = vgetq_lane_u8::<7>(op0);
+    v_reg[0] = vgetq_lane_u8::<8>(op0);
+    v_reg[stride] = vgetq_lane_u8::<9>(op0);
+    v_reg[2 * stride] = vgetq_lane_u8::<10>(op0);
+    v_reg[3 * stride] = vgetq_lane_u8::<11>(op0);
+    v_reg[4 * stride] = vgetq_lane_u8::<12>(op0);
+    v_reg[5 * stride] = vgetq_lane_u8::<13>(op0);
+    v_reg[6 * stride] = vgetq_lane_u8::<14>(op0);
+    v_reg[7 * stride] = vgetq_lane_u8::<15>(op0);
+}
 
+/// Store 6 transposed columns back to 8 U rows + 8 V rows (`x0 - 3 .. x0 + 3`).
 #[rite]
 fn store_6x8x2_neon(
     _token: NeonToken,
@@ -5308,37 +5505,19 @@ fn store_6x8x2_neon(
     y_start: usize,
     stride: usize,
 ) {
-    let mut b2 = [0u8; 16];
-    let mut b1 = [0u8; 16];
-    let mut b0 = [0u8; 16];
-    let mut a0 = [0u8; 16];
-    let mut a1 = [0u8; 16];
-    let mut a2 = [0u8; 16];
-    simd_mem_neon::vst1q_u8(&mut b2, op2);
-    simd_mem_neon::vst1q_u8(&mut b1, op1);
-    simd_mem_neon::vst1q_u8(&mut b0, op0);
-    simd_mem_neon::vst1q_u8(&mut a0, oq0);
-    simd_mem_neon::vst1q_u8(&mut a1, oq1);
-    simd_mem_neon::vst1q_u8(&mut a2, oq2);
-
-    for i in 0..8 {
-        let offset = (y_start + i) * stride + x0 - 3;
-        u_buf[offset] = b2[i];
-        u_buf[offset + 1] = b1[i];
-        u_buf[offset + 2] = b0[i];
-        u_buf[offset + 3] = a0[i];
-        u_buf[offset + 4] = a1[i];
-        u_buf[offset + 5] = a2[i];
-    }
-    for i in 0..8 {
-        let offset = (y_start + i) * stride + x0 - 3;
-        v_buf[offset] = b2[8 + i];
-        v_buf[offset + 1] = b1[8 + i];
-        v_buf[offset + 2] = b0[8 + i];
-        v_buf[offset + 3] = a0[8 + i];
-        v_buf[offset + 4] = a1[8 + i];
-        v_buf[offset + 5] = a2[8 + i];
-    }
+    store_4x8x2_neon(
+        _token,
+        op2,
+        op1,
+        op0,
+        oq0,
+        u_buf,
+        v_buf,
+        x0 - 1,
+        y_start,
+        stride,
+    );
+    store_2x8x2_neon(_token, oq1, oq2, u_buf, v_buf, x0 + 2, y_start, stride);
 }
 
 // =============================================================================
@@ -5698,6 +5877,336 @@ pub(crate) fn normal_h_filter_uv_inner_neon(
     store_4x8x2_neon(
         _token, op1, op0, oq0, oq1, u_buf, v_buf, x0, y_start, stride,
     );
+}
+
+/// Fused NEON horizontal MB-edge + 3 subblock edges for luma: keeps columns in
+/// NEON registers across x0, x0+4, x0+8, x0+12 (5 loads instead of 8).
+#[rite]
+pub(crate) fn normal_h_filter16_mb_and_inner_neon(
+    _token: NeonToken,
+    buf: &mut [u8],
+    x0: usize,
+    y_start: usize,
+    stride: usize,
+    hev_threshold: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    // Edge x0 (6-tap MB boundary)
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = load_8x16_neon(_token, buf, x0, y_start, stride);
+    let mask = needs_filter2_neon(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        interior_limit,
+        mbedge_limit,
+    );
+    let hev = needs_hev_neon(_token, p1, p0, q0, q1, hev_threshold);
+    let (op2, op1, op0, mut c0, mut c1, mut c2) =
+        do_filter6_neon(_token, p2, p1, p0, q0, q1, q2, mask, hev);
+    store_3x16_neon(_token, op2, op1, op0, buf, x0, y_start, stride);
+
+    let mut c3 = q3;
+    // Inner edges x0+4, x0+8, x0+12 (4-tap subblock boundaries)
+    for k in 0..3 {
+        let ex = x0 + (k + 1) * 4;
+        let (rq0, rq1, rq2, rq3) = load_4x16_neon(_token, buf, ex + 2, y_start, stride);
+        let m = needs_filter2_neon(
+            _token,
+            c0,
+            c1,
+            c2,
+            c3,
+            rq0,
+            rq1,
+            rq2,
+            rq3,
+            interior_limit,
+            sub_bedge_limit,
+        );
+        let hv = needs_hev_neon(_token, c2, c3, rq0, rq1, hev_threshold);
+        let (np1, np0, nq0, nq1) = do_filter4_neon(_token, c2, c3, rq0, rq1, m, hv);
+        // Columns [ex-4 .. ex] are now final: (c0, c1, np1, np0).
+        store_4x16_neon(_token, c0, c1, np1, np0, buf, ex - 2, y_start, stride);
+        c0 = nq0;
+        c1 = nq1;
+        c2 = rq2;
+        c3 = rq3;
+    }
+    // Final 2 modified columns at x0+12..x0+14
+    store_2x16_neon(_token, c0, c1, buf, x0 + 13, y_start, stride);
+}
+
+/// Fused NEON horizontal MB-edge + subblock edge for chroma UV (3 loads instead of 4).
+#[rite]
+pub(crate) fn normal_h_filter_uv_mb_and_inner_neon(
+    _token: NeonToken,
+    u_buf: &mut [u8],
+    v_buf: &mut [u8],
+    x0: usize,
+    y_start: usize,
+    stride: usize,
+    hev_threshold: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) =
+        load_8x8x2_h_neon(_token, u_buf, v_buf, x0, y_start, stride);
+    let mask = needs_filter2_neon(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        interior_limit,
+        mbedge_limit,
+    );
+    let hev = needs_hev_neon(_token, p1, p0, q0, q1, hev_threshold);
+    let (op2, op1, op0, c0, c1, c2) = do_filter6_neon(_token, p2, p1, p0, q0, q1, q2, mask, hev);
+    store_3x8x2_neon(_token, op2, op1, op0, u_buf, v_buf, x0, y_start, stride);
+
+    let (rq0, rq1, rq2, rq3) = load_4x8x2_neon(_token, u_buf, v_buf, x0 + 6, y_start, stride);
+    let m = needs_filter2_neon(
+        _token,
+        c0,
+        c1,
+        c2,
+        q3,
+        rq0,
+        rq1,
+        rq2,
+        rq3,
+        interior_limit,
+        sub_bedge_limit,
+    );
+    let hv = needs_hev_neon(_token, c2, q3, rq0, rq1, hev_threshold);
+    let (np1, np0, nq0, nq1) = do_filter4_neon(_token, c2, q3, rq0, rq1, m, hv);
+    store_4x8x2_neon(
+        _token,
+        c0,
+        c1,
+        np1,
+        np0,
+        u_buf,
+        v_buf,
+        x0 + 2,
+        y_start,
+        stride,
+    );
+    store_2x8x2_neon(_token, nq0, nq1, u_buf, v_buf, x0 + 5, y_start, stride);
+}
+
+/// Fused NEON vertical MB-edge + 3 subblock edges for luma: keeps rows in NEON
+/// registers across y=0,4,8,12 (20 row loads instead of 32).
+#[rite]
+pub(crate) fn normal_v_filter16_mb_and_inner_neon(
+    _token: NeonToken,
+    buf: &mut [u8],
+    point: usize,
+    stride: usize,
+    hev_threshold: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = load_16x8_neon(_token, buf, point, stride);
+    let mask = needs_filter2_neon(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        interior_limit,
+        mbedge_limit,
+    );
+    let hev = needs_hev_neon(_token, p1, p0, q0, q1, hev_threshold);
+    let (op2, op1, op0, mut r0, mut r1, mut r2) =
+        do_filter6_neon(_token, p2, p1, p0, q0, q1, q2, mask, hev);
+
+    simd_mem_neon::vst1q_u8(
+        <&mut [u8; 16]>::try_from(&mut buf[point - 3 * stride..][..16]).unwrap(),
+        op2,
+    );
+    simd_mem_neon::vst1q_u8(
+        <&mut [u8; 16]>::try_from(&mut buf[point - 2 * stride..][..16]).unwrap(),
+        op1,
+    );
+    simd_mem_neon::vst1q_u8(
+        <&mut [u8; 16]>::try_from(&mut buf[point - stride..][..16]).unwrap(),
+        op0,
+    );
+
+    let mut r3 = q3;
+    for k in 0..3 {
+        let ep = point + (k + 1) * 4 * stride;
+        let rq0 = simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[ep..][..16]).unwrap());
+        let rq1 =
+            simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[ep + stride..][..16]).unwrap());
+        let rq2 =
+            simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[ep + 2 * stride..][..16]).unwrap());
+        let rq3 =
+            simd_mem_neon::vld1q_u8(<&[u8; 16]>::try_from(&buf[ep + 3 * stride..][..16]).unwrap());
+
+        let m = needs_filter2_neon(
+            _token,
+            r0,
+            r1,
+            r2,
+            r3,
+            rq0,
+            rq1,
+            rq2,
+            rq3,
+            interior_limit,
+            sub_bedge_limit,
+        );
+        let hv = needs_hev_neon(_token, r2, r3, rq0, rq1, hev_threshold);
+        let (np1, np0, nq0, nq1) = do_filter4_neon(_token, r2, r3, rq0, rq1, m, hv);
+
+        simd_mem_neon::vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut buf[ep - 4 * stride..][..16]).unwrap(),
+            r0,
+        );
+        simd_mem_neon::vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut buf[ep - 3 * stride..][..16]).unwrap(),
+            r1,
+        );
+        simd_mem_neon::vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut buf[ep - 2 * stride..][..16]).unwrap(),
+            np1,
+        );
+        simd_mem_neon::vst1q_u8(
+            <&mut [u8; 16]>::try_from(&mut buf[ep - stride..][..16]).unwrap(),
+            np0,
+        );
+
+        r0 = nq0;
+        r1 = nq1;
+        r2 = rq2;
+        r3 = rq3;
+    }
+    let last_ep = point + 12 * stride;
+    simd_mem_neon::vst1q_u8(
+        <&mut [u8; 16]>::try_from(&mut buf[last_ep..][..16]).unwrap(),
+        r0,
+    );
+    simd_mem_neon::vst1q_u8(
+        <&mut [u8; 16]>::try_from(&mut buf[last_ep + stride..][..16]).unwrap(),
+        r1,
+    );
+}
+
+/// Fused NEON vertical MB-edge + subblock edge for chroma UV.
+#[rite]
+pub(crate) fn normal_v_filter_uv_mb_and_inner_neon(
+    _token: NeonToken,
+    u_buf: &mut [u8],
+    v_buf: &mut [u8],
+    point: usize,
+    stride: usize,
+    hev_threshold: i32,
+    interior_limit: i32,
+    mbedge_limit: i32,
+    sub_bedge_limit: i32,
+) {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = load_8x8x2_neon(_token, u_buf, v_buf, point, stride);
+    let mask = needs_filter2_neon(
+        _token,
+        p3,
+        p2,
+        p1,
+        p0,
+        q0,
+        q1,
+        q2,
+        q3,
+        interior_limit,
+        mbedge_limit,
+    );
+    let hev = needs_hev_neon(_token, p1, p0, q0, q1, hev_threshold);
+    let (op2, op1, op0, r0, r1, r2) = do_filter6_neon(_token, p2, p1, p0, q0, q1, q2, mask, hev);
+
+    // Store op2, op1, op0 (3 rows above MB edge)
+    store_8x2x2_neon(
+        _token,
+        op2,
+        op1,
+        u_buf,
+        v_buf,
+        point - 2 * stride,
+        point - 2 * stride,
+        stride,
+    );
+    simd_mem_neon::vst1_u8(
+        <&mut [u8; 8]>::try_from(&mut u_buf[point - stride..][..8]).unwrap(),
+        vget_low_u8(op0),
+    );
+    simd_mem_neon::vst1_u8(
+        <&mut [u8; 8]>::try_from(&mut v_buf[point - stride..][..8]).unwrap(),
+        vget_high_u8(op0),
+    );
+
+    let ep = point + 4 * stride;
+    let rq0 = vcombine_u8(
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[ep..][..8]).unwrap()),
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[ep..][..8]).unwrap()),
+    );
+    let rq1 = vcombine_u8(
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[ep + stride..][..8]).unwrap()),
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[ep + stride..][..8]).unwrap()),
+    );
+    let rq2 = vcombine_u8(
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[ep + 2 * stride..][..8]).unwrap()),
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[ep + 2 * stride..][..8]).unwrap()),
+    );
+    let rq3 = vcombine_u8(
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&u_buf[ep + 3 * stride..][..8]).unwrap()),
+        simd_mem_neon::vld1_u8(<&[u8; 8]>::try_from(&v_buf[ep + 3 * stride..][..8]).unwrap()),
+    );
+
+    let m = needs_filter2_neon(
+        _token,
+        r0,
+        r1,
+        r2,
+        q3,
+        rq0,
+        rq1,
+        rq2,
+        rq3,
+        interior_limit,
+        sub_bedge_limit,
+    );
+    let hv = needs_hev_neon(_token, r2, q3, rq0, rq1, hev_threshold);
+    let (np1, np0, nq0, nq1) = do_filter4_neon(_token, r2, q3, rq0, rq1, m, hv);
+
+    store_8x2x2_neon(
+        _token,
+        r0,
+        r1,
+        u_buf,
+        v_buf,
+        point + stride,
+        point + stride,
+        stride,
+    );
+    store_8x4x2_neon(_token, np1, np0, nq0, nq1, u_buf, v_buf, ep, ep, stride);
 }
 
 // ============================================================================
@@ -6928,145 +7437,197 @@ pub(crate) fn filter_row_simd(
         let hev_i = i32::from(p.hev_threshold);
         let interior_i = i32::from(p.interior_limit);
 
-        if mbx > 0 {
-            if filter_type {
-                simple_h_filter16_neon(
-                    _token,
-                    cache_y,
-                    mbx * 16,
-                    extra_y_rows,
-                    cache_y_stride,
-                    mbedge_limit_i,
-                );
-            } else {
-                normal_h_filter16_edge_neon(
-                    _token,
-                    cache_y,
-                    mbx * 16,
-                    extra_y_rows,
-                    cache_y_stride,
-                    hev_i,
-                    interior_i,
-                    mbedge_limit_i,
-                );
-                normal_h_filter_uv_edge_neon(
-                    _token,
-                    cache_u,
-                    cache_v,
-                    mbx * 8,
-                    extra_uv_rows,
-                    cache_uv_stride,
-                    hev_i,
-                    interior_i,
-                    mbedge_limit_i,
-                );
-            }
-        }
-
-        if p.do_subblock_filtering {
-            if filter_type {
-                for x in (4usize..16 - 1).step_by(4) {
+        if !filter_type && mbx > 0 && p.do_subblock_filtering {
+            normal_h_filter16_mb_and_inner_neon(
+                _token,
+                cache_y,
+                mbx * 16,
+                extra_y_rows,
+                cache_y_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+            normal_h_filter_uv_mb_and_inner_neon(
+                _token,
+                cache_u,
+                cache_v,
+                mbx * 8,
+                extra_uv_rows,
+                cache_uv_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+        } else {
+            if mbx > 0 {
+                if filter_type {
                     simple_h_filter16_neon(
                         _token,
                         cache_y,
-                        mbx * 16 + x,
+                        mbx * 16,
                         extra_y_rows,
                         cache_y_stride,
-                        sub_bedge_limit_i,
+                        mbedge_limit_i,
                     );
-                }
-            } else {
-                for x in (4usize..16 - 3).step_by(4) {
-                    normal_h_filter16_inner_neon(
+                } else {
+                    normal_h_filter16_edge_neon(
                         _token,
                         cache_y,
-                        mbx * 16 + x,
+                        mbx * 16,
                         extra_y_rows,
                         cache_y_stride,
+                        hev_i,
+                        interior_i,
+                        mbedge_limit_i,
+                    );
+                    normal_h_filter_uv_edge_neon(
+                        _token,
+                        cache_u,
+                        cache_v,
+                        mbx * 8,
+                        extra_uv_rows,
+                        cache_uv_stride,
+                        hev_i,
+                        interior_i,
+                        mbedge_limit_i,
+                    );
+                }
+            }
+
+            if p.do_subblock_filtering {
+                if filter_type {
+                    for x in (4usize..16 - 1).step_by(4) {
+                        simple_h_filter16_neon(
+                            _token,
+                            cache_y,
+                            mbx * 16 + x,
+                            extra_y_rows,
+                            cache_y_stride,
+                            sub_bedge_limit_i,
+                        );
+                    }
+                } else {
+                    for x in (4usize..16 - 3).step_by(4) {
+                        normal_h_filter16_inner_neon(
+                            _token,
+                            cache_y,
+                            mbx * 16 + x,
+                            extra_y_rows,
+                            cache_y_stride,
+                            hev_i,
+                            interior_i,
+                            sub_bedge_limit_i,
+                        );
+                    }
+                    normal_h_filter_uv_inner_neon(
+                        _token,
+                        cache_u,
+                        cache_v,
+                        mbx * 8 + 4,
+                        extra_uv_rows,
+                        cache_uv_stride,
                         hev_i,
                         interior_i,
                         sub_bedge_limit_i,
                     );
                 }
-                normal_h_filter_uv_inner_neon(
-                    _token,
-                    cache_u,
-                    cache_v,
-                    mbx * 8 + 4,
-                    extra_uv_rows,
-                    cache_uv_stride,
-                    hev_i,
-                    interior_i,
-                    sub_bedge_limit_i,
-                );
             }
         }
 
-        if mby > 0 {
-            if filter_type {
-                let point = extra_y_rows * cache_y_stride + mbx * 16;
-                simple_v_filter16_neon(_token, cache_y, point, cache_y_stride, mbedge_limit_i);
-            } else {
-                let point_y = extra_y_rows * cache_y_stride + mbx * 16;
-                normal_v_filter16_edge_neon(
-                    _token,
-                    cache_y,
-                    point_y,
-                    cache_y_stride,
-                    hev_i,
-                    interior_i,
-                    mbedge_limit_i,
-                );
-                let point_uv = extra_uv_rows * cache_uv_stride + mbx * 8;
-                normal_v_filter_uv_edge_neon(
-                    _token,
-                    cache_u,
-                    cache_v,
-                    point_uv,
-                    cache_uv_stride,
-                    hev_i,
-                    interior_i,
-                    mbedge_limit_i,
-                );
-            }
-        }
-
-        if p.do_subblock_filtering {
-            if filter_type {
-                for y in (4usize..16 - 1).step_by(4) {
-                    let point = (extra_y_rows + y) * cache_y_stride + mbx * 16;
-                    simple_v_filter16_neon(
+        if !filter_type && mby > 0 && p.do_subblock_filtering {
+            let point_y = extra_y_rows * cache_y_stride + mbx * 16;
+            normal_v_filter16_mb_and_inner_neon(
+                _token,
+                cache_y,
+                point_y,
+                cache_y_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+            let point_uv = extra_uv_rows * cache_uv_stride + mbx * 8;
+            normal_v_filter_uv_mb_and_inner_neon(
+                _token,
+                cache_u,
+                cache_v,
+                point_uv,
+                cache_uv_stride,
+                hev_i,
+                interior_i,
+                mbedge_limit_i,
+                sub_bedge_limit_i,
+            );
+        } else {
+            if mby > 0 {
+                if filter_type {
+                    let point = extra_y_rows * cache_y_stride + mbx * 16;
+                    simple_v_filter16_neon(_token, cache_y, point, cache_y_stride, mbedge_limit_i);
+                } else {
+                    let point_y = extra_y_rows * cache_y_stride + mbx * 16;
+                    normal_v_filter16_edge_neon(
                         _token,
                         cache_y,
-                        point,
+                        point_y,
                         cache_y_stride,
-                        sub_bedge_limit_i,
+                        hev_i,
+                        interior_i,
+                        mbedge_limit_i,
+                    );
+                    let point_uv = extra_uv_rows * cache_uv_stride + mbx * 8;
+                    normal_v_filter_uv_edge_neon(
+                        _token,
+                        cache_u,
+                        cache_v,
+                        point_uv,
+                        cache_uv_stride,
+                        hev_i,
+                        interior_i,
+                        mbedge_limit_i,
                     );
                 }
-            } else {
-                for y in (4usize..16 - 3).step_by(4) {
-                    let point = (extra_y_rows + y) * cache_y_stride + mbx * 16;
-                    normal_v_filter16_inner_neon(
+            }
+
+            if p.do_subblock_filtering {
+                if filter_type {
+                    for y in (4usize..16 - 1).step_by(4) {
+                        let point = (extra_y_rows + y) * cache_y_stride + mbx * 16;
+                        simple_v_filter16_neon(
+                            _token,
+                            cache_y,
+                            point,
+                            cache_y_stride,
+                            sub_bedge_limit_i,
+                        );
+                    }
+                } else {
+                    for y in (4usize..16 - 3).step_by(4) {
+                        let point = (extra_y_rows + y) * cache_y_stride + mbx * 16;
+                        normal_v_filter16_inner_neon(
+                            _token,
+                            cache_y,
+                            point,
+                            cache_y_stride,
+                            hev_i,
+                            interior_i,
+                            sub_bedge_limit_i,
+                        );
+                    }
+                    let point_uv = (extra_uv_rows + 4) * cache_uv_stride + mbx * 8;
+                    normal_v_filter_uv_inner_neon(
                         _token,
-                        cache_y,
-                        point,
-                        cache_y_stride,
+                        cache_u,
+                        cache_v,
+                        point_uv,
+                        cache_uv_stride,
                         hev_i,
                         interior_i,
                         sub_bedge_limit_i,
                     );
                 }
-                let point_uv = (extra_uv_rows + 4) * cache_uv_stride + mbx * 8;
-                normal_v_filter_uv_inner_neon(
-                    _token,
-                    cache_u,
-                    cache_v,
-                    point_uv,
-                    cache_uv_stride,
-                    hev_i,
-                    interior_i,
-                    sub_bedge_limit_i,
-                );
             }
         }
     }

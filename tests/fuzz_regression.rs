@@ -297,9 +297,11 @@ fn truncated_vp8x_alph_chunk_does_not_panic() {
     webp.extend_from_slice(b"WEBP");
     webp.extend_from_slice(&body);
 
-    assert!(zenwebp::oneshot::decode_rgba(&webp).is_err());
+    assert!(zenwebp::decoder::decode_rgba(&webp).is_err());
     let mut out = vec![0u8; 8 * 8 * 4];
-    assert!(zenwebp::oneshot::decode_rgba_into(&webp, &mut out, 8).is_err());
+    let fmt = zenpixels::PixelFormat::RGBA8_SRGB;
+    let mut view = zenpixels::PixelViewMut::from_bytes(&mut out, 8, 8, &fmt).unwrap();
+    assert!(zenwebp::decoder::decode_into(&webp, &mut view).is_err());
     if let Ok(mut dec) = zenwebp::WebPDecoder::new(&webp) {
         assert!(dec.read_image(&mut out).is_err());
     }

@@ -28,25 +28,15 @@ pub(crate) fn sse4x4_neon(_token: NeonToken, a: &[u8; 16], b: &[u8; 16]) -> u32 
 }
 
 #[rite]
-fn sse4x4_inner(_token: NeonToken, a: &[u8; 16], b: &[u8; 16]) -> u32 {
+pub(crate) fn sse4x4_inner(_token: NeonToken, a: &[u8; 16], b: &[u8; 16]) -> u32 {
     let a_vec = simd_mem::vld1q_u8(a);
     let b_vec = simd_mem::vld1q_u8(b);
 
-    // Absolute difference
+    // Absolute difference; u8*u8 <= 65025 fits in u16 without overflow.
     let diff = vabdq_u8(a_vec, b_vec);
-
-    // Widen to u16 and square
-    let diff_lo = vmovl_u8(vget_low_u8(diff));
-    let diff_hi = vmovl_u8(vget_high_u8(diff));
-    let sq_lo = vmull_u16(vget_low_u16(diff_lo), vget_low_u16(diff_lo));
-    let sq_hi = vmull_u16(vget_high_u16(diff_lo), vget_high_u16(diff_lo));
-    let sq_lo2 = vmull_u16(vget_low_u16(diff_hi), vget_low_u16(diff_hi));
-    let sq_hi2 = vmull_u16(vget_high_u16(diff_hi), vget_high_u16(diff_hi));
-
-    // Sum all
-    let sum = vaddq_u32(sq_lo, sq_hi);
-    let sum = vaddq_u32(sum, sq_lo2);
-    let sum = vaddq_u32(sum, sq_hi2);
+    let sq_lo = vmull_u8(vget_low_u8(diff), vget_low_u8(diff));
+    let sq_hi = vmull_high_u8(diff, diff);
+    let sum = vpadalq_u16(vpaddlq_u16(sq_lo), sq_hi);
     hsum_u32x4(_token, sum)
 }
 
@@ -63,7 +53,7 @@ pub(crate) fn sse4x4_with_residual_neon(
 }
 
 #[rite]
-fn sse4x4_with_residual_inner(
+pub(crate) fn sse4x4_with_residual_inner(
     _token: NeonToken,
     src: &[u8; 16],
     pred: &[u8; 16],
@@ -74,7 +64,7 @@ fn sse4x4_with_residual_inner(
 
     // Widen prediction to i16
     let pred_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pred_vec)));
-    let pred_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(pred_vec)));
+    let pred_hi = vreinterpretq_s16_u16(vmovl_high_u8(pred_vec));
 
     // Load residuals directly as i16
     let (r_lo, r_hi) = super::h16(residual);
@@ -86,18 +76,11 @@ fn sse4x4_with_residual_inner(
     let rec_hi = vaddq_s16(pred_hi, res_hi);
     let rec = vcombine_u8(vqmovun_s16(rec_lo), vqmovun_s16(rec_hi));
 
-    // SSE between src and reconstructed
+    // SSE between src and reconstructed (u8*u8 fits in u16 without overflow)
     let diff = vabdq_u8(src_vec, rec);
-    let diff_lo = vmovl_u8(vget_low_u8(diff));
-    let diff_hi = vmovl_u8(vget_high_u8(diff));
-    let sq_lo = vmull_u16(vget_low_u16(diff_lo), vget_low_u16(diff_lo));
-    let sq_hi = vmull_u16(vget_high_u16(diff_lo), vget_high_u16(diff_lo));
-    let sq_lo2 = vmull_u16(vget_low_u16(diff_hi), vget_low_u16(diff_hi));
-    let sq_hi2 = vmull_u16(vget_high_u16(diff_hi), vget_high_u16(diff_hi));
-
-    let sum = vaddq_u32(sq_lo, sq_hi);
-    let sum = vaddq_u32(sum, sq_lo2);
-    let sum = vaddq_u32(sum, sq_hi2);
+    let sq_lo = vmull_u8(vget_low_u8(diff), vget_low_u8(diff));
+    let sq_hi = vmull_high_u8(diff, diff);
+    let sum = vpadalq_u16(vpaddlq_u16(sq_lo), sq_hi);
     hsum_u32x4(_token, sum)
 }
 
@@ -116,7 +99,7 @@ pub(crate) fn sse_16x16_luma_neon(
 }
 
 #[rite]
-fn sse_16x16_luma_inner(
+pub(crate) fn sse_16x16_luma_inner(
     _token: NeonToken,
     src_y: &[u8],
     src_width: usize,
@@ -136,12 +119,10 @@ fn sse_16x16_luma_inner(
         let s = simd_mem::vld1q_u8(src_row);
         let p = simd_mem::vld1q_u8(pred_row);
         let diff = vabdq_u8(s, p);
-        let d_lo = vmovl_u8(vget_low_u8(diff));
-        let d_hi = vmovl_u8(vget_high_u8(diff));
-        acc = vmlal_u16(acc, vget_low_u16(d_lo), vget_low_u16(d_lo));
-        acc = vmlal_u16(acc, vget_high_u16(d_lo), vget_high_u16(d_lo));
-        acc = vmlal_u16(acc, vget_low_u16(d_hi), vget_low_u16(d_hi));
-        acc = vmlal_u16(acc, vget_high_u16(d_hi), vget_high_u16(d_hi));
+        let sq_lo = vmull_u8(vget_low_u8(diff), vget_low_u8(diff));
+        let sq_hi = vmull_high_u8(diff, diff);
+        acc = vpadalq_u16(acc, sq_lo);
+        acc = vpadalq_u16(acc, sq_hi);
     }
 
     hsum_u32x4(_token, acc)
@@ -162,7 +143,7 @@ pub(crate) fn sse_8x8_chroma_neon(
 }
 
 #[rite]
-fn sse_8x8_chroma_inner(
+pub(crate) fn sse_8x8_chroma_inner(
     _token: NeonToken,
     src_uv: &[u8],
     src_width: usize,
@@ -190,9 +171,8 @@ fn sse_8x8_chroma_inner(
         let s = simd_mem::vld1_u8(src_row);
         let p = simd_mem::vld1_u8(pred_row);
         let diff = vabd_u8(s, p);
-        let d = vmovl_u8(diff);
-        acc = vmlal_u16(acc, vget_low_u16(d), vget_low_u16(d));
-        acc = vmlal_u16(acc, vget_high_u16(d), vget_high_u16(d));
+        let sq = vmull_u8(diff, diff);
+        acc = vpadalq_u16(acc, sq);
     }
 
     hsum_u32x4(_token, acc)
@@ -362,7 +342,7 @@ pub(crate) fn is_flat_source_16_neon(_token: NeonToken, src: &[u8], stride: usiz
 }
 
 #[rite]
-fn is_flat_source_16_inner(_token: NeonToken, src: &[u8], stride: usize) -> bool {
+pub(crate) fn is_flat_source_16_inner(_token: NeonToken, src: &[u8], stride: usize) -> bool {
     // Compare all bytes against the first byte
     let first = vdupq_n_u8(src[0]);
     let mut all_eq = vdupq_n_u8(0xff);
@@ -391,7 +371,12 @@ pub(crate) fn is_flat_coeffs_neon(
 }
 
 #[rite]
-fn is_flat_coeffs_inner(_token: NeonToken, levels: &[i16], num_blocks: usize, thresh: i32) -> bool {
+pub(crate) fn is_flat_coeffs_inner(
+    _token: NeonToken,
+    levels: &[i16],
+    num_blocks: usize,
+    thresh: i32,
+) -> bool {
     let zero = vdupq_n_s16(0);
     let mut count = 0i32;
 
@@ -607,7 +592,7 @@ pub(crate) fn quantize_dequantize_block_neon(
 }
 
 #[rite]
-fn quantize_dequantize_block_inner(
+pub(crate) fn quantize_dequantize_block_inner(
     _token: NeonToken,
     coeffs: &[i16; 16],
     matrix: &VP8Matrix,

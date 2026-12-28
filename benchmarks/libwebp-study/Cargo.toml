@@ -4,11 +4,15 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+avx512 = ["zenwebp/avx512"]
+
 [build-dependencies]
 cc = "1"
 
 [dependencies]
 zenwebp = { path = "../.." }
+zenpixels = "0.6"
 codec-corpus = "1"
 butteraugli = { version = "0.10.0", features = ["zenpsy"] }
 fast-ssim2 = { version = "0.10.1", features = ["zenpsy"] }

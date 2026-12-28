@@ -316,7 +316,9 @@ fn vp8_target_size_rgb_and_rgba_with_metadata_overhead() {
             "VP8 RGB m{method}: got {} bytes for target {target} (rel_err={rel_err:.3})",
             out.len()
         );
-        let (_, dw, dh) = zenwebp::oneshot::decode_rgb(&out).unwrap();
+        let ____buf = zenwebp::decoder::decode_rgb(&out).unwrap();
+        let (dw, dh) = (____buf.width(), ____buf.height());
+        let _ = ____buf.into_vec::<u8>().unwrap();
         assert_eq!((dw, dh), (w, h));
     }
 
@@ -391,7 +393,9 @@ fn vp8_target_psnr_converges_on_m4_and_m6() {
             "VP8 m{method}: got PSNR {:.2} dB for target 36.0 dB",
             stats.psnr[3]
         );
-        let (_, dw, dh) = zenwebp::oneshot::decode_rgb(&out).unwrap();
+        let ____buf = zenwebp::decoder::decode_rgb(&out).unwrap();
+        let (dw, dh) = (____buf.width(), ____buf.height());
+        let _ = ____buf.into_vec::<u8>().unwrap();
         assert_eq!((dw, dh), (w, h));
     }
 }
@@ -452,7 +456,9 @@ fn vp8l_target_size_uses_near_lossless_bands_to_hit_budget() {
         );
         // Must NOT needlessly drop all the way to nl=0 if a higher band fits,
         // and must decode cleanly.
-        let (_, dw, dh) = zenwebp::oneshot::decode_rgb(&out).unwrap();
+        let ____buf = zenwebp::decoder::decode_rgb(&out).unwrap();
+        let (dw, dh) = (____buf.width(), ____buf.height());
+        let _ = ____buf.into_vec::<u8>().unwrap();
         assert_eq!((dw, dh), (w, h));
     }
 
@@ -731,7 +737,9 @@ fn psy_target_max_bytes_and_vp8l_near_lossless_and_rgba() {
     .encode_to_metric(&mut m, &PsyTarget::new(36.0).with_tolerance(0.5))
     .unwrap();
     assert!(res_rgba.target_met());
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(res_rgba.bytes()).unwrap();
+    let __decoded_buf = zenwebp::decoder::decode_rgba(res_rgba.bytes()).unwrap();
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     // Alpha channel is lossless by default (alpha_quality=100), so alpha matches exactly!
     for (orig, dec) in rgba
@@ -998,8 +1006,12 @@ fn vp8_spatial_cues_one_pass_improves_roi_and_lossless_ignores() {
         .unwrap();
     assert_ne!(base, guided, "spatial cues must steer VP8 encoding");
 
-    let (dec_base, bw, bh) = zenwebp::oneshot::decode_rgb(&base).unwrap();
-    let (dec_guided, gw, gh) = zenwebp::oneshot::decode_rgb(&guided).unwrap();
+    let __dec_base_buf = zenwebp::decoder::decode_rgb(&base).unwrap();
+    let (bw, bh) = (__dec_base_buf.width(), __dec_base_buf.height());
+    let dec_base = __dec_base_buf.into_vec::<u8>().unwrap();
+    let __dec_guided_buf = zenwebp::decoder::decode_rgb(&guided).unwrap();
+    let (gw, gh) = (__dec_guided_buf.width(), __dec_guided_buf.height());
+    let dec_guided = __dec_guided_buf.into_vec::<u8>().unwrap();
     assert_eq!((bw, bh), (w, h));
     assert_eq!((gw, gh), (w, h));
 
@@ -1291,7 +1303,9 @@ fn psy_target_closed_loop_spatial_rdo_with_map_view() {
         "map must be requested exactly once on the converged winner"
     );
     assert!(res_rdo.target_met());
-    let (_, dw, dh) = zenwebp::oneshot::decode_rgb(res_rdo.bytes()).unwrap();
+    let ____buf = zenwebp::decoder::decode_rgb(res_rdo.bytes()).unwrap();
+    let (dw, dh) = (____buf.width(), ____buf.height());
+    let _ = ____buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     assert!(
         res_rdo.passes() > res_default.passes() && res_rdo.passes() <= res_default.passes() + 4,
@@ -1345,7 +1359,9 @@ fn psy_target_closed_loop_spatial_rdo_with_map_view() {
     )
     .unwrap();
     assert!(res_prep.target_met());
-    let (_, pw, ph) = zenwebp::oneshot::decode_rgb(res_prep.bytes()).unwrap();
+    let ____buf = zenwebp::decoder::decode_rgb(res_prep.bytes()).unwrap();
+    let (pw, ph) = (____buf.width(), ____buf.height());
+    let _ = ____buf.into_vec::<u8>().unwrap();
     assert_eq!((pw, ph), (w, h));
 }
 
@@ -1703,7 +1719,7 @@ fn metric_views_match_packed_and_refuse_materialization_before_scoring() {
         ));
     }
     let yuv = zenwebp::decoder::decode_yuv420(actual.bytes()).unwrap();
-    let planar = EncodeRequest::lossy_planar(&cfg, yuv.as_planar_view().unwrap())
+    let planar = EncodeRequest::lossy_planar(&cfg, yuv.as_view())
         .encode_to_metric(&mut unused, &target)
         .unwrap_err();
     assert!(matches!(

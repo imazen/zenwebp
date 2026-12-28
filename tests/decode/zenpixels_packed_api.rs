@@ -1,6 +1,6 @@
 //! Integration tests for `zenwebp`'s `zenpixels 0.6`-native packed decode & encode API:
 //! - `DecodeRequest::decode() -> DecodeResult<zenpixels::PixelBuf>`
-//! - `oneshot::decode() -> DecodeResult<zenpixels::PixelBuf>`
+//! - `decoder::decode() -> DecodeResult<zenpixels::PixelBuf>`
 //! - `EncodeRequest::{lossy_view, lossless_view, new_view}(..., zenpixels::PixelView<'_>)`
 
 use zencodec::errors::{CategorizedError, ErrorCategory, RequestError};
@@ -38,7 +38,7 @@ fn pattern_rgba(w: u32, h: u32) -> Vec<u8> {
 }
 
 #[test]
-fn oneshot_and_request_decode_return_native_pixel_buf() {
+fn decoder_and_request_decode_return_native_pixel_buf() {
     let (w, h) = (32, 24);
     let rgb = pattern_rgb(w, h);
     let rgba = pattern_rgba(w, h);
@@ -47,7 +47,7 @@ fn oneshot_and_request_decode_return_native_pixel_buf() {
     let webp_rgb = EncodeRequest::lossless(&LosslessConfig::new(), &rgb, PixelLayout::Rgb8, w, h)
         .encode()
         .unwrap();
-    let decoded_rgb = zenwebp::oneshot::decode(&webp_rgb).unwrap();
+    let decoded_rgb = zenwebp::decoder::decode(&webp_rgb).unwrap();
     assert_eq!((decoded_rgb.width(), decoded_rgb.height()), (w, h));
     assert_eq!(decoded_rgb.format(), &PixelFormat::RGB8_SRGB);
     assert_eq!(decoded_rgb.as_contiguous_bytes().unwrap(), rgb.as_slice());
@@ -98,7 +98,13 @@ fn encode_view_strided_matches_packed_byte_for_byte() {
     assert_eq!(strided, packed);
     let (reference, sw, sh) = webpx::decode_rgb(&strided).unwrap();
     assert_eq!((sw, sh), (w, h));
-    assert_eq!(zenwebp::oneshot::decode_rgb(&strided).unwrap().0, reference);
+    assert_eq!(
+        zenwebp::decoder::decode_rgb(&strided)
+            .unwrap()
+            .as_contiguous_bytes()
+            .unwrap(),
+        reference.as_slice()
+    );
 
     // Lossless
     let lossless_cfg = LosslessConfig::new().with_method(4);
@@ -148,8 +154,8 @@ fn display_p3_view_synthesizes_icc_and_survives_pixel_buf_roundtrip() {
         .expect("Display P3 PixelView must embed synthesized ICC profile");
     assert!(!embedded_icc.is_empty());
 
-    // Decoding back via oneshot::decode attaches that exact ICC to PixelBuf.
-    let decoded = zenwebp::oneshot::decode(&webp).unwrap();
+    // Decoding back via decoder::decode attaches that exact ICC to PixelBuf.
+    let decoded = zenwebp::decoder::decode(&webp).unwrap();
     assert_eq!(decoded.as_contiguous_bytes().unwrap(), rgb.as_slice());
     match decoded.format().color() {
         ColorSpace::Icc { profile, .. } => assert_eq!(profile.as_ref(), embedded_icc.as_slice()),
@@ -216,7 +222,7 @@ fn linear_f32_view_encodes_and_decodes_cleanly() {
     let webp = EncodeRequest::lossless_view(&LosslessConfig::new(), view)
         .encode()
         .unwrap();
-    let decoded = zenwebp::oneshot::decode(&webp).unwrap();
+    let decoded = zenwebp::decoder::decode(&webp).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (w, h));
     assert_eq!(decoded.format(), &PixelFormat::RGB8_SRGB);
     // Linear samples 0, 0.25 and 0.5 map to sRGB codes 0, 137 and 188.
@@ -229,7 +235,7 @@ fn linear_f32_view_encodes_and_decodes_cleanly() {
 }
 
 #[test]
-fn all_core_decoder_formats_preserve_icc_and_match_oneshot_flat_adapters() {
+fn all_core_decoder_formats_preserve_icc_and_alpha() {
     let (w, h) = (16, 12);
     let rgba = pattern_rgba(w, h);
     let p3_format = PixelFormat::new(
@@ -255,44 +261,37 @@ fn all_core_decoder_formats_preserve_icc_and_match_oneshot_flat_adapters() {
         (
             "rgba",
             zenwebp::decoder::decode_rgba(&webp).unwrap(),
-            zenwebp::oneshot::decode_rgba(&webp).unwrap(),
             AlphaMode::Straight,
         ),
         (
             "rgb",
             zenwebp::decoder::decode_rgb(&webp).unwrap(),
-            zenwebp::oneshot::decode_rgb(&webp).unwrap(),
             AlphaMode::None,
         ),
         (
             "bgra",
             zenwebp::decoder::decode_bgra(&webp).unwrap(),
-            zenwebp::oneshot::decode_bgra(&webp).unwrap(),
             AlphaMode::Straight,
         ),
         (
             "bgr",
             zenwebp::decoder::decode_bgr(&webp).unwrap(),
-            zenwebp::oneshot::decode_bgr(&webp).unwrap(),
             AlphaMode::None,
         ),
         (
             "rgba_premul",
             zenwebp::decoder::decode_rgba_premultiplied(&webp).unwrap(),
-            zenwebp::oneshot::decode_rgba_premultiplied(&webp).unwrap(),
             AlphaMode::Premultiplied,
         ),
         (
             "bgra_premul",
             zenwebp::decoder::decode_bgra_premultiplied(&webp).unwrap(),
-            zenwebp::oneshot::decode_bgra_premultiplied(&webp).unwrap(),
             AlphaMode::Premultiplied,
         ),
     ];
 
-    for (name, buf, (flat, fw, fh), expected_alpha) in cases {
+    for (name, buf, expected_alpha) in cases {
         assert_eq!((buf.width(), buf.height()), (w, h), "{name} dims");
-        assert_eq!((fw, fh), (w, h), "{name} flat dims");
         assert_eq!(buf.format().color().alpha(), expected_alpha, "{name} alpha");
         match buf.format().color() {
             ColorSpace::Icc { profile, .. } => {
@@ -300,11 +299,6 @@ fn all_core_decoder_formats_preserve_icc_and_match_oneshot_flat_adapters() {
             }
             other => panic!("{name}: expected ColorSpace::Icc, got {other:?}"),
         }
-        assert_eq!(
-            buf.as_contiguous_bytes().unwrap(),
-            flat.as_slice(),
-            "{name} oneshot adapter must match core PixelBuf byte-for-byte"
-        );
     }
 }
 
@@ -339,7 +333,8 @@ fn decode_into_pixel_view_mut_strided_premul_and_validation() {
         .unwrap();
     let mut dst_view =
         zenpixels::PixelViewMut::new(&mut dst_buf, w, h, stride, &premul_fmt).unwrap();
-    let got_fmt = zenwebp::decoder::decode_into(&webp, &mut dst_view).unwrap();
+    let got_info = zenwebp::decoder::decode_into(&webp, &mut dst_view).unwrap();
+    let got_fmt = got_info.format();
     assert_eq!(got_fmt.color().alpha(), AlphaMode::Premultiplied);
     match got_fmt.color() {
         ColorSpace::Icc { profile, .. } => assert_eq!(profile.as_ref(), expected_icc.as_slice()),
@@ -360,7 +355,8 @@ fn decode_into_pixel_view_mut_strided_premul_and_validation() {
         .with_alpha(AlphaMode::Premultiplied)
         .unwrap();
     let mut bands = PixelBuf::new_banded(w, h, fmt, zenpixels::BandSizing::RowsPerBand(5)).unwrap();
-    let spec = zenwebp::decoder::decode_into(&webp, &mut bands.as_view_mut()).unwrap();
+    let info = zenwebp::decoder::decode_into(&webp, &mut bands.as_view_mut()).unwrap();
+    let spec = info.format();
     assert_eq!(spec.layout(), SampleLayout::BGRA8);
     assert_eq!(spec.color().alpha(), AlphaMode::Premultiplied);
     assert!(bands.rows().eq(bgra.chunks_exact(row_bytes)));
@@ -420,8 +416,11 @@ fn decode_into_pixel_view_mut_strided_premul_and_validation() {
     let mut tight_buf = vec![0xCCu8; tight_len];
     let mut tight_view =
         zenpixels::PixelViewMut::new(&mut tight_buf, w, h, stride, premul_fmt).unwrap();
-    let tight_fmt = zenwebp::decoder::decode_into(&webp, &mut tight_view).unwrap();
-    assert_eq!(tight_fmt.color().alpha(), AlphaMode::Premultiplied);
+    let tight_info = zenwebp::decoder::decode_into(&webp, &mut tight_view).unwrap();
+    assert_eq!(
+        tight_info.format().color().alpha(),
+        AlphaMode::Premultiplied
+    );
     for y in 0..h as usize {
         assert_eq!(
             &tight_buf[y * stride..y * stride + row_bytes],
@@ -781,17 +780,18 @@ fn opaque_animation_direct_bgr_bgra_argb_match_rgb() {
     let anim = enc.finalize(50).unwrap();
 
     // Verify native decode stays opaque RGB8 and direct conversions match RGB byte-for-byte.
-    let (rgb, dw, dh) = zenwebp::oneshot::decode_rgb(&anim).unwrap();
-    assert_eq!((dw, dh), (w, h));
-    assert_eq!(rgb, rgb0);
-    let (bgr, _, _) = zenwebp::oneshot::decode_bgr(&anim).unwrap();
-    let (bgra, _, _) = zenwebp::oneshot::decode_bgra(&anim).unwrap();
-    let (argb, _, _) = zenwebp::oneshot::decode_argb(&anim).unwrap();
+    let rgb_buf = zenwebp::decoder::decode_rgb(&anim).unwrap();
+    assert_eq!((rgb_buf.width(), rgb_buf.height()), (w, h));
+    let rgb = rgb_buf.as_contiguous_bytes().unwrap();
+    assert_eq!(rgb, rgb0.as_slice());
+    let bgr_buf = zenwebp::decoder::decode_bgr(&anim).unwrap();
+    let bgr = bgr_buf.as_contiguous_bytes().unwrap();
+    let bgra_buf = zenwebp::decoder::decode_bgra(&anim).unwrap();
+    let bgra = bgra_buf.as_contiguous_bytes().unwrap();
     for i in 0..(w * h) as usize {
         let [r, g, b] = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
         assert_eq!(&bgr[i * 3..][..3], &[b, g, r]);
         assert_eq!(&bgra[i * 4..][..4], &[b, g, r, 255]);
-        assert_eq!(&argb[i * 4..][..4], &[255, r, g, b]);
     }
     // Verify direct decode_into on BGR8 matches as well.
     let mut bgr_out = vec![0u8; (w * h * 3) as usize];
@@ -959,10 +959,20 @@ fn yuv_admission_covers_live_planes_and_checks_inner_dimensions() {
             DecodeError::MemoryLimitExceeded
         ));
         let planes = decode(&bytes, limit).unwrap();
+        let pv = planes.as_view();
+        let (yv, cbv, crv, _) = pv.ycbcra_planes().unwrap();
         let oracle = webpx::decode_yuv(&bytes).unwrap();
         assert_eq!(
-            (planes.y, planes.u, planes.v),
-            (oracle.y, oracle.u, oracle.v)
+            (
+                yv.as_strided().unwrap().0,
+                cbv.as_strided().unwrap().0,
+                crv.as_strided().unwrap().0,
+            ),
+            (
+                oracle.y.as_slice(),
+                oracle.u.as_slice(),
+                oracle.v.as_slice()
+            )
         );
         assert_eq!(&bytes[12..16], b"VP8X");
         bytes[24] = 7; // Advertise an 8-wide canvas, leaving the VP8 frame intact.
@@ -991,14 +1001,23 @@ fn yuv_admission_covers_live_planes_and_checks_inner_dimensions() {
         decode(&bytes, limit - 1).unwrap_err().error(),
         DecodeError::MemoryLimitExceeded
     ));
-    assert_eq!(decode(&bytes, limit).unwrap().y.len(), 64 * 64);
+    assert_eq!(
+        decode(&bytes, limit)
+            .unwrap()
+            .as_view()
+            .ycbcra_planes()
+            .unwrap()
+            .0
+            .as_strided()
+            .unwrap()
+            .0
+            .len(),
+        64 * 64
+    );
 }
 
 #[test]
-fn raw_decoders_honor_pixel_stride_channel_order_and_padding() {
-    use zenwebp::oneshot::{
-        decode_argb_into, decode_bgr_into, decode_bgra_into, decode_rgb_into, decode_rgba_into,
-    };
+fn decode_into_rejects_gray_icc_without_writing_and_honors_channel_order_and_padding() {
     let (w, h) = (19, 13);
     let rgba = pattern_rgba(w, h);
     let bytes = EncodeRequest::lossless(&LosslessConfig::new(), &rgba, PixelLayout::Rgba8, w, h)
@@ -1019,34 +1038,29 @@ fn raw_decoders_honor_pixel_stride_channel_order_and_padding() {
         webpx::get_icc_profile(&incompatible).unwrap().unwrap(),
         gray
     );
-    let stride = w + 3;
-    for (decode, order) in [
-        (
-            decode_rgb_into as fn(&[u8], &mut [u8], u32) -> zenwebp::DecodeResult<(u32, u32)>,
-            &[0, 1, 2][..],
-        ),
-        (decode_bgr_into, &[2, 1, 0]),
-        (decode_rgba_into, &[0, 1, 2, 3]),
-        (decode_bgra_into, &[2, 1, 0, 3]),
-        (decode_argb_into, &[3, 0, 1, 2]),
+    for (fmt, order) in [
+        (PixelFormat::RGB8_SRGB, &[0usize, 1, 2][..]),
+        (PixelFormat::BGR8_SRGB, &[2, 1, 0]),
+        (PixelFormat::RGBA8_SRGB, &[0, 1, 2, 3]),
+        (PixelFormat::BGRA8_SRGB, &[2, 1, 0, 3]),
     ] {
-        let pitch = stride as usize * order.len();
+        let pitch = (w as usize + 3) * order.len();
         let mut dst = vec![0xcd; pitch * h as usize];
-        let err = decode(&incompatible, &mut dst, stride).unwrap_err();
-        assert!(matches!(
-            err.error(),
-            zenwebp::DecodeError::InvalidParameter(_)
-        ));
-        assert!(dst.iter().all(|&v| v == 0xcd));
-        for (len, s) in [(dst.len(), w - 1), (pitch * (h - 1) as usize, stride)] {
-            let err = decode(&bytes, &mut dst[..len], s).unwrap_err();
+        {
+            let mut view = zenpixels::PixelViewMut::new(&mut dst, w, h, pitch, &fmt).unwrap();
+            let err = zenwebp::decoder::decode_into(&incompatible, &mut view).unwrap_err();
             assert!(matches!(
                 err.error(),
                 zenwebp::DecodeError::InvalidParameter(_)
             ));
-            assert!(dst.iter().all(|&v| v == 0xcd));
         }
-        assert_eq!(decode(&bytes, &mut dst, stride).unwrap(), (w, h));
+        assert!(dst.iter().all(|&v| v == 0xcd));
+        {
+            let mut view = zenpixels::PixelViewMut::new(&mut dst, w, h, pitch, &fmt).unwrap();
+            let info = zenwebp::decoder::decode_into(&bytes, &mut view).unwrap();
+            assert_eq!(info.format().layout(), fmt.layout());
+            assert_eq!(info.orientation(), zenwebp::Orientation::Identity);
+        }
         for (src, row) in rgba
             .chunks_exact(w as usize * 4)
             .zip(dst.chunks_exact(pitch))

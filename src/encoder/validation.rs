@@ -25,7 +25,7 @@
 //!   exclusive (the encoder picks one path; combining them is
 //!   undefined). When the unstable `target-zensim` cargo feature is
 //!   enabled, `target_zensim` joins the same exclusivity rule.
-//!   Validated in [`LossyConfig::validate`].
+//!   Validated in [`LossyConfig::validate`](crate::LossyConfig::validate).
 //! - **`SharpYuvConfig`** (when set on `LossyConfig`): `convergence_threshold`
 //!   must be finite and non-negative.
 //! - **`LosslessConfig`**: simple range checks; no cross-param invariants.

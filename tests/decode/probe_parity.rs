@@ -85,11 +85,13 @@ fn assert_probe_matches_decode(
     let info = ImageInfo::from_webp(webp).expect("ImageInfo::from_webp failed");
 
     // Path 3: actual decode dimensions
-    let (decoded, dec_w, dec_h) = if expect_alpha {
-        zenwebp::oneshot::decode_rgba(webp).expect("decode_rgba failed")
+    let decoded_buf = if expect_alpha {
+        zenwebp::decoder::decode_rgba(webp).expect("decode_rgba failed")
     } else {
-        zenwebp::oneshot::decode_rgb(webp).expect("decode_rgb failed")
+        zenwebp::decoder::decode_rgb(webp).expect("decode_rgb failed")
     };
+    let (dec_w, dec_h) = (decoded_buf.width(), decoded_buf.height());
+    let decoded = decoded_buf.into_vec::<u8>().unwrap();
     let bpp = if expect_alpha { 4 } else { 3 };
     assert_eq!(
         decoded.len(),

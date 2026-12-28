@@ -104,12 +104,12 @@ pub mod alpha_expert {
 
     pub use super::alpha::alpha_levels_for_quality;
 
-    /// Re-export of [`super::alpha::quantize_levels`].
+    /// Re-export of `super::alpha::quantize_levels`.
     pub fn alpha_quantize_levels(data: &mut [u8], num_levels: i32) {
         super::alpha::quantize_levels(data, num_levels);
     }
 
-    /// Re-export of [`super::alpha::apply_filter`].
+    /// Re-export of `super::alpha::apply_filter`.
     pub fn alpha_apply_filter(mode: u8, input: &[u8], width: usize, height: usize) -> Vec<u8> {
         super::alpha::apply_filter(mode, input, width, height)
     }

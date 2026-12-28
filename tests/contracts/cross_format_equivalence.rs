@@ -197,7 +197,9 @@ fn enc_lossy(pixels: &[u8], layout: PixelLayout, w: u32, h: u32, method: u8, q: 
 }
 
 fn dec_rgba(webp: &[u8]) -> (Vec<u8>, u32, u32) {
-    zenwebp::oneshot::decode_rgba(webp).expect("decode_rgba")
+    let b = zenwebp::decoder::decode_rgba(webp).expect("decode_rgba");
+    let (w, h) = (b.width(), b.height());
+    (b.into_vec::<u8>().unwrap(), w, h)
 }
 
 /// View `&[u8]` as `&[[u8; 4]]` for zensim. Length must be a multiple of 4.

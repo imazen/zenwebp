@@ -20,8 +20,7 @@ lossless and lossy, and validates lossless samples with libwebp via webpx.
 
 Qualification: four new controls, all 51 existing codec tests and strict Clippy
 pass on ARM64. The baseline reproduces begin refusal and padded-row divergence.
-Original assertions and native codec algorithms are unchanged. See the
-[full receipt and limits](../benchmarks/declared_rows_2026-10-29.md).
+Original assertions and native codec algorithms are unchanged.
 
 Rust 1.99 CI subsequently flagged `chunks_exact(3)` in the new oracle fixture.
 The test now uses `as_chunks::<3>().0.iter()` with the same sample mapping and

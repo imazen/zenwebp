@@ -1227,6 +1227,7 @@ impl LossyConfig {
             segment_quant_overrides: self.segment_quant_overrides,
             spatial_guidance: None,
             alloc_pref: self.limits.alloc_pref,
+            compute_psnr: true,
         }
     }
 }
@@ -1256,6 +1257,7 @@ impl LosslessConfig {
             segment_quant_overrides: None,
             spatial_guidance: None,
             alloc_pref: self.limits.alloc_pref,
+            compute_psnr: true,
         }
     }
 }

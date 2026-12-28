@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "zenwebp"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "archmage",
  "butteraugli",

@@ -19,48 +19,78 @@
 </a>
 
 **zenwebp** is a pure safe-Rust WebP codec that **decodes and encodes faster
-than libwebp, with smaller higher-quality lossy files and matching-to-smaller
+than libwebp 1.6.0, with smaller higher-quality lossy files and matching-to-smaller
 lossless files**
-([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)).
+([reproducible 75-image study](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-27.md)).
 It supports lossy (VP8) and lossless (VP8L) encode and decode, alpha, animation,
 and ICC/EXIF/XMP metadata with no C dependencies, `no_std` + `alloc` support,
-and runtime SIMD on x86 (SSE2/SSE4.1/AVX2), ARM64 (NEON), and WASM (SIMD128).
+and runtime SIMD on x86 (SSE2/SSE4.1/AVX2 and opt-in AVX-512), ARM64 (NEON),
+and WASM (SIMD128 + relaxed-SIMD).
 
 ## Quick start
 
 ```toml
 [dependencies]
-zenwebp = "0.5.2"
+zenwebp = "0.6.0"
 ```
 
 ```rust
-use zenwebp::{EncodeRequest, LossyConfig, PixelLayout};
+use zenwebp::{EncodeRequest, LossyConfig};
 
-// Decode any WebP to packed RGBA8 (width * height * 4 bytes) in one call:
-let (rgba, width, height) = zenwebp::oneshot::decode_rgba(webp_bytes)?;
+// Decode to a color- and orientation-tagged zenpixels::PixelBuf (native RGB8 or RGBA8):
+let img = zenwebp::decoder::decode(webp_bytes)?;
+let (w, h) = (img.width(), img.height());
+let fmt = img.format();            // embedded ICC profile when present, or ColorSpace::SRGB
+let orient = img.orientation();    // pending EXIF orientation
 
-// Encode 8-bit pixels to lossy WebP at quality 85 (RGB shown; RGBA/BGRA/L8/… also accepted):
-let rgb: &[u8] = /* width * height * 3 bytes */;
-let webp = EncodeRequest::lossy(&LossyConfig::new().with_quality(85.0), rgb, PixelLayout::Rgb8, width, height)
+// Re-encode zero-copy from a PixelView (preserves ICC / color metadata automatically):
+let webp = EncodeRequest::lossy_view(&LossyConfig::new().with_quality(85.0), img.as_view())
     .encode()?;
 ```
 
 **New to zenwebp?** The [API guide](https://github.com/imazen/zenwebp/blob/main/examples/api_guide.rs)
-demonstrates 100% of the public API with runnable examples.
+demonstrates the public API with runnable examples.
 
 ## Decoding
 
+All top-level decode functions return color- and orientation-tagged `zenpixels`
+buffers so ICC profiles, `ColorOrigin`, `AlphaMode`, and pending EXIF
+orientation are never silently dropped:
+
 ```rust
-// One-shot decode — always 4-channel RGBA8 (alpha = 255 for opaque images):
-let (pixels, width, height) = zenwebp::oneshot::decode_rgba(webp_bytes)?;
+// Native layout (RGB8 when opaque, RGBA8 when alpha is present):
+let img = zenwebp::decoder::decode(webp_bytes)?;
+
+// Or request a specific layout (alpha = 255 for opaque images on RGBA/BGRA):
+let rgba = zenwebp::decoder::decode_rgba(webp_bytes)?;
+
+// Planar YUV 4:2:0 as a zenpixels::PlanarBuf (Center, BT.601, Narrow + ICC/SRGB/origin/orientation):
+let yuv = zenwebp::decoder::decode_yuv420(webp_bytes)?;
 ```
 
-The `oneshot` module also has `decode_rgb`, `decode_bgra`, `decode_argb`,
-`decode_yuv420`, `decode_rgb565`, `decode_rgba4444`, premultiplied variants, and
-`*_into` versions that decode into a caller-provided buffer.
+Also available on both `zenwebp::decoder` and `DecodeRequest`: `decode_rgb`,
+`decode_bgra`, `decode_bgr`, `decode_rgba_premultiplied`,
+`decode_bgra_premultiplied`, and `decode_into(&mut PixelViewMut<'_>)` (returns
+`DecodedInfo` with `format()`, `color_origin()`, and `orientation()`).
 
-For control over headers, dithering, upsampling, and limits, use `WebPDecoder`
-for two-phase decoding (inspect headers before allocating):
+**Color tagging.** `SampleLayout::{RGB8,RGBA8,BGR8,BGRA8}` describes the byte
+order only — color space is stored separately in `PixelFormat::color()`. When a
+WebP carries an `ICCP` chunk, `zenwebp` tags the output with that embedded ICC
+profile (`ColorAuthority::Icc` — **not** sRGB). When untagged, it defaults to
+`ColorSpace::SRGB` (`Primaries::Bt709` + `Transfer::Srgb`). No color conversion
+is performed during decode.
+
+**Migrating from `webpx`, `webp`, or `libwebp`:** `decoder::decode_rgba` is
+still a one-line call. If your caller explicitly wants untagged bytes and
+handles color/orientation separately, unwrap at your boundary:
+
+```rust
+let img = zenwebp::decoder::decode_rgba(webp_bytes)?;
+let (w, h, format, orient) = (img.width(), img.height(), img.format().clone(), img.orientation());
+let raw_bytes: Vec<u8> = img.into_vec::<u8>()?; // explicit opt-out of metadata carrier
+```
+
+For two-phase decoding (inspect headers before allocating), use `WebPDecoder`:
 
 ```rust
 use zenwebp::WebPDecoder;
@@ -80,50 +110,55 @@ packed **RGBA8** (4 bytes/pixel, `R,G,B,A`) when `info.has_alpha`, otherwise pac
 **RGB8** (3 bytes/pixel, `R,G,B`). It does not take a format parameter — the channel
 count follows the bitstream. The buffer must be **exactly** `output_buffer_size()`
 bytes (`width * height * {3 or 4}`); any other length returns
-`DecodeError::ImageTooLarge`. Branch on `info.has_alpha` before interpreting the
-bytes. If you always want 4-channel output regardless of the source, use
-`oneshot::decode_rgba` / `DecodeRequest::decode_rgba` instead (alpha is set to 255
-for opaque images).
+`DecodeError::ImageTooLarge`. Check `info.icc_profile` and `info.orientation`
+alongside `info.has_alpha` before interpreting the bytes.
 
 ## Encoding
 
-Build a reusable `LossyConfig` or `LosslessConfig` and drive it with
-`EncodeRequest`. Lossy encode accepts any interleaved or planar `PixelLayout`:
-`Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`, `Argb8`, `L8`, `La8`, and `Yuv420` — pass the
-variant that matches your buffer (e.g. `PixelLayout::Rgba8` for 4-channel RGBA, no
-pre-conversion needed). Alpha-bearing layouts encode an alpha plane; the rest are
-opaque. (See the [feature comparison](https://github.com/imazen/zenwebp#feature-comparison-with-libwebp)
-for the full input-format matrix.)
+Prefer `EncodeRequest::lossy_view` / `lossless_view` with a
+`zenpixels::PixelView<'_>` (or `lossy_planar` with a `zenpixels::PlanarView<'_>`):
+embedded RGB ICC profiles are forwarded automatically, non-sRGB primaries (such
+as Display P3) synthesize ICC, and pending EXIF orientation is reconciled.
 
 ```rust
-use zenwebp::{LossyConfig, EncodeRequest, PixelLayout};
+use zenpixels::{PixelFormat, PixelView};
+use zenwebp::{EncodeRequest, LossyConfig};
 
 let rgb_pixels: &[u8] = /* your RGB data */;
 let (width, height) = (800, 600);
+let fmt = PixelFormat::RGB8_SRGB;
+let view = PixelView::from_bytes(rgb_pixels, width, height, &fmt)?;
 
 let config = LossyConfig::new()
     .with_quality(85.0)
     .with_method(4);  // 0 = fast, 6 = best
 
-let webp = EncodeRequest::lossy(&config, rgb_pixels, PixelLayout::Rgb8, width, height)
-    .encode()?;
+let webp = EncodeRequest::lossy_view(&config, view).encode()?;
 ```
 
-Lossless takes the same shape:
+Lossless takes the same shape via `EncodeRequest::lossless_view`:
 
 ```rust
-use zenwebp::{LosslessConfig, EncodeRequest, PixelLayout};
+use zenpixels::{PixelFormat, PixelView};
+use zenwebp::{EncodeRequest, LosslessConfig};
 
 let rgba_pixels: &[u8] = /* your RGBA data */;
 let (width, height) = (800, 600);
+let fmt = PixelFormat::RGBA8_SRGB;
+let view = PixelView::from_bytes(rgba_pixels, width, height, &fmt)?;
 
 let config = LosslessConfig::new()
     .with_quality(90.0)
     .with_method(6);
 
-let webp = EncodeRequest::lossless(&config, rgba_pixels, PixelLayout::Rgba8, width, height)
-    .encode()?;
+let webp = EncodeRequest::lossless_view(&config, view).encode()?;
 ```
+
+For raw untagged byte slices (no ICC unless you attach one with
+`.with_icc_profile(...)`), `EncodeRequest::lossy` / `lossless` also accept
+`PixelLayout`: `Rgb8`, `Rgba8`, `Bgr8`, `Bgra8`, `Argb8`, `L8`, `La8`, and
+`Yuv420`. (See the [feature comparison](https://github.com/imazen/zenwebp#feature-comparison-with-libwebp)
+for the full input-format matrix.)
 
 ICC/EXIF/XMP metadata can be embedded during encode with
 `EncodeRequest::with_icc_profile` / `with_metadata`, or added to, read from, and
@@ -140,11 +175,6 @@ let pixels = zenwebp::decoder::decode(input_webp)?;
 let cfg = LossyConfig::new().with_quality(75.0);
 let out = EncodeRequest::lossy_view(&cfg, pixels.as_view()).encode()?;
 ```
-
-For raw flat byte tuples `(Vec<u8>, width, height)` (drops color metadata), use
-`zenwebp::oneshot::decode_rgba(input_webp)?` with
-`EncodeRequest::lossy(&cfg, &rgba, PixelLayout::Rgba8, w, h)`. Note that
-`zenwebp::oneshot::decode` returns the native `zenpixels::PixelBuf`.
 
 Explicit `.with_icc_profile(bytes)` overrides the view's `ColorSpace` verbatim
 without validation or conversion.
@@ -309,9 +339,10 @@ These abstractions may not be perfect, but we trust them over hand-rolled unsafe
 ### Decoder
 
 Supports all WebP features: lossy and lossless compression, alpha channel,
-animation, and the extended format with ICC/EXIF/XMP chunks. Output formats: RGB,
-RGBA, BGR, BGRA, ARGB, YUV 4:2:0, RGB565, RGBA4444, and premultiplied
-RGBA/BGRA/ARGB. Chroma dithering matches libwebp pixel-for-pixel.
+animation, and the extended format with ICC/EXIF/XMP chunks. Output formats:
+RGB, RGBA, BGR, BGRA, premultiplied RGBA/BGRA (as `zenpixels::PixelBuf`), and
+YUV 4:2:0 (as `zenpixels::PlanarBuf`), all carrying embedded ICC/`ColorOrigin`
+and pending EXIF orientation. Chroma dithering matches libwebp pixel-for-pixel.
 
 ### Encoder
 
@@ -363,10 +394,10 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | Metadata without pixel decode | :white_check_mark: | :white_check_mark: |
 | Output: RGB, RGBA | :white_check_mark: | :white_check_mark: |
 | Output: BGR, BGRA | :white_check_mark: | :white_check_mark: |
-| Output: ARGB | :white_check_mark: | :white_check_mark: |
-| Output: YUV 4:2:0 | :white_check_mark: | :white_check_mark: |
-| Output: RGB565, RGBA4444 | :white_check_mark: | :white_check_mark: |
-| Premultiplied alpha output (RGBA, BGRA, ARGB) | :white_check_mark: | :white_check_mark: |
+| Output: ARGB | :x: use `webpx` or reorder `RGBA8` | :white_check_mark: |
+| Output: YUV 4:2:0 | :white_check_mark: (`zenpixels::PlanarBuf`) | :white_check_mark: |
+| Output: RGB565, RGBA4444 | :x: use `webpx` or pack from `RGBA8` | :white_check_mark: |
+| Premultiplied alpha output (RGBA, BGRA) | :white_check_mark: | :white_check_mark: |
 | Fancy chroma upsampling | :white_check_mark: | :white_check_mark: |
 | Bilinear chroma upsampling | :white_check_mark: | :white_check_mark: |
 | Nearest-neighbor upsampling | :white_check_mark: | :white_check_mark: |
@@ -458,41 +489,52 @@ let webp = EncodeRequest::lossy(&config, pixels, PixelLayout::Rgb8, w, h).encode
 | Memory safety | :white_check_mark: Pure safe-Rust | :x: manual C memory management |
 | no_std + alloc | :white_check_mark: | :x: |
 | WASM | :white_check_mark: | :white_check_mark: via Emscripten |
-| WASM SIMD128 acceleration | :white_check_mark: | :white_check_mark: via SIMDe |
+| WASM SIMD128 + relaxed-SIMD | :white_check_mark: | :white_check_mark: via SIMDe |
 | SSE2 / SSE4.1 | :white_check_mark: | :white_check_mark: |
-| AVX2 | :white_check_mark: VP8 + VP8L | :white_check_mark: VP8L only |
+| AVX2 / AVX-512 (opt-in `avx512`) | :white_check_mark: VP8 + VP8L | :white_check_mark: AVX2 VP8L only |
 | NEON (ARM64) | :white_check_mark: | :white_check_mark: |
 | MIPS DSP | :x: | :white_check_mark: |
 | Runtime CPU detection | :white_check_mark: | :white_check_mark: |
 
 ## Performance
 
-Principled comparison of `zenwebp 0.5.2` against CMake Release **`libwebp 1.6.0`**
-(`main` commit `8d94efe`, full SSE2/SSE4.1/AVX2 runtime dispatch) across
-**75 standard public images (78.1 MPix)** from
+Principled comparison of `zenwebp 0.6.0` against official CMake Release
+**`libwebp 1.6.0`** (`v1.6.0` tag, commit `4fa2191`, full SSE2/SSE4.1/AVX2
+runtime dispatch) across **75 standard public images (78.1 MPix)** from
 [`imazen/codec-corpus`](https://github.com/imazen/codec-corpus) v1.1.0 (41 CID22
 validation + 12 CLIC2025 2K + 12 `gb82` + 10 `gb82-sc` screenshots), using
 **shipped runtime SIMD dispatch** (no `-C target-cpu=native`), single-threaded
 (`thread_level = 0`), with 0-bit pixel-exact decode and lossless roundtrip
 verification.
 
-- Full tables, methodology, and caveats:
-  [`benchmarks/vs_libwebp_2026-12-20.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-20.md)
-  and [`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md)
+- Full `libwebp 1.6.0` report:
+  [`benchmarks/vs_libwebp_2026-12-27.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_2026-12-27.md)
+  (and [`docs/PERFORMANCE.md`](https://github.com/imazen/zenwebp/blob/main/docs/PERFORMANCE.md))
+- Commit-specific comparison vs unreleased `libwebp` `main` (`7dbad401`, where
+  `zenwebp 0.6.0` also beats `main` on every mode `m0`–`m6` lossy/lossless and
+  decode):
+  [`benchmarks/vs_libwebp_main_2026-12-27.md`](https://github.com/imazen/zenwebp/blob/main/benchmarks/vs_libwebp_main_2026-12-27.md)
 - Reproduce in one command: `./benchmarks/libwebp-study/run.sh`
 
 ### Lossy and lossless decoder
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/decode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/decode_light.svg">
+  <img alt="WebP decode throughput comparing zenwebp 0.6.0 against libwebp 1.6.0 across VP8, VP8+ALPH, and VP8L" src="benchmarks/charts/decode_light.svg">
+</picture>
+
 **Bit-exact with libwebp** — 0 pixel diffs across all 300 study streams (plus
 12,825 scraped WebP files and 218 conformance files) and **faster than
-`libwebp 1.6.0`** on both lossy and lossless:
+`libwebp 1.6.0`** on lossy, lossy+alpha, and lossless:
 
 | Decode pipeline (75 images, 78.1 MPix) | `zenwebp` | `libwebp 1.6.0` | Speedup |
 |---|---:|---:|---:|
-| Lossy (VP8) RGBA into (`libwebp`-enc) | **262.0 ms (298 MP/s)** | 271.3 ms (288 MP/s) | **1.04×** (68/75 faster) |
-| Lossy (VP8) RGB into (`zenwebp`-enc) | **255.1 ms (306 MP/s)** | 266.8 ms (293 MP/s) | **1.05×** (70/75 faster) |
-| Lossless (VP8L) RGBA into (`libwebp`-enc) | **374.0 ms (209 MP/s)** | 394.5 ms (198 MP/s) | **1.05×** (63/75 faster) |
-| Lossless (VP8L) RGB into (`libwebp`-enc) | **372.4 ms (210 MP/s)** | 392.0 ms (199 MP/s) | **1.05×** (64/75 faster) |
+| Lossy (VP8) RGBA into (`libwebp`-enc) | **260.6 ms (300 MP/s)** | 283.3 ms (276 MP/s) | **1.09×** (75/75 faster) |
+| Lossy (VP8) RGB into (`zenwebp`-enc) | **250.8 ms (311 MP/s)** | 274.2 ms (285 MP/s) | **1.09×** (75/75 faster) |
+| Lossy+Alpha (VP8+ALPH) RGBA into | **347.2 ms (225 MP/s)** | 518.7 ms (151 MP/s) | **1.49×** (75/75 faster) |
+| Lossless (VP8L) RGBA into (`libwebp`-enc) | **376.3 ms (208 MP/s)** | 531.5 ms (147 MP/s) | **1.41×** (74/75 faster) |
+| Lossless (VP8L) RGB into (`libwebp`-enc) | **376.2 ms (208 MP/s)** | 531.4 ms (147 MP/s) | **1.41×** (74/75 faster) |
 
 Direct-to-sink `push_decoder` (VP8 lossy) emits 16-row strips straight into
 caller/sink slabs without holding the full decoded frame in memory (measured
@@ -509,41 +551,69 @@ keeps the transformed pixel history during lossless decode; pull
 
 ### Lossy encoder
 
-`zenwebp` encodes **faster than `libwebp 1.6.0`** at default `m4`–`m6`
-and beats it across **five independent perceptual metrics** (`fast-ssim2`,
-`butteraugli` 3-norm & max-norm, `cvvdp`, `zensim` Profile B; BD-rate over
-`q ∈ {15..92}`, negative = smaller at identical quality):
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="benchmarks/charts/encode_dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="benchmarks/charts/encode_light.svg">
+  <img alt="WebP encode speed and quality comparing zenwebp 0.6.0 against libwebp 1.6.0 across lossy m0-m6 and lossless m0-m6 + q100" src="benchmarks/charts/encode_light.svg">
+</picture>
+
+`zenwebp` encodes **faster than `libwebp 1.6.0` across every method `m0`–`m6`**
+(75/75 images faster at every method) and beats `libwebp 1.6.0` across **five
+independent perceptual metrics** (`fast-ssim2`, `butteraugli` 3-norm & max-norm,
+`cvvdp`, `zensim` Profile B; BD-rate over `q ∈ {15..92}`, negative = smaller at
+identical quality):
 
 | Method | Speed vs `libwebp 1.6.0` | Mean 5-metric BD-rate | SSIMULACRA2 | `zensim-B` | Wins |
 |---|---:|---:|---:|---:|---:|
-| `m0` | 0.56× (full analysis) | **-10.35%** | -8.60% | -9.39% | 72/75 |
-| **`m4` (default)** | **1.03×** (57/75 faster) | **-3.58%** | -4.87% | -4.30% | 72/75 |
-| **`m5`** | **1.05×** (61/75 faster) | **-4.40%** | -5.23% | -5.27% | **75/75** |
-| **`m6` (best)** | **1.05×** (54/75 faster) | **-3.35%** | -4.49% | -3.87% | 69/75 |
-| **`zen m5` vs `lib m6`** | **1.97× faster** | **-1.72%** | -2.79% | -2.12% | 60/75 |
+| **`m0` (fastest)** | **1.15×** (75/75 faster) | **-3.29%** | -4.00% | -4.38% | 72/75 |
+| **`m1`** | **1.19×** (75/75 faster) | **-4.86%** | -5.09% | -4.55% | 71/75 |
+| **`m2`** | **1.47×** (75/75 faster) | **-1.65%** | -3.15% | -2.37% | 63/75 |
+| **`m3`** | **1.47×** (75/75 faster) | **-2.38%** | -3.64% | -3.07% | 66/75 |
+| **`m4` (default)** | **1.38×** (75/75 faster) | **-3.57%** | -4.87% | -4.31% | 72/75 |
+| **`m5`** | **1.34×** (75/75 faster) | **-4.43%** | -5.23% | -5.27% | **75/75** |
+| **`m6` (best)** | **1.21×** (75/75 faster) | **-3.36%** | -4.50% | -3.87% | 69/75 |
+| **`zen m5` vs `lib m6`** | **2.37× faster** | **-1.73%** | -2.80% | -2.12% | 61/75 |
 
-At the same quality setting (`q = 70`), `m5` is simultaneously **2.08% smaller**
-and higher quality (`+1.12` SSIMULACRA2, `+1.32` zensim-B, `-0.027` Butteraugli
-3-norm, `+0.024` CVVDP), and `zenwebp m5` beats `libwebp m6` across all 5
-perceptual metrics while running **1.97× faster**. (For L2 PSNR or byte-exact
-libwebp output, opt into `CostModel::StrictLibwebpParity`.)
+At the same quality setting (`q = 70`), `m5` is simultaneously **2.07% smaller**
+and higher quality (`+1.12` SSIMULACRA2, `+1.32` zensim-B, `-0.026` Butteraugli
+3-norm, `+0.024` CVVDP), and `zenwebp m5` is **1.22× faster than `libwebp m4`**
+while beating `libwebp m6` across all 5 perceptual metrics (**2.37× faster**).
+(For L2 PSNR or byte-exact libwebp output, opt into
+`CostModel::StrictLibwebpParity`.)
 
 ### Lossless encoder
 
-All 300 outputs (75 images × 4 presets) verified 100% pixel-exact through
-`libwebp`'s decoder:
+All modes (`m0`–`m6`, plus `m6 q100`) beat `libwebp 1.6.0` on speed, with all
+outputs verified 100% pixel-exact through `libwebp`'s decoder:
 
 | Method / Q | Speed vs `libwebp 1.6.0` | Total Size Delta |
 |---|---:|---:|
-| **`m0 q75`** | **1.17× faster** | **-4.86%** (`-52.22%` on screenshots) |
-| **`m4 q75` (default)** | **1.29× faster** (`1.32×` geomean) | **+0.00%** (`+2,256 B` of `49.7 MB`) |
-| **`m6 q75`** | **1.68× faster** (`1.82×` geomean) | **-0.16%** (`-0.80%` on screenshots) |
-| **`m6 q100`** | 0.99× total (**1.08×** geomean) | **+0.00%** |
+| **`m0 q75`** | **1.16× faster** (`1.10×` geomean) | **-4.86%** (`-52.18%` on screenshots) |
+| **`m1`–`m3 q75`** | **1.30×–1.36× faster** (`1.25×–1.44×` geomean) | **-0.01% to -0.05%** |
+| **`m4 q75` (default)** | **1.39× faster** (`1.44×` geomean) | **-0.04%** (`-19 KB` of `49.7 MB`) |
+| **`m5 q75`** | **1.85× faster** (`2.02×` geomean) | **-0.05%** |
+| **`m6 q75`** | **1.79× faster** (`1.89×` geomean) | **-0.19%** (`-0.89%` on screenshots) |
+| **`m6 q100`** | **2.18× faster** (`2.38×` geomean) | **+0.03%** (`+12 KB` of `48.7 MB`) |
+
+### Cross-platform SIMD (ARM64 NEON, AVX-512, WebAssembly)
+
+- **ARM64 NEON (Apple M6, full 75-image study):** Beats `libwebp 1.6.0` across
+  every mode — lossy encode **1.03×–1.43×**, VP8 / `VP8+ALPH` decode **1.04×**
+  (`316–327 MP/s`), VP8L decode **1.25×–1.26×**, and VP8L encode **1.25×–2.13×**
+  (byte-identical to x86_64).
+- **x86_64 AVX-512 (opt-in `--features avx512`):** Adds 1–4% on wide VP8L
+  entropy/histogram, luma conversion, and 2-block quantization paths (`VP8 m0`
+  `1.17×`, `VP8L m5` `1.87×`, `VP8L m6 q100` `2.23×` / `2.40×` geomean).
+- **WebAssembly (`wasm32-wasip1`, byte-identical across scalar / SIMD128 /
+  relaxed-SIMD):** `+simd128` speeds up lossy encode **1.47×–2.44×** (x86_64
+  `wasmtime`) / **1.32×–1.99×** (ARM64 `wasmtime`) and VP8 decode **2.02×–2.20×**;
+  `+relaxed-simd` adds **+5.2%** on VP8L decode (`1.45×`) and **+2.5–3.5%** on
+  VP8/VP8+ALPH decode (`2.26×` / `2.23×`) on x86_64.
 <!-- crates.io:skip-end -->
 
 ## Status
 
-**Preview** (`0.5.x`): production-tested for lossy, lossless, alpha, animation,
+**Preview** (`0.6.x`): production-tested for lossy, lossless, alpha, animation,
 and metadata; API is stabilizing toward `1.0` (`cargo semver-checks` gated on
 releases).
 
@@ -559,7 +629,7 @@ releases).
 
 ```toml
 [dependencies]
-zenwebp = { version = "0.5.2", default-features = false }
+zenwebp = { version = "0.6.0", default-features = false }
 ```
 
 Both encoder and decoder work without std. The decoder takes `&[u8]` slices and the

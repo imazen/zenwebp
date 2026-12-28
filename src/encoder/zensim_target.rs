@@ -1389,13 +1389,19 @@ pub(crate) mod iteration {
         height: u32,
     ) -> Result<f32, At<EncodeError>> {
         // Preserve the decode trace across the DecodeError → EncodeError boundary.
-        let (rgb, w, h) = crate::oneshot::decode_rgb(webp)
+        let buf = crate::decoder::decode_rgb(webp)
             .at_named("decode WebP for Zensim")
             .map_err_at(|inner| {
                 EncodeError::InvalidBufferSize(format!(
                     "target_zensim: decode for measurement failed: {inner:?}",
                 ))
             })?;
+        let (w, h) = (buf.width(), buf.height());
+        let rgb = buf.into_vec::<u8>().map_err(|e| {
+            at!(EncodeError::InvalidBufferSize(format!(
+                "target_zensim: decode buffer extraction failed: {e:?}",
+            )))
+        })?;
         if w != width || h != height {
             return Err(at!(EncodeError::InvalidBufferSize(format!(
                 "target_zensim: decoded dims {}x{} != source {}x{}",
@@ -1427,13 +1433,19 @@ pub(crate) mod iteration {
         height: u32,
     ) -> Result<f32, At<EncodeError>> {
         // Preserve the decode trace across the DecodeError → EncodeError boundary.
-        let (rgba, w, h) = crate::oneshot::decode_rgba(webp)
+        let buf = crate::decoder::decode_rgba(webp)
             .at_named("decode WebP for Zensim")
             .map_err_at(|inner| {
                 EncodeError::InvalidBufferSize(format!(
                     "target_zensim: rgba decode for measurement failed: {inner:?}",
                 ))
             })?;
+        let (w, h) = (buf.width(), buf.height());
+        let rgba = buf.into_vec::<u8>().map_err(|e| {
+            at!(EncodeError::InvalidBufferSize(format!(
+                "target_zensim: rgba decode buffer extraction failed: {e:?}",
+            )))
+        })?;
         if w != width || h != height {
             return Err(at!(EncodeError::InvalidBufferSize(format!(
                 "target_zensim: decoded dims {}x{} != source {}x{}",

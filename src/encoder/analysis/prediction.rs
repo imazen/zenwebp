@@ -17,6 +17,8 @@ use archmage::prelude::*;
 
 #[cfg(target_arch = "aarch64")]
 use archmage::intrinsics::aarch64 as simd_mem;
+#[cfg(target_arch = "wasm32")]
+use archmage::intrinsics::wasm32 as simd_mem;
 #[cfg(target_arch = "x86_64")]
 use archmage::intrinsics::x86_64 as simd_mem;
 
@@ -145,8 +147,8 @@ fn pred_luma16_tm_impl_neon(token: NeonToken, dst: &mut [u8], left: &[u8], top: 
 
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-fn pred_luma16_tm_impl_wasm128(_token: Wasm128Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
-    pred_luma16_tm_scalar(dst, left, top);
+fn pred_luma16_tm_impl_wasm128(token: Wasm128Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_luma16_tm_wasm128(token, dst, left, top);
 }
 
 #[inline(always)]
@@ -169,11 +171,11 @@ fn pred_luma16_tm_scalar(dst: &mut [u8], left: &[u8], top: &[u8]) {
 
 // pred_luma16_tm_dispatch removed — replaced by incant! in pred_luma16_tm
 
-/// SSE2 TrueMotion: Process 16 pixels per row.
+/// SSE2 TrueMotion: Process 16 pixels per row (`#[rite]` for hoisted loops).
 /// Formula: dst[y][x] = clamp(left[y] + top[x] - tl, 0, 255)
 #[cfg(target_arch = "x86_64")]
-#[arcane]
-fn pred_luma16_tm_sse2(_token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
+#[rite]
+pub(crate) fn pred_luma16_tm_v3_rite(_token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
     let zero = _mm_setzero_si128();
 
     // Load top row (16 bytes)
@@ -199,12 +201,35 @@ fn pred_luma16_tm_sse2(_token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[u
         let sum_hi = _mm_add_epi16(l, top_minus_tl_hi);
 
         // Clamp to [0, 255] and pack to u8
-        // packus saturates i16 to [0, 255] automatically
         let packed = _mm_packus_epi16(sum_lo, sum_hi);
 
         // Store 16 bytes to dst row
         let dst_arr = <&mut [u8; 16]>::try_from(&mut dst[y * BPS..y * BPS + 16]).unwrap();
         simd_mem::_mm_storeu_si128(dst_arr, packed);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn pred_luma16_tm_sse2(token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_luma16_tm_v3_rite(token, dst, left, top);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[rite]
+pub(crate) fn make_luma16_preds_v3(
+    token: X64V3Token,
+    yuv_p: &mut [u8],
+    left_with_corner: Option<&[u8]>,
+    top: Option<&[u8]>,
+) {
+    let left_only = left_with_corner.map(|l| &l[1..17]);
+    pred_luma16_dc(&mut yuv_p[I16DC16..], left_only, top);
+    match (left_with_corner, top) {
+        (Some(left), Some(top)) => pred_luma16_tm_v3_rite(token, &mut yuv_p[I16TM16..], left, top),
+        (Some(left), None) => horizontal_pred(&mut yuv_p[I16TM16..], Some(&left[1..17]), 16),
+        (None, Some(top)) => vertical_pred(&mut yuv_p[I16TM16..], Some(top), 16),
+        (None, None) => fill_block(&mut yuv_p[I16TM16..], 129, 16),
     }
 }
 
@@ -327,8 +352,8 @@ fn pred_chroma8_tm_impl_neon(token: NeonToken, dst: &mut [u8], left: &[u8], top:
 
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-fn pred_chroma8_tm_impl_wasm128(_token: Wasm128Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
-    pred_chroma8_tm_scalar(dst, left, top);
+fn pred_chroma8_tm_impl_wasm128(token: Wasm128Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_chroma8_tm_wasm128(token, dst, left, top);
 }
 
 #[inline(always)]
@@ -336,44 +361,62 @@ fn pred_chroma8_tm_impl_scalar(_token: ScalarToken, dst: &mut [u8], left: &[u8],
     pred_chroma8_tm_scalar(dst, left, top);
 }
 
-/// SSE2 TrueMotion for 8x8 chroma: Process 8 pixels per row.
+/// SSE2 TrueMotion for 8x8 chroma (`#[rite]` for hoisted loops).
 #[cfg(target_arch = "x86_64")]
-#[arcane]
-fn pred_chroma8_tm_sse2(_token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
-    // Fixed-size windows: one bounds check each at entry, none per row.
+#[rite]
+pub(crate) fn pred_chroma8_tm_v3_rite(_token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
     let dst: &mut [u8; 7 * BPS + 8] = (&mut dst[..7 * BPS + 8]).try_into().unwrap();
     let left: &[u8; 9] = (&left[..9]).try_into().unwrap();
     let zero = _mm_setzero_si128();
 
-    // Load 8 bytes of top using 128-bit load (safe API requires [u8; 16])
-    // We pad with zeros but only use the first 8 bytes
-    let mut top_padded = [0u8; 16];
-    top_padded[..8].copy_from_slice(&top[..8]);
-    let top_bytes = simd_mem::_mm_loadu_si128(&top_padded);
-    // Unpack to i16
+    let top_bytes = simd_mem::_mm_loadu_si64(<&[u8; 8]>::try_from(&top[..8]).unwrap());
     let top_i16 = _mm_unpacklo_epi8(top_bytes, zero);
-
-    // Broadcast top-left corner
     let tl = _mm_set1_epi16(i16::from(left[0]));
-
-    // Precompute (top - tl)
     let top_minus_tl = _mm_sub_epi16(top_i16, tl);
 
     for y in 0..8 {
-        // Broadcast left[y+1]
         let l = _mm_set1_epi16(i16::from(left[1 + y]));
-
-        // Compute left + (top - tl)
         let sum = _mm_add_epi16(l, top_minus_tl);
-
-        // Clamp and pack: packus saturates to [0, 255]
         let packed = _mm_packus_epi16(sum, zero);
+        let dst_row: &mut [u8; 8] = (&mut dst[y * BPS..y * BPS + 8]).try_into().unwrap();
+        dst_row.copy_from_slice(&(_mm_cvtsi128_si64(packed) as u64).to_ne_bytes());
+    }
+}
 
-        // Store 8 bytes using 128-bit store, but we only care about low 8
-        // Use a temporary buffer to store safely
-        let mut tmp = [0u8; 16];
-        simd_mem::_mm_storeu_si128(&mut tmp, packed);
-        dst[y * BPS..y * BPS + 8].copy_from_slice(&tmp[..8]);
+#[cfg(target_arch = "x86_64")]
+#[arcane]
+fn pred_chroma8_tm_sse2(token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_chroma8_tm_v3_rite(token, dst, left, top);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[rite]
+pub(crate) fn make_chroma8_preds_v3(
+    token: X64V3Token,
+    yuv_p: &mut [u8],
+    u_left: Option<&[u8]>,
+    v_left: Option<&[u8]>,
+    uv_top: Option<&[u8]>,
+) {
+    let u_left_only = u_left.map(|l| &l[1..9]);
+    let v_left_only = v_left.map(|l| &l[1..9]);
+    let u_top = uv_top.map(|t| &t[0..8]);
+    let v_top = uv_top.map(|t| &t[8..16]);
+
+    pred_chroma8_dc(&mut yuv_p[C8DC8..], u_left_only, u_top);
+    pred_chroma8_dc(&mut yuv_p[C8DC8 + 8..], v_left_only, v_top);
+
+    match (u_left, u_top) {
+        (Some(l), Some(t)) => pred_chroma8_tm_v3_rite(token, &mut yuv_p[C8TM8..], l, t),
+        (Some(l), None) => horizontal_pred(&mut yuv_p[C8TM8..], Some(&l[1..9]), 8),
+        (None, Some(t)) => vertical_pred(&mut yuv_p[C8TM8..], Some(t), 8),
+        (None, None) => fill_block(&mut yuv_p[C8TM8..], 129, 8),
+    }
+    match (v_left, v_top) {
+        (Some(l), Some(t)) => pred_chroma8_tm_v3_rite(token, &mut yuv_p[C8TM8 + 8..], l, t),
+        (Some(l), None) => horizontal_pred(&mut yuv_p[C8TM8 + 8..], Some(&l[1..9]), 8),
+        (None, Some(t)) => vertical_pred(&mut yuv_p[C8TM8 + 8..], Some(t), 8),
+        (None, None) => fill_block(&mut yuv_p[C8TM8 + 8..], 129, 8),
     }
 }
 
@@ -383,69 +426,113 @@ fn pred_chroma8_tm_sse2(_token: X64V3Token, dst: &mut [u8], left: &[u8], top: &[
 
 // pred_luma16_tm_neon_dispatch removed — replaced by incant! in pred_luma16_tm
 
-/// NEON TrueMotion: Process 16 pixels per row.
+/// NEON TrueMotion: Process 16 pixels per row (`#[rite]` for hoisted loops).
 /// Formula: dst[y][x] = clamp(left[y] + top[x] - tl, 0, 255)
 #[cfg(target_arch = "aarch64")]
-#[arcane]
-fn pred_luma16_tm_neon(_token: NeonToken, dst: &mut [u8], left: &[u8], top: &[u8]) {
-    // Load top row (16 bytes) and unpack to i16
+#[rite]
+pub(crate) fn pred_luma16_tm_neon_rite(_token: NeonToken, dst: &mut [u8], left: &[u8], top: &[u8]) {
     let top_vec = simd_mem::vld1q_u8(<&[u8; 16]>::try_from(&top[..16]).unwrap());
     let top_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(top_vec)));
-    let top_hi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(top_vec)));
+    let top_hi = vreinterpretq_s16_u16(vmovl_high_u8(top_vec));
 
-    // Broadcast top-left corner
     let tl = vdupq_n_s16(i16::from(left[0]));
-
-    // Precompute (top - tl) for each column
     let top_minus_tl_lo = vsubq_s16(top_lo, tl);
     let top_minus_tl_hi = vsubq_s16(top_hi, tl);
 
     for y in 0..16 {
-        // Broadcast left[y+1]
         let l = vdupq_n_s16(i16::from(left[1 + y]));
-
-        // Compute left + (top - tl)
         let sum_lo = vaddq_s16(l, top_minus_tl_lo);
         let sum_hi = vaddq_s16(l, top_minus_tl_hi);
-
-        // Clamp to [0, 255] and pack to u8 (vqmovun saturates i16 to [0, 255])
         let packed = vcombine_u8(vqmovun_s16(sum_lo), vqmovun_s16(sum_hi));
-
-        // Store 16 bytes to dst row
         let dst_arr = <&mut [u8; 16]>::try_from(&mut dst[y * BPS..y * BPS + 16]).unwrap();
         simd_mem::vst1q_u8(dst_arr, packed);
     }
 }
 
-// pred_chroma8_tm_neon_dispatch removed — replaced by incant! in pred_chroma8_tm
-
-/// NEON TrueMotion for 8x8 chroma: Process 8 pixels per row.
 #[cfg(target_arch = "aarch64")]
 #[arcane]
-fn pred_chroma8_tm_neon(_token: NeonToken, dst: &mut [u8], left: &[u8], top: &[u8]) {
-    // Load 8 bytes of top and unpack to i16
+fn pred_luma16_tm_neon(token: NeonToken, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_luma16_tm_neon_rite(token, dst, left, top);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[rite]
+pub(crate) fn make_luma16_preds_neon(
+    token: NeonToken,
+    yuv_p: &mut [u8],
+    left_with_corner: Option<&[u8]>,
+    top: Option<&[u8]>,
+) {
+    let left_only = left_with_corner.map(|l| &l[1..17]);
+    pred_luma16_dc(&mut yuv_p[I16DC16..], left_only, top);
+    match (left_with_corner, top) {
+        (Some(left), Some(top)) => {
+            pred_luma16_tm_neon_rite(token, &mut yuv_p[I16TM16..], left, top)
+        }
+        (Some(left), None) => horizontal_pred(&mut yuv_p[I16TM16..], Some(&left[1..17]), 16),
+        (None, Some(top)) => vertical_pred(&mut yuv_p[I16TM16..], Some(top), 16),
+        (None, None) => fill_block(&mut yuv_p[I16TM16..], 129, 16),
+    }
+}
+
+/// NEON TrueMotion for 8x8 chroma (`#[rite]` for hoisted loops).
+#[cfg(target_arch = "aarch64")]
+#[rite]
+pub(crate) fn pred_chroma8_tm_neon_rite(
+    _token: NeonToken,
+    dst: &mut [u8],
+    left: &[u8],
+    top: &[u8],
+) {
     let top_bytes = simd_mem::vld1_u8(<&[u8; 8]>::try_from(&top[..8]).unwrap());
     let top_i16 = vreinterpretq_s16_u16(vmovl_u8(top_bytes));
 
-    // Broadcast top-left corner
     let tl = vdupq_n_s16(i16::from(left[0]));
-
-    // Precompute (top - tl)
     let top_minus_tl = vsubq_s16(top_i16, tl);
 
     for y in 0..8 {
-        // Broadcast left[y+1]
         let l = vdupq_n_s16(i16::from(left[1 + y]));
-
-        // Compute left + (top - tl)
         let sum = vaddq_s16(l, top_minus_tl);
-
-        // Clamp and pack: vqmovun saturates i16 to [0, 255]
         let packed = vqmovun_s16(sum);
-
-        // Store 8 bytes
         let dst_arr = <&mut [u8; 8]>::try_from(&mut dst[y * BPS..y * BPS + 8]).unwrap();
         simd_mem::vst1_u8(dst_arr, packed);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[arcane]
+fn pred_chroma8_tm_neon(token: NeonToken, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_chroma8_tm_neon_rite(token, dst, left, top);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[rite]
+pub(crate) fn make_chroma8_preds_neon(
+    token: NeonToken,
+    yuv_p: &mut [u8],
+    u_left: Option<&[u8]>,
+    v_left: Option<&[u8]>,
+    uv_top: Option<&[u8]>,
+) {
+    let u_left_only = u_left.map(|l| &l[1..9]);
+    let v_left_only = v_left.map(|l| &l[1..9]);
+    let u_top = uv_top.map(|t| &t[0..8]);
+    let v_top = uv_top.map(|t| &t[8..16]);
+
+    pred_chroma8_dc(&mut yuv_p[C8DC8..], u_left_only, u_top);
+    pred_chroma8_dc(&mut yuv_p[C8DC8 + 8..], v_left_only, v_top);
+
+    match (u_left, u_top) {
+        (Some(l), Some(t)) => pred_chroma8_tm_neon_rite(token, &mut yuv_p[C8TM8..], l, t),
+        (Some(l), None) => horizontal_pred(&mut yuv_p[C8TM8..], Some(&l[1..9]), 8),
+        (None, Some(t)) => vertical_pred(&mut yuv_p[C8TM8..], Some(t), 8),
+        (None, None) => fill_block(&mut yuv_p[C8TM8..], 129, 8),
+    }
+    match (v_left, v_top) {
+        (Some(l), Some(t)) => pred_chroma8_tm_neon_rite(token, &mut yuv_p[C8TM8 + 8..], l, t),
+        (Some(l), None) => horizontal_pred(&mut yuv_p[C8TM8 + 8..], Some(&l[1..9]), 8),
+        (None, Some(t)) => vertical_pred(&mut yuv_p[C8TM8 + 8..], Some(t), 8),
+        (None, None) => fill_block(&mut yuv_p[C8TM8 + 8..], 129, 8),
     }
 }
 
@@ -483,4 +570,119 @@ pub fn make_chroma8_preds(
 
     // TM prediction for V at C8TM8 + 8
     pred_chroma8_tm(&mut yuv_p[C8TM8 + 8..], v_left_with_corner, v_top);
+}
+
+// =============================================================================
+// WASM SIMD128 TrueMotion predictions
+// =============================================================================
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+pub(crate) fn pred_luma16_tm_wasm128_rite(
+    _token: Wasm128Token,
+    dst: &mut [u8],
+    left: &[u8],
+    top: &[u8],
+) {
+    let top_vec = simd_mem::v128_load(<&[u8; 16]>::try_from(&top[..16]).unwrap());
+    let top_lo = u16x8_extend_low_u8x16(top_vec);
+    let top_hi = u16x8_extend_high_u8x16(top_vec);
+
+    let tl = i16x8_splat(i16::from(left[0]));
+    let top_minus_tl_lo = i16x8_sub(top_lo, tl);
+    let top_minus_tl_hi = i16x8_sub(top_hi, tl);
+
+    for y in 0..16 {
+        let l = i16x8_splat(i16::from(left[1 + y]));
+        let sum_lo = i16x8_add(l, top_minus_tl_lo);
+        let sum_hi = i16x8_add(l, top_minus_tl_hi);
+        let packed = u8x16_narrow_i16x8(sum_lo, sum_hi);
+        let dst_arr = <&mut [u8; 16]>::try_from(&mut dst[y * BPS..y * BPS + 16]).unwrap();
+        simd_mem::v128_store(dst_arr, packed);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn pred_luma16_tm_wasm128(token: Wasm128Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_luma16_tm_wasm128_rite(token, dst, left, top);
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+pub(crate) fn make_luma16_preds_wasm128(
+    token: Wasm128Token,
+    yuv_p: &mut [u8],
+    left_with_corner: Option<&[u8]>,
+    top: Option<&[u8]>,
+) {
+    let left_only = left_with_corner.map(|l| &l[1..17]);
+    pred_luma16_dc(&mut yuv_p[I16DC16..], left_only, top);
+    match (left_with_corner, top) {
+        (Some(left), Some(top)) => {
+            pred_luma16_tm_wasm128_rite(token, &mut yuv_p[I16TM16..], left, top)
+        }
+        (Some(left), None) => horizontal_pred(&mut yuv_p[I16TM16..], Some(&left[1..17]), 16),
+        (None, Some(top)) => vertical_pred(&mut yuv_p[I16TM16..], Some(top), 16),
+        (None, None) => fill_block(&mut yuv_p[I16TM16..], 129, 16),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+pub(crate) fn pred_chroma8_tm_wasm128_rite(
+    _token: Wasm128Token,
+    dst: &mut [u8],
+    left: &[u8],
+    top: &[u8],
+) {
+    let top_u64 = u64::from_ne_bytes(top[..8].try_into().unwrap());
+    let top_i16 = u16x8_extend_low_u8x16(u64x2(top_u64, 0));
+
+    let tl = i16x8_splat(i16::from(left[0]));
+    let top_minus_tl = i16x8_sub(top_i16, tl);
+
+    for y in 0..8 {
+        let l = i16x8_splat(i16::from(left[1 + y]));
+        let sum = i16x8_add(l, top_minus_tl);
+        let packed = u64x2_extract_lane::<0>(u8x16_narrow_i16x8(sum, sum));
+        dst[y * BPS..y * BPS + 8].copy_from_slice(&packed.to_ne_bytes());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[arcane]
+fn pred_chroma8_tm_wasm128(token: Wasm128Token, dst: &mut [u8], left: &[u8], top: &[u8]) {
+    pred_chroma8_tm_wasm128_rite(token, dst, left, top);
+}
+
+#[cfg(target_arch = "wasm32")]
+#[rite]
+pub(crate) fn make_chroma8_preds_wasm128(
+    token: Wasm128Token,
+    yuv_p: &mut [u8],
+    u_left: Option<&[u8]>,
+    v_left: Option<&[u8]>,
+    uv_top: Option<&[u8]>,
+) {
+    let u_left_only = u_left.map(|l| &l[1..9]);
+    let v_left_only = v_left.map(|l| &l[1..9]);
+    let u_top = uv_top.map(|t| &t[0..8]);
+    let v_top = uv_top.map(|t| &t[8..16]);
+
+    pred_chroma8_dc(&mut yuv_p[C8DC8..], u_left_only, u_top);
+    pred_chroma8_dc(&mut yuv_p[C8DC8 + 8..], v_left_only, v_top);
+
+    match (u_left, u_top) {
+        (Some(l), Some(t)) => pred_chroma8_tm_wasm128_rite(token, &mut yuv_p[C8TM8..], l, t),
+        (Some(l), None) => horizontal_pred(&mut yuv_p[C8TM8..], Some(&l[1..9]), 8),
+        (None, Some(t)) => vertical_pred(&mut yuv_p[C8TM8..], Some(t), 8),
+        (None, None) => fill_block(&mut yuv_p[C8TM8..], 129, 8),
+    }
+    match (v_left, v_top) {
+        (Some(l), Some(t)) => pred_chroma8_tm_wasm128_rite(token, &mut yuv_p[C8TM8 + 8..], l, t),
+        (Some(l), None) => horizontal_pred(&mut yuv_p[C8TM8 + 8..], Some(&l[1..9]), 8),
+        (None, Some(t)) => vertical_pred(&mut yuv_p[C8TM8 + 8..], Some(t), 8),
+        (None, None) => fill_block(&mut yuv_p[C8TM8 + 8..], 129, 8),
+    }
 }

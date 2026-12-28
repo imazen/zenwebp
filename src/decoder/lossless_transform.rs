@@ -277,10 +277,41 @@ pub(crate) fn apply_predictor_transform_strip(
             size_bits,
             predictor_data
         ),
-        [_v3, _v1, _neon, _wasm128, _scalar]
+        [
+            _v4(cfg(avx512)),
+            _v3,
+            _v1,
+            _neon,
+            _wasm128_relaxed,
+            _wasm128,
+            _scalar
+        ]
     );
     // Save the last reconstructed row into slot 0 for the next strip.
     strip_buf.copy_within(num_rows * w..(num_rows + 1) * w, 0);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+fn apply_predictor_strip_impl_v4_t(
+    token: X64V4Token,
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    predictor_data: &[u32],
+) {
+    super::lossless_transform_simd::apply_predictor_strip_v4_entry(
+        token,
+        in_rows,
+        strip_buf,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        predictor_data,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -373,6 +404,32 @@ fn apply_predictor_strip_impl_neon_t(
             predictor_data,
         );
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_predictor_strip_impl_wasm128_relaxed_t(
+    token: Wasm128RelaxedToken,
+    in_rows: Option<&[u32]>,
+    strip_buf: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    predictor_data: &[u32],
+) {
+    let w = usize::from(width);
+    if let Some(src) = in_rows {
+        strip_buf[w..w + src.len()].copy_from_slice(src);
+    }
+    super::lossless_transform_simd::apply_predictor_strip_wasm128_relaxed_entry(
+        token,
+        strip_buf,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        predictor_data,
+    );
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -641,7 +698,7 @@ pub(crate) fn apply_color_transform_strip(
                 size_bits,
                 transform_data
             ),
-            [_v3, _v1, _neon, _wasm128, _scalar]
+            [_v4(cfg(avx512)), _v3, _v1, _neon, _wasm128, _scalar]
         );
     } else {
         attuned!(
@@ -653,9 +710,53 @@ pub(crate) fn apply_color_transform_strip(
                 size_bits,
                 transform_data
             ),
-            [_v3, _v1, _neon, _wasm128, _scalar]
+            [_v4(cfg(avx512)), _v3, _v1, _neon, _wasm128, _scalar]
         );
     }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+fn apply_color_strip_src_impl_v4_t(
+    token: X64V4Token,
+    src: &[u32],
+    dst: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    super::lossless_transform_simd::transform_color_strip_src_v4_entry(
+        token,
+        src,
+        dst,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+fn apply_color_strip_inplace_impl_v4_t(
+    token: X64V4Token,
+    data: &mut [u32],
+    width: u16,
+    y_start: usize,
+    num_rows: usize,
+    size_bits: u8,
+    transform_data: &[u32],
+) {
+    super::lossless_transform_simd::transform_color_strip_inplace_v4_entry(
+        token,
+        data,
+        width,
+        y_start,
+        num_rows,
+        size_bits,
+        transform_data,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -748,7 +849,7 @@ fn apply_color_strip_inplace_impl_v1_t(
 
 #[cfg(target_arch = "aarch64")]
 fn apply_color_strip_src_impl_neon_t(
-    _token: NeonToken,
+    token: NeonToken,
     src: &[u32],
     dst: &mut [u32],
     width: u16,
@@ -758,20 +859,8 @@ fn apply_color_strip_src_impl_neon_t(
     transform_data: &[u32],
 ) {
     #[cfg(target_endian = "little")]
-    {
-        dst.copy_from_slice(src);
-        super::lossless_transform_simd::transform_color_strip_inplace_le(
-            dst,
-            width,
-            y_start,
-            num_rows,
-            size_bits,
-            transform_data,
-        );
-    }
-    #[cfg(target_endian = "big")]
-    apply_color_strip_src_impl_scalar_t(
-        ScalarToken,
+    super::lossless_transform_simd::transform_color_strip_src_neon_entry(
+        token,
         src,
         dst,
         width,
@@ -780,11 +869,25 @@ fn apply_color_strip_src_impl_neon_t(
         size_bits,
         transform_data,
     );
+    #[cfg(target_endian = "big")]
+    {
+        let _ = token;
+        apply_color_strip_src_impl_scalar_t(
+            ScalarToken,
+            src,
+            dst,
+            width,
+            y_start,
+            num_rows,
+            size_bits,
+            transform_data,
+        );
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 fn apply_color_strip_inplace_impl_neon_t(
-    _token: NeonToken,
+    token: NeonToken,
     data: &mut [u32],
     width: u16,
     y_start: usize,
@@ -793,7 +896,8 @@ fn apply_color_strip_inplace_impl_neon_t(
     transform_data: &[u32],
 ) {
     #[cfg(target_endian = "little")]
-    super::lossless_transform_simd::transform_color_strip_inplace_le(
+    super::lossless_transform_simd::transform_color_strip_inplace_neon_entry(
+        token,
         data,
         width,
         y_start,
@@ -802,20 +906,23 @@ fn apply_color_strip_inplace_impl_neon_t(
         transform_data,
     );
     #[cfg(target_endian = "big")]
-    apply_color_strip_inplace_impl_scalar_t(
-        ScalarToken,
-        data,
-        width,
-        y_start,
-        num_rows,
-        size_bits,
-        transform_data,
-    );
+    {
+        let _ = token;
+        apply_color_strip_inplace_impl_scalar_t(
+            ScalarToken,
+            data,
+            width,
+            y_start,
+            num_rows,
+            size_bits,
+            transform_data,
+        );
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 fn apply_color_strip_src_impl_wasm128_t(
-    _token: Wasm128Token,
+    token: Wasm128Token,
     src: &[u32],
     dst: &mut [u32],
     width: u16,
@@ -824,8 +931,9 @@ fn apply_color_strip_src_impl_wasm128_t(
     size_bits: u8,
     transform_data: &[u32],
 ) {
-    dst.copy_from_slice(src);
-    super::lossless_transform_simd::transform_color_strip_inplace_le(
+    super::lossless_transform_simd::transform_color_strip_src_wasm128_entry(
+        token,
+        src,
         dst,
         width,
         y_start,
@@ -837,7 +945,7 @@ fn apply_color_strip_src_impl_wasm128_t(
 
 #[cfg(target_arch = "wasm32")]
 fn apply_color_strip_inplace_impl_wasm128_t(
-    _token: Wasm128Token,
+    token: Wasm128Token,
     data: &mut [u32],
     width: u16,
     y_start: usize,
@@ -845,7 +953,8 @@ fn apply_color_strip_inplace_impl_wasm128_t(
     size_bits: u8,
     transform_data: &[u32],
 ) {
-    super::lossless_transform_simd::transform_color_strip_inplace_le(
+    super::lossless_transform_simd::transform_color_strip_inplace_wasm128_entry(
+        token,
         data,
         width,
         y_start,
@@ -929,14 +1038,40 @@ pub(crate) fn apply_subtract_green_strip(in_rows: Option<&[u32]>, out_rows: &mut
         let n = out_rows.len();
         attuned!(
             apply_subtract_green_src_impl(&src[..n], out_rows),
-            [_v3, _v1, _neon, _wasm128, _scalar]
+            [
+                _v4(cfg(avx512)),
+                _v3,
+                _v1,
+                _neon,
+                _wasm128_relaxed,
+                _wasm128,
+                _scalar
+            ]
         );
     } else {
         attuned!(
             apply_subtract_green_inplace_impl(out_rows),
-            [_v3, _v1, _neon, _wasm128, _scalar]
+            [
+                _v4(cfg(avx512)),
+                _v3,
+                _v1,
+                _neon,
+                _wasm128_relaxed,
+                _wasm128,
+                _scalar
+            ]
         );
     }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+fn apply_subtract_green_src_impl_v4_t(token: X64V4Token, src: &[u32], dst: &mut [u32]) {
+    super::lossless_transform_simd::add_green_src_v4_entry(token, src, dst);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "avx512"))]
+fn apply_subtract_green_inplace_impl_v4_t(token: X64V4Token, data: &mut [u32]) {
+    super::lossless_transform_simd::add_green_inplace_v4_entry(token, data);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -963,10 +1098,7 @@ fn apply_subtract_green_inplace_impl_v1_t(token: X64V1Token, data: &mut [u32]) {
 #[cfg(target_arch = "aarch64")]
 fn apply_subtract_green_src_impl_neon_t(token: NeonToken, src: &[u32], dst: &mut [u32]) {
     #[cfg(target_endian = "little")]
-    {
-        dst.copy_from_slice(src);
-        super::lossless_transform_simd::add_green_inplace_portable(token, dst);
-    }
+    super::lossless_transform_simd::add_green_src_neon_entry(token, src, dst);
     #[cfg(target_endian = "big")]
     {
         let _ = token;
@@ -977,7 +1109,7 @@ fn apply_subtract_green_src_impl_neon_t(token: NeonToken, src: &[u32], dst: &mut
 #[cfg(target_arch = "aarch64")]
 fn apply_subtract_green_inplace_impl_neon_t(token: NeonToken, data: &mut [u32]) {
     #[cfg(target_endian = "little")]
-    super::lossless_transform_simd::add_green_inplace_portable(token, data);
+    super::lossless_transform_simd::add_green_inplace_neon_entry(token, data);
     #[cfg(target_endian = "big")]
     {
         let _ = token;
@@ -986,14 +1118,30 @@ fn apply_subtract_green_inplace_impl_neon_t(token: NeonToken, data: &mut [u32]) 
 }
 
 #[cfg(target_arch = "wasm32")]
+fn apply_subtract_green_src_impl_wasm128_relaxed_t(
+    token: Wasm128RelaxedToken,
+    src: &[u32],
+    dst: &mut [u32],
+) {
+    super::lossless_transform_simd::add_green_src_wasm128_relaxed_entry(token, src, dst);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn apply_subtract_green_inplace_impl_wasm128_relaxed_t(
+    token: Wasm128RelaxedToken,
+    data: &mut [u32],
+) {
+    super::lossless_transform_simd::add_green_inplace_wasm128_relaxed_entry(token, data);
+}
+
+#[cfg(target_arch = "wasm32")]
 fn apply_subtract_green_src_impl_wasm128_t(token: Wasm128Token, src: &[u32], dst: &mut [u32]) {
-    dst.copy_from_slice(src);
-    super::lossless_transform_simd::add_green_inplace_portable(token, dst);
+    super::lossless_transform_simd::add_green_src_wasm128_entry(token, src, dst);
 }
 
 #[cfg(target_arch = "wasm32")]
 fn apply_subtract_green_inplace_impl_wasm128_t(token: Wasm128Token, data: &mut [u32]) {
-    super::lossless_transform_simd::add_green_inplace_portable(token, data);
+    super::lossless_transform_simd::add_green_inplace_wasm128_entry(token, data);
 }
 
 fn apply_subtract_green_src_impl_scalar_t(_token: ScalarToken, src: &[u32], dst: &mut [u32]) {

@@ -1,5 +1,5 @@
 # zenwebp public API — doc(hidden) items and excluded-feature surface
-# excluded features: __expert,_benchmarks,_corpus_tests,_dev,_profiling,_wasm_profiling
+# excluded features: __benchmarks,__corpus_tests,__dev,__expert,__mode_debug,__testable_dispatch
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -10,29 +10,29 @@
 ## summary
 #
 #   pub modules                                33
-#   pub types (struct/enum/trait/alias)        80
+#   pub types (struct/enum/trait/alias)        81
 #   pub consts/statics                         79
-#   free functions                            175
-#   inherent methods                          237
-#   struct fields                             289
+#   free functions                            176
+#   inherent methods                          241
+#   struct fields                             296
 #   enum variants                             103
 #   re-exports                                  5
-#   trait roster entries (type × trait)       214
-#   auto-trait-complete types                  33
+#   trait roster entries (type × trait)       219
+#   auto-trait-complete types                  34
 #
 # per-module pub lines:
-#   (root)                           76
+#   (root)                           77
 #   __expert                          5
 #   __test_helpers                   32
 #   common                           62
-#   decoder                          30
+#   decoder                          42
 #   encoder                         682
 #   heuristics                        2
 #   mux                               5
 #   sweep                           100
 #   zencodec                          7
 
-## items (887 lines)
+## items (899 lines)
 
 #[non_exhaustive] pub enum SharpYuvConfig [also: encoder, encoder::config]
 #[non_exhaustive] pub enum SharpYuvSetting [also: encoder, encoder::config]
@@ -101,6 +101,7 @@ pub enum encoder::cost::MbModeHint
 pub enum encoder::cost::TokenType [also: encoder::cost::stats]
 pub enum sweep::QualityGrid
 pub enum sweep::SweepVariant
+pub fn DecodedInfo::assert_fields_are_eq(&self)
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::zensim_target::ZensimEncodeMetrics)>
 pub fn EncodeRequest<'a>::lossless(&'a encoder::config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossless_view(&'a encoder::config::LosslessConfig, zenpixels::pixel::view::PixelView<'a>) -> Self
@@ -141,7 +142,6 @@ pub fn __test_helpers::sse_16x16_luma_dispatch(&[u8], usize, usize, usize, &[u8;
 pub fn __test_helpers::sse_16x16_luma_scalar(&[u8], usize, usize, usize, &[u8; 544]) -> u32 [also: common::simd_sse]
 pub fn __test_helpers::sse_8x8_chroma_dispatch(&[u8], usize, usize, usize, &[u8; 288]) -> u32
 pub fn __test_helpers::sse_8x8_chroma_scalar(&[u8], usize, usize, usize, &[u8; 288]) -> u32 [also: common::simd_sse]
-pub fn __test_helpers::vp8l_transform_dump(&[u8]) -> core::result::Result<(alloc::vec::Vec<(u8, u8, u64, alloc::vec::Vec<u8>)>, u64, u64, decoder::Vp8lMainImageInfo), alloc::string::String>
 pub fn common::prediction::__bench_kernels::add_residue_i16_256(&mut [u8; 256], &[i16; 16], usize, usize, usize)
 pub fn common::simd_sse::sse4x4_scalar(&[u8; 16], &[u8; 16]) -> u32
 pub fn common::simd_sse::t_transform_scalar(&[u8], usize, &[u16; 16]) -> i32
@@ -164,7 +164,11 @@ pub fn common::types::LumaMode::default() -> Self
 pub fn common::types::LumaMode::eq(&self, &Self) -> bool
 pub fn common::types::LumaMode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn decoder::LoopCount::assert_fields_are_eq(&self)
+pub fn decoder::Vp8lMainImageInfo::clone(&self) -> Self
+pub fn decoder::Vp8lMainImageInfo::default() -> Self
+pub fn decoder::Vp8lMainImageInfo::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub fn decoder::lossless_transform::__bench_kernels::apply_subtract_green_transform(&mut [u8])
+pub fn decoder::vp8l_transform_dump(&[u8]) -> core::result::Result<(alloc::vec::Vec<(u8, u8, u64, alloc::vec::Vec<u8>)>, u64, u64, decoder::Vp8lMainImageInfo), alloc::string::String> [also: __test_helpers]
 pub fn decoder::vp8v2::yuv_exact::__bench_kernels::yuv420_to_rgb_exact(&[u8], &[u8], &[u8], usize, usize, usize, usize, &mut alloc::vec::Vec<u8>, usize)
 pub fn encoder::Vp8lConfig::clone(&self) -> Self
 pub fn encoder::Vp8lConfig::default() -> Self
@@ -497,6 +501,7 @@ pub mod encoder::vp8l::transforms
 pub mod encoder::zensim_target
 pub mod sweep
 pub struct common::types::Frame
+pub struct decoder::Vp8lMainImageInfo
 pub struct encoder::Vp8lConfig [also: encoder::vp8l]
 pub struct encoder::Vp8lQuality [also: encoder::vp8l]
 pub struct encoder::cost::AnalysisIterator [also: encoder::cost::iterator]
@@ -619,6 +624,13 @@ pub decoder::LumaMode::DC = 0
 pub decoder::LumaMode::H = 2
 pub decoder::LumaMode::TM = 3
 pub decoder::LumaMode::V = 1
+pub decoder::Vp8lMainImageInfo::cache_bits: core::option::Option<u8>
+pub decoder::Vp8lMainImageInfo::entropy_image_bits: u64
+pub decoder::Vp8lMainImageInfo::histo_bits: u8
+pub decoder::Vp8lMainImageInfo::huffman_tables_bits: u64
+pub decoder::Vp8lMainImageInfo::num_groups: u32
+pub decoder::Vp8lMainImageInfo::pixel_data_bits: u64
+pub decoder::Vp8lMainImageInfo::tokens: [u64; 4]
 pub encoder::EncoderConfig::Lossless(encoder::config::LosslessConfig)
 pub encoder::EncoderConfig::Lossy(encoder::config::LossyConfig)
 pub encoder::InternalParams::cost_model: core::option::Option<CostModel>
@@ -922,7 +934,7 @@ pub sweep::SweepPlan::q_coarsenings: u32
 pub sweep::SweepVariant::Lossless(sweep::LosslessVariant)
 pub sweep::SweepVariant::Lossy(sweep::LossyVariant)
 
-## trait impls (55 types)
+## trait impls (56 types)
 
 CostModel: TrivialClone
 ImageMetadata<'a>: TrivialClone
@@ -936,6 +948,7 @@ decoder::BitstreamFormat: TrivialClone
 decoder::LoopCount: TrivialClone
 decoder::StreamStatus: TrivialClone
 decoder::UpsamplingMethod: TrivialClone
+decoder::Vp8lMainImageInfo: Clone, Debug, Default, Forget, Move
 encoder::Vp8lConfig: Clone, Debug, Default, Forget, Move
 encoder::Vp8lQuality: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq, TrivialClone
 encoder::analysis::DctHistogram: TrivialClone
@@ -982,4 +995,4 @@ sweep::SweepVariant: Clone, Debug, Forget, Move
 
 ## auto traits
 
-33 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+34 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

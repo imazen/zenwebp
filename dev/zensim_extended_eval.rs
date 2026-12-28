@@ -692,7 +692,9 @@ fn decode_anim_frame_rgba(data: &[u8], n: u32) -> Option<(Vec<u8>, u32, u32)> {
     if frame.bitstream.len() % 2 == 1 {
         webp.push(0);
     }
-    let (rgba, w, h) = zenwebp::oneshot::decode_rgba(&webp).ok()?;
+    let __rgba_buf = zenwebp::decoder::decode_rgba(&webp).ok()?;
+    let (w, h) = (__rgba_buf.width(), __rgba_buf.height());
+    let rgba = __rgba_buf.into_vec::<u8>().unwrap();
     Some((rgba, w, h))
 }
 

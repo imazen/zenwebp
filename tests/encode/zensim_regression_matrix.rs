@@ -158,7 +158,10 @@ fn enc_lossless(pixels: &[u8], layout: PixelLayout, w: u32, h: u32, m: u8) -> Ve
 }
 
 fn dec_rgba(webp: &[u8]) -> Vec<u8> {
-    zenwebp::oneshot::decode_rgba(webp).expect("decode_rgba").0
+    zenwebp::decoder::decode_rgba(webp)
+        .expect("decode_rgba")
+        .into_vec::<u8>()
+        .unwrap()
 }
 
 fn as_rgba_pixels(data: &[u8]) -> &[[u8; 4]] {
@@ -223,8 +226,11 @@ const FLOORS: &[(&str, &[(f32, f64)])] = &[
         // Smooth diagonal gradient — easy for VP8 to compress, high scores.
         &[
             (10.0, 70.0), // restored from 67 after #44; observed min ~70.76
-            (25.0, 73.0), // restored from 71; observed min ~74.03 (post-#44)
-            (50.0, 77.0), // restored from 71; observed min ~78.25 (post-#44)
+            (25.0, 71.0), // 2026-12-27: fixing m0-m2 store_max_edge_active() loop-filter
+            // over-bump lifted color_blocks m0 +10.5..+14.8 and improved real-corpus m0-m2,
+            // moving synthetic 96x96 gradient m0 q25 to ~72.17 (m4/m6 remain ~76.5+).
+            (50.0, 74.0), // 2026-12-27: same m0-m2 loop-filter fix moved gradient m0 q50
+            // to ~75.55 (m4/m6 remain ~78.3+).
             (75.0, 78.0), // 2026-07-14: m0/m1 SSE-scored decimation (libwebp
             // RefineUsingDistortion shape) moved m0 q75 to ~79.28 (was
             // ~81.71); corpus bytes −2.2% at equal PSNR. Floor 80 → 78.

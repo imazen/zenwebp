@@ -9,8 +9,9 @@ use alloc::vec::Vec;
 
 use super::encode::{MAX_HUFFMAN_BITS, MIN_HUFFMAN_BITS};
 use super::entropy::{
-    HistogramCosts, LOG_2_PRECISION_BITS, compute_histogram_cost_with_parity,
-    compute_literal_cost_with_parity, costs_from_merge, get_combined_histogram_cost_with_detail,
+    HistoEntropyCache, HistogramCosts, LOG_2_PRECISION_BITS, compute_histogram_cost_with_parity,
+    compute_literal_cost_with_parity, costs_from_merge, get_combined_histogram_cost_cached,
+    get_combined_histogram_cost_with_detail, get_combined_histogram_cost_with_detail_cached,
     get_combined_histogram_cost_with_parity,
 };
 use super::histogram::Histogram;
@@ -22,7 +23,7 @@ use enough::Stop;
 const REFS_TOKEN_STOP_STRIDE: usize = 1 << 15;
 
 // === Instrumentation counters for tracing clustering behavior ===
-#[cfg(feature = "std")]
+#[cfg(feature = "__mode_debug")]
 mod cluster_trace {
     use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -156,7 +157,7 @@ mod cluster_trace {
     }
 }
 
-#[cfg(not(feature = "std"))]
+#[cfg(not(feature = "__mode_debug"))]
 mod cluster_trace {
     #[inline]
     pub fn inc_cluster_calls() {}
@@ -345,10 +346,12 @@ impl HistoQueue {
     }
 
     /// Push a pair if it improves on the threshold. Returns cost_diff if pushed, 0 otherwise.
+    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         histos: &[Histogram],
         costs: &[HistogramCosts],
+        caches: &[Option<HistoEntropyCache>],
         idx1: usize,
         idx2: usize,
         threshold: i64,
@@ -365,14 +368,31 @@ impl HistoQueue {
             return 0;
         }
 
-        if let Some((cost_combo, per_type)) = get_combined_histogram_cost_with_detail(
-            &histos[idx1],
-            &costs[idx1],
-            &histos[idx2],
-            &costs[idx2],
-            cost_threshold as u64,
-            parity,
-        ) {
+        let eval = if !parity
+            && let (Some(c1), Some(c2)) = (
+                caches.get(idx1).and_then(Option::as_ref),
+                caches.get(idx2).and_then(Option::as_ref),
+            ) {
+            get_combined_histogram_cost_with_detail_cached(
+                &histos[idx1],
+                &costs[idx1],
+                c1,
+                &histos[idx2],
+                &costs[idx2],
+                c2,
+                cost_threshold as u64,
+            )
+        } else {
+            get_combined_histogram_cost_with_detail(
+                &histos[idx1],
+                &costs[idx1],
+                &histos[idx2],
+                &costs[idx2],
+                cost_threshold as u64,
+                parity,
+            )
+        };
+        if let Some((cost_combo, per_type)) = eval {
             let cost_diff = cost_combo as i64 - sum_cost;
             #[cfg(feature = "__mode_debug")]
             if std::env::var("HISTDBG").is_ok() {
@@ -397,10 +417,12 @@ impl HistoQueue {
     }
 
     /// Push a pair for greedy combining, storing per-type costs.
+    #[allow(clippy::too_many_arguments)]
     fn push_greedy(
         &mut self,
         histos: &[Histogram],
         costs: &[HistogramCosts],
+        caches: &[Option<HistoEntropyCache>],
         idx1: usize,
         idx2: usize,
         parity: bool,
@@ -411,14 +433,31 @@ impl HistoQueue {
             return;
         }
 
-        if let Some((cost_combo, per_type)) = get_combined_histogram_cost_with_detail(
-            &histos[idx1],
-            &costs[idx1],
-            &histos[idx2],
-            &costs[idx2],
-            sum_cost as u64,
-            parity,
-        ) {
+        let eval = if !parity
+            && let (Some(c1), Some(c2)) = (
+                caches.get(idx1).and_then(Option::as_ref),
+                caches.get(idx2).and_then(Option::as_ref),
+            ) {
+            get_combined_histogram_cost_with_detail_cached(
+                &histos[idx1],
+                &costs[idx1],
+                c1,
+                &histos[idx2],
+                &costs[idx2],
+                c2,
+                sum_cost as u64,
+            )
+        } else {
+            get_combined_histogram_cost_with_detail(
+                &histos[idx1],
+                &costs[idx1],
+                &histos[idx2],
+                &costs[idx2],
+                sum_cost as u64,
+                parity,
+            )
+        };
+        if let Some((cost_combo, per_type)) = eval {
             let cost_diff = cost_combo as i64 - sum_cost;
             if cost_diff >= 0 {
                 return;
@@ -471,6 +510,7 @@ impl HistoQueue {
     fn update_pair(
         histos: &[Histogram],
         costs: &[HistogramCosts],
+        caches: &[Option<HistoEntropyCache>],
         pair: &mut HistogramPair,
         parity: bool,
     ) -> bool {
@@ -478,14 +518,31 @@ impl HistoQueue {
         if sum_cost <= 0 {
             return false;
         }
-        if let Some((cost_combo, per_type)) = get_combined_histogram_cost_with_detail(
-            &histos[pair.idx1],
-            &costs[pair.idx1],
-            &histos[pair.idx2],
-            &costs[pair.idx2],
-            sum_cost as u64,
-            parity,
-        ) {
+        let eval = if !parity
+            && let (Some(c1), Some(c2)) = (
+                caches.get(pair.idx1).and_then(Option::as_ref),
+                caches.get(pair.idx2).and_then(Option::as_ref),
+            ) {
+            get_combined_histogram_cost_with_detail_cached(
+                &histos[pair.idx1],
+                &costs[pair.idx1],
+                c1,
+                &histos[pair.idx2],
+                &costs[pair.idx2],
+                c2,
+                sum_cost as u64,
+            )
+        } else {
+            get_combined_histogram_cost_with_detail(
+                &histos[pair.idx1],
+                &costs[pair.idx1],
+                &histos[pair.idx2],
+                &costs[pair.idx2],
+                sum_cost as u64,
+                parity,
+            )
+        };
+        if let Some((cost_combo, per_type)) = eval {
             pair.cost_diff = cost_combo as i64 - sum_cost;
             pair.cost_combo = cost_combo;
             pair.per_type_costs = per_type;
@@ -500,6 +557,7 @@ impl HistoQueue {
 struct ClusterState {
     histos: Vec<Histogram>,
     costs: Vec<HistogramCosts>,
+    caches: Vec<Option<HistoEntropyCache>>,
     active: Vec<bool>,
 }
 
@@ -526,6 +584,7 @@ impl ClusterState {
             return Self {
                 histos: tile_histos,
                 costs,
+                caches: Vec::new(),
                 active,
             };
         }
@@ -545,8 +604,28 @@ impl ClusterState {
         Self {
             histos: tile_histos,
             costs,
+            caches: Vec::new(),
             active,
         }
+    }
+
+    /// Populate bitmask + `fast_slog2` caches for all active histograms when
+    /// total cache size fits within a bounded 32 MiB budget.
+    fn ensure_caches(&mut self, compact: &Compact, parity: bool) {
+        if parity || !self.caches.is_empty() || compact.order.is_empty() {
+            return;
+        }
+        const MAX_CACHE_BYTES: usize = 32 * 1024 * 1024;
+        let per = HistoEntropyCache::approx_bytes(&self.histos[compact.order[0]]);
+        if compact.order.len().saturating_mul(per) > MAX_CACHE_BYTES {
+            return;
+        }
+        let mut caches: Vec<Option<HistoEntropyCache>> =
+            (0..self.histos.len()).map(|_| None).collect();
+        for &idx in &compact.order {
+            caches[idx] = Some(HistoEntropyCache::from_histogram(&self.histos[idx]));
+        }
+        self.caches = caches;
     }
 
     fn count_active(&self) -> usize {
@@ -578,6 +657,12 @@ impl ClusterState {
         self.add_histo_in_place(dst, src);
         self.costs[dst] =
             costs_from_merge(combined_cost, per_type, &self.costs[dst], &self.costs[src]);
+        if !self.caches.is_empty() {
+            let src_cache = self.caches[src].take();
+            if let (Some(dc), Some(sc)) = (self.caches[dst].as_mut(), src_cache.as_ref()) {
+                dc.update_after_add(&self.histos[dst], sc);
+            }
+        }
         self.active[src] = false;
     }
 }
@@ -910,6 +995,7 @@ fn stochastic_combine_phase(
             let curr_cost = histo_queue.push(
                 &state.histos,
                 &state.costs,
+                &state.caches,
                 idx1,
                 idx2,
                 best_cost.min(0),
@@ -947,6 +1033,7 @@ fn stochastic_combine_phase(
             &mut histo_queue,
             &state.histos,
             &state.costs,
+            &state.caches,
             best_idx1,
             merge_idx2,
             parity,
@@ -962,10 +1049,12 @@ fn stochastic_combine_phase(
 /// After a stochastic merge, prune/repair the priority queue: drop the pair
 /// that was merged, fix dangling references to merge_idx2, and re-evaluate
 /// pairs that now touch the accumulator.
+#[allow(clippy::too_many_arguments)]
 fn update_queue_after_stochastic_merge(
     histo_queue: &mut HistoQueue,
     histos: &[Histogram],
     costs: &[HistogramCosts],
+    caches: &[Option<HistoEntropyCache>],
     best_idx1: usize,
     merge_idx2: usize,
     parity: bool,
@@ -988,7 +1077,7 @@ fn update_queue_after_stochastic_merge(
             HistoQueue::fix_pair_idx(&mut histo_queue.queue[j], merge_idx2, best_idx1, compact);
             // Re-evaluate cost
             cluster_trace::inc_stochastic_queue_updates();
-            if !HistoQueue::update_pair(histos, costs, &mut histo_queue.queue[j], parity) {
+            if !HistoQueue::update_pair(histos, costs, caches, &mut histo_queue.queue[j], parity) {
                 histo_queue.pop_at(j);
                 continue;
             }
@@ -1031,6 +1120,7 @@ fn greedy_combine_phase(
             histo_queue.push_greedy(
                 &state.histos,
                 &state.costs,
+                &state.caches,
                 compact.order[ai],
                 compact.order[aj],
                 parity,
@@ -1079,7 +1169,7 @@ fn greedy_combine_phase(
             }
             new_pairs += 1;
             let (a, b) = compact.ordered(best_idx1, i);
-            histo_queue.push_greedy(&state.histos, &state.costs, a, b, parity);
+            histo_queue.push_greedy(&state.histos, &state.costs, &state.caches, a, b, parity);
         }
         cluster_trace::add_greedy_new_pairs(new_pairs);
     }
@@ -1115,6 +1205,20 @@ fn remap_tiles_streaming(
         (0..out_size).map(|_| Histogram::new(cache_bits)).collect();
     let mut symbols: Vec<u16> = vec![0u16; num_tiles];
     let mut referenced: Vec<bool> = vec![false; out_size];
+    let cluster_caches: Option<Vec<HistoEntropyCache>> = if !parity
+        && out_size > 1
+        && out_size.saturating_mul(HistoEntropyCache::approx_bytes(&clusters[0]))
+            <= 32 * 1024 * 1024
+    {
+        Some(
+            clusters
+                .iter()
+                .map(HistoEntropyCache::from_histogram)
+                .collect(),
+        )
+    } else {
+        None
+    };
 
     let remap_total = num_tiles as u64 * out_size as u64;
     cluster_trace::add_remap_evals(remap_total);
@@ -1170,6 +1274,9 @@ fn remap_tiles_streaming(
                 symbols[i] = symbols[i - 1];
                 continue;
             }
+            let tile_cache = cluster_caches
+                .as_ref()
+                .map(|_| HistoEntropyCache::from_histogram(h));
             let mut best_k = 0usize;
             let mut best_bits = i64::MAX;
             for k in 0..out_size {
@@ -1182,14 +1289,28 @@ fn remap_tiles_streaming(
                     }
                     thresh as u64
                 };
-                if let Some(combined_cost) = get_combined_histogram_cost_with_parity(
-                    &clusters[k],
-                    &cluster_costs[k],
-                    h,
-                    &tile_cost,
-                    cost_threshold,
-                    parity,
-                ) {
+                let combined =
+                    if let (Some(cc), Some(tc)) = (cluster_caches.as_ref(), tile_cache.as_ref()) {
+                        get_combined_histogram_cost_cached(
+                            &clusters[k],
+                            &cluster_costs[k],
+                            &cc[k],
+                            h,
+                            &tile_cost,
+                            tc,
+                            cost_threshold,
+                        )
+                    } else {
+                        get_combined_histogram_cost_with_parity(
+                            &clusters[k],
+                            &cluster_costs[k],
+                            h,
+                            &tile_cost,
+                            cost_threshold,
+                            parity,
+                        )
+                    };
+                if let Some(combined_cost) = combined {
                     let cost = combined_cost as i64 - cluster_costs[k].total as i64;
                     if cost < best_bits {
                         best_bits = cost;
@@ -1322,6 +1443,8 @@ fn run_clustering_phases(
         let target_size = stochastic_target_size(quality);
         let num_active_pre_stochastic = state.count_active();
         cluster_trace::set_post_entropy_bin_count(num_active_pre_stochastic as u64);
+
+        state.ensure_caches(&compact, parity);
 
         let do_greedy = if num_active_pre_stochastic > target_size {
             stochastic_combine_phase(&mut state, target_size, parity, &mut compact, &stop)?

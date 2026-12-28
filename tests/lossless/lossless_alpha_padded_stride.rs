@@ -212,7 +212,9 @@ fn end_to_end(w: u32, h: u32, padding_bytes: usize) -> (Vec<u8>, Vec<u8>) {
         .to_vec();
 
     // Decode the re-encoded output and convert back to contiguous RGBA.
-    let (out, ow, oh) = zenwebp::oneshot::decode_rgba(&reencoded).expect("final decode");
+    let __out_buf = zenwebp::decoder::decode_rgba(&reencoded).expect("final decode");
+    let (ow, oh) = (__out_buf.width(), __out_buf.height());
+    let out = __out_buf.into_vec::<u8>().unwrap();
     assert_eq!((ow, oh), (w, h));
     (rgba, out)
 }
@@ -300,7 +302,9 @@ fn lossless_alpha_imageflow_pattern_inplace_swizzle() {
         .data()
         .to_vec();
 
-    let (out, ow, oh) = zenwebp::oneshot::decode_rgba(&reencoded).expect("final decode");
+    let __out_buf = zenwebp::decoder::decode_rgba(&reencoded).expect("final decode");
+    let (ow, oh) = (__out_buf.width(), __out_buf.height());
+    let out = __out_buf.into_vec::<u8>().unwrap();
     assert_eq!((ow, oh), (w, h));
     let (diff, max_rgb, max_a) = compare_rgba(&rgba, &out);
     assert_eq!(

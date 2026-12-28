@@ -117,10 +117,12 @@ fn main() {
                 Ok(b) => b,
                 Err(_) => continue,
             };
-            let (rgb_dec, w2, h2) = match zenwebp::oneshot::decode_rgb(&webp) {
+            let rgb_buf = match zenwebp::decoder::decode_rgb(&webp) {
                 Ok(t) => t,
                 Err(_) => continue,
             };
+            let (w2, h2) = (rgb_buf.width(), rgb_buf.height());
+            let rgb_dec = rgb_buf.into_vec::<u8>().unwrap();
             if w2 != w || h2 != h {
                 continue;
             }

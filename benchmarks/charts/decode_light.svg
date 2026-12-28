@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 444" width="940" height="444" role="img" aria-label="WebP Decode Throughput: zenwebp 0.6.0 vs libwebp 1.6.0">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, "Liberation Sans", "DejaVu Sans", sans-serif; }
+  .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+  .sub { font-size: 11px; fill: #475569; }
+  .panel-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+  .panel-sub { font-size: 10px; fill: #64748b; }
+  .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.4px; fill: #475569; }
+  .lbl { font-size: 11px; font-weight: 500; fill: #0f172a; }
+  .lbl-bold { font-size: 11px; font-weight: 700; fill: #0f172a; }
+  .tick { font-size: 9.5px; fill: #64748b; }
+  .val { font-size: 10px; font-weight: 600; fill: #0f172a; }
+  .val-muted { font-size: 10px; fill: #475569; }
+  .win { font-size: 10px; font-weight: 700; fill: #047857; }
+  .callout { font-size: 10.5px; font-weight: 600; fill: #0f172a; }
+  .foot { font-size: 9.5px; fill: #64748b; }
+</style>
+<rect width="940" height="444" fill="#ffffff" rx="8" stroke="#d0d7de" stroke-width="1"/>
+<text x="20" y="28" class="title">WebP Decode Throughput: zenwebp 0.6.0 vs libwebp 1.6.0</text>
+<text x="20" y="45" class="sub">75 public images (78.1 MPix) · single-threaded · shipped runtime SIMD · 0 pixel diffs across all 300 streams</text>
+<rect x="688" y="16" width="12" height="10" rx="2" fill="#0f766e"/>
+<text x="705" y="25" class="val">zenwebp 0.6.0</text>
+<rect x="802" y="16" width="12" height="10" rx="2" fill="#94a3b8"/>
+<text x="819" y="25" class="val-muted">libwebp 1.6.0</text>
+<rect x="20" y="62" width="900" height="344" rx="6" fill="#f8fafc" stroke="#d0d7de" stroke-width="1"/>
+<line x1="236.0" y1="80" x2="236.0" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="236.0" y="395" text-anchor="middle" class="tick">0 MP/s</text>
+<line x1="313.1" y1="80" x2="313.1" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="313.1" y="395" text-anchor="middle" class="tick">50 MP/s</text>
+<line x1="390.3" y1="80" x2="390.3" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="390.3" y="395" text-anchor="middle" class="tick">100 MP/s</text>
+<line x1="467.4" y1="80" x2="467.4" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="467.4" y="395" text-anchor="middle" class="tick">150 MP/s</text>
+<line x1="544.6" y1="80" x2="544.6" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="544.6" y="395" text-anchor="middle" class="tick">200 MP/s</text>
+<line x1="621.7" y1="80" x2="621.7" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="621.7" y="395" text-anchor="middle" class="tick">250 MP/s</text>
+<line x1="698.9" y1="80" x2="698.9" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="698.9" y="395" text-anchor="middle" class="tick">300 MP/s</text>
+<line x1="776.0" y1="80" x2="776.0" y2="380" stroke="#e2e8f0" stroke-width="1"/>
+<text x="776.0" y="395" text-anchor="middle" class="tick">350 MP/s</text>
+<text x="224" y="99.0" text-anchor="end" class="lbl">VP8 RGB (libwebp-enc)</text>
+<rect x="236" y="86.0" width="461.0" height="10" rx="2" fill="#0f766e"/>
+<text x="703.0" y="94.5" class="val">299</text>
+<rect x="236" y="98.0" width="421.5" height="9" rx="2" fill="#94a3b8"/>
+<text x="663.5" y="106.0" class="val-muted">273</text>
+<rect x="832" y="87.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="100.0" text-anchor="middle" class="win">1.09×</text>
+<text x="224" y="129.0" text-anchor="end" class="lbl">VP8 RGBA (libwebp-enc)</text>
+<rect x="236" y="116.0" width="462.2" height="10" rx="2" fill="#0f766e"/>
+<text x="704.2" y="124.5" class="val">300</text>
+<rect x="236" y="128.0" width="425.2" height="9" rx="2" fill="#94a3b8"/>
+<text x="667.2" y="136.0" class="val-muted">276</text>
+<rect x="832" y="117.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="130.0" text-anchor="middle" class="win">1.09×</text>
+<text x="224" y="159.0" text-anchor="end" class="lbl">VP8 RGB (zenwebp-enc)</text>
+<rect x="236" y="146.0" width="480.3" height="10" rx="2" fill="#0f766e"/>
+<text x="722.3" y="154.5" class="val">311</text>
+<rect x="236" y="158.0" width="439.4" height="9" rx="2" fill="#94a3b8"/>
+<text x="681.4" y="166.0" class="val-muted">285</text>
+<rect x="832" y="147.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="160.0" text-anchor="middle" class="win">1.09×</text>
+<text x="224" y="189.0" text-anchor="end" class="lbl">VP8 RGBA (zenwebp-enc)</text>
+<rect x="236" y="176.0" width="481.8" height="10" rx="2" fill="#0f766e"/>
+<text x="723.8" y="184.5" class="val">312</text>
+<rect x="236" y="188.0" width="442.8" height="9" rx="2" fill="#94a3b8"/>
+<text x="684.8" y="196.0" class="val-muted">287</text>
+<rect x="832" y="177.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="190.0" text-anchor="middle" class="win">1.09×</text>
+<line x1="34" y1="207.0" x2="906" y2="207.0" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="224" y="231.0" text-anchor="end" class="lbl-bold">VP8+ALPH RGBA (lossy + alpha)</text>
+<rect x="236" y="218.0" width="347.0" height="10" rx="2" fill="#0f766e"/>
+<text x="589.0" y="226.5" class="val">225</text>
+<rect x="236" y="230.0" width="232.2" height="9" rx="2" fill="#94a3b8"/>
+<text x="474.2" y="238.0" class="val-muted">150</text>
+<rect x="832" y="219.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="232.0" text-anchor="middle" class="win">1.49×</text>
+<line x1="34" y1="249.0" x2="906" y2="249.0" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="224" y="273.0" text-anchor="end" class="lbl">VP8L RGB (libwebp-enc)</text>
+<rect x="236" y="260.0" width="320.1" height="10" rx="2" fill="#0f766e"/>
+<text x="562.1" y="268.5" class="val">208</text>
+<rect x="236" y="272.0" width="226.6" height="9" rx="2" fill="#94a3b8"/>
+<text x="468.6" y="280.0" class="val-muted">147</text>
+<rect x="832" y="261.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="274.0" text-anchor="middle" class="win">1.41×</text>
+<text x="224" y="303.0" text-anchor="end" class="lbl">VP8L RGBA (libwebp-enc)</text>
+<rect x="236" y="290.0" width="320.1" height="10" rx="2" fill="#0f766e"/>
+<text x="562.1" y="298.5" class="val">208</text>
+<rect x="236" y="302.0" width="226.6" height="9" rx="2" fill="#94a3b8"/>
+<text x="468.6" y="310.0" class="val-muted">147</text>
+<rect x="832" y="291.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="304.0" text-anchor="middle" class="win">1.41×</text>
+<text x="224" y="333.0" text-anchor="end" class="lbl">VP8L RGB (zenwebp-enc)</text>
+<rect x="236" y="320.0" width="321.8" height="10" rx="2" fill="#0f766e"/>
+<text x="563.8" y="328.5" class="val">209</text>
+<rect x="236" y="332.0" width="227.9" height="9" rx="2" fill="#94a3b8"/>
+<text x="469.9" y="340.0" class="val-muted">148</text>
+<rect x="832" y="321.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="334.0" text-anchor="middle" class="win">1.41×</text>
+<text x="224" y="363.0" text-anchor="end" class="lbl">VP8L RGBA (zenwebp-enc)</text>
+<rect x="236" y="350.0" width="321.5" height="10" rx="2" fill="#0f766e"/>
+<text x="563.5" y="358.5" class="val">208</text>
+<rect x="236" y="362.0" width="227.4" height="9" rx="2" fill="#94a3b8"/>
+<text x="469.4" y="370.0" class="val-muted">147</text>
+<rect x="832" y="351.5" width="72" height="18" rx="4" fill="#ecfdf5" stroke="#a7f3d0" stroke-width="1"/>
+<text x="868.0" y="364.0" text-anchor="middle" class="win">1.41×</text>
+<text x="20" y="428" class="foot">Source: benchmarks/vs_libwebp_2026-12-27.md · Throughput in MP/s (higher = faster) · Reproduce: ./benchmarks/libwebp-study/run.sh</text>
+</svg>

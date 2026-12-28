@@ -49,7 +49,9 @@ fn zen_encode_decode(rgba: &[u8], w: u32, h: u32, config: &LossyConfig) -> (Vec<
     let webp = EncodeRequest::lossy(config, rgba, PixelLayout::Rgba8, w, h)
         .encode()
         .expect("zenwebp encode failed");
-    let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).expect("zenwebp decode failed");
+    let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).expect("zenwebp decode failed");
+    let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+    let decoded = __decoded_buf.into_vec::<u8>().unwrap();
     assert_eq!((dw, dh), (w, h));
     (webp, decoded)
 }
@@ -534,8 +536,10 @@ fn cross_decode_zen_to_wpx() {
         assert_eq!((dw, dh), (W, H));
 
         // Decode with zenwebp
-        let (zen_decoded, _, _) =
-            zenwebp::oneshot::decode_rgba(&webp).expect("zenwebp decode failed");
+        let __zen_decoded_buf =
+            zenwebp::decoder::decode_rgba(&webp).expect("zenwebp decode failed");
+        let (_, _) = (__zen_decoded_buf.width(), __zen_decoded_buf.height());
+        let zen_decoded = __zen_decoded_buf.into_vec::<u8>().unwrap();
 
         // Compare the two decoders' outputs of the same bitstream
         let z = Zensim::new(ZensimProfile::latest());
@@ -569,8 +573,10 @@ fn cross_decode_wpx_to_zen() {
             .expect("webpx encode failed");
 
         // Decode with zenwebp
-        let (zen_decoded, dw, dh) =
-            zenwebp::oneshot::decode_rgba(&webp).expect("zenwebp failed to decode webpx output");
+        let __zen_decoded_buf =
+            zenwebp::decoder::decode_rgba(&webp).expect("zenwebp failed to decode webpx output");
+        let (dw, dh) = (__zen_decoded_buf.width(), __zen_decoded_buf.height());
+        let zen_decoded = __zen_decoded_buf.into_vec::<u8>().unwrap();
         assert_eq!((dw, dh), (W, H));
 
         // Decode with webpx

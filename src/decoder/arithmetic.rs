@@ -622,7 +622,7 @@ mod tests {
         let data = b"hel";
         let size = data.len();
         let mut buf = vec![[0u8; 4]; 1];
-        buf.as_mut_slice().as_flattened_mut()[..size].copy_from_slice(&data[..]);
+        buf.as_flattened_mut()[..size].copy_from_slice(&data[..]);
         decoder.init(buf, size).unwrap();
         let mut res = decoder.start_accumulated_result();
         assert!(!decoder.read_flag().or_accumulate(&mut res));
@@ -641,7 +641,7 @@ mod tests {
         let data = b"hello world";
         let size = data.len();
         let mut buf = vec![[0u8; 4]; size.div_ceil(4)];
-        buf.as_mut_slice().as_flattened_mut()[..size].copy_from_slice(&data[..]);
+        buf.as_flattened_mut()[..size].copy_from_slice(&data[..]);
         decoder.init(buf, size).unwrap();
         let mut res = decoder.start_accumulated_result();
         assert!(!decoder.read_flag().or_accumulate(&mut res));

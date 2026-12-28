@@ -2,67 +2,53 @@
 //!
 //! Ported from the NEON versions in simd_neon.rs using core::arch::wasm32 intrinsics.
 
+use archmage::intrinsics::wasm32 as simd_mem;
 use archmage::prelude::*;
 
 use super::prediction::{CHROMA_BLOCK_SIZE, CHROMA_STRIDE, LUMA_BLOCK_SIZE, LUMA_STRIDE};
 
 // =============================================================================
-// Load/store helpers (safe, using lane constructors)
+// Load/store helpers (single-instruction v128 load/store via archmage::intrinsics)
 // =============================================================================
 
 #[inline(always)]
 fn load_u8x16(a: &[u8; 16]) -> v128 {
-    u8x16(
-        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13],
-        a[14], a[15],
-    )
+    simd_mem::v128_load(a)
 }
 
 #[inline(always)]
 fn load_u8x8_low(a: &[u8; 8]) -> v128 {
-    u8x16(
-        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], 0, 0, 0, 0, 0, 0, 0, 0,
-    )
+    u64x2(u64::from_ne_bytes(*a), 0)
 }
 
 #[inline(always)]
 fn load_i32x4(a: &[i32; 4]) -> v128 {
-    i32x4(a[0], a[1], a[2], a[3])
+    simd_mem::v128_load(bytemuck::cast_ref::<[i32; 4], [u8; 16]>(a))
 }
 
 #[inline(always)]
 fn load_u32x4(a: &[u32; 4]) -> v128 {
-    u32x4(a[0], a[1], a[2], a[3])
+    simd_mem::v128_load(bytemuck::cast_ref::<[u32; 4], [u8; 16]>(a))
 }
 
 #[inline(always)]
 fn load_u16x8(a: &[u16; 8]) -> v128 {
-    u16x8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+    simd_mem::v128_load(bytemuck::cast_ref::<[u16; 8], [u8; 16]>(a))
 }
 
 #[inline(always)]
 fn load_i16x8(a: &[i16; 8]) -> v128 {
-    i16x8(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7])
+    simd_mem::v128_load(bytemuck::cast_ref::<[i16; 8], [u8; 16]>(a))
 }
 
 #[inline(always)]
 fn store_i16x8(out: &mut [i16; 8], v: v128) {
-    out[0] = i16x8_extract_lane::<0>(v);
-    out[1] = i16x8_extract_lane::<1>(v);
-    out[2] = i16x8_extract_lane::<2>(v);
-    out[3] = i16x8_extract_lane::<3>(v);
-    out[4] = i16x8_extract_lane::<4>(v);
-    out[5] = i16x8_extract_lane::<5>(v);
-    out[6] = i16x8_extract_lane::<6>(v);
-    out[7] = i16x8_extract_lane::<7>(v);
+    simd_mem::v128_store(bytemuck::cast_mut::<[i16; 8], [u8; 16]>(out), v);
 }
 
 #[inline(always)]
 fn store_i32x4(out: &mut [i32; 4], v: v128) {
-    out[0] = i32x4_extract_lane::<0>(v);
-    out[1] = i32x4_extract_lane::<1>(v);
-    out[2] = i32x4_extract_lane::<2>(v);
-    out[3] = i32x4_extract_lane::<3>(v);
+    simd_mem::v128_store(bytemuck::cast_mut::<[i32; 4], [u8; 16]>(out), v);
 }
 
 // =============================================================================

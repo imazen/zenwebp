@@ -525,6 +525,88 @@ fn chroma_idct_x86(
 // aarch64: NEON pipeline
 // =============================================================================
 
+/// Process one macroblock's luma border update + prediction + IDCT + cache copy
+/// directly inside an `#[attune(wrap)]` NeonToken row loop (zero per-MB dispatch).
+#[archmage::attune(neon, inline(hint))]
+pub(super) fn process_luma_mb_neon_inner(
+    token: archmage::NeonToken,
+    ws: &mut [u8; LUMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    mb_entry: &MbRowEntry,
+    cache_y: &mut [u8],
+    cache_y_stride: usize,
+    extra_y_rows: usize,
+    mbx: usize,
+    mby: usize,
+    mbwidth: usize,
+    top_border_y: &mut [u8],
+    left_border_y: &mut [u8; 17],
+) {
+    update_border_luma(ws, mbx, mby, mbwidth, top_border_y, left_border_y);
+    luma_predict(ws, mb_entry.luma_mode, &mb_entry.bpred, mbx, mby);
+    luma_idct_neon(
+        token,
+        ws,
+        coeff_blocks,
+        mb_entry.luma_mode,
+        &mb_entry.bpred,
+        mb_entry.nz_y,
+    );
+    extract_luma_borders_and_copy_to_cache(
+        ws,
+        cache_y,
+        cache_y_stride,
+        extra_y_rows,
+        mbx,
+        top_border_y,
+        left_border_y,
+    );
+}
+
+/// Process one macroblock's chroma border update + prediction + IDCT + cache copy
+/// directly inside an `#[attune(wrap)]` NeonToken row loop (zero per-MB dispatch).
+#[archmage::attune(neon, inline(hint))]
+pub(super) fn process_chroma_mb_neon_inner(
+    token: archmage::NeonToken,
+    uws: &mut [u8; CHROMA_BLOCK_SIZE],
+    vws: &mut [u8; CHROMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    mb_entry: &MbRowEntry,
+    cache_u: &mut [u8],
+    cache_v: &mut [u8],
+    cache_uv_stride: usize,
+    extra_y_rows: usize,
+    mbx: usize,
+    mby: usize,
+    top_border_u: &mut [u8],
+    left_border_u: &mut [u8; 9],
+    top_border_v: &mut [u8],
+    left_border_v: &mut [u8; 9],
+) {
+    update_border_chroma(uws, mbx, mby, top_border_u, left_border_u);
+    update_border_chroma(vws, mbx, mby, top_border_v, left_border_v);
+    chroma_predict(uws, vws, mb_entry.chroma_mode, mbx, mby);
+    chroma_idct_neon(token, uws, vws, coeff_blocks, mb_entry.nz_uv);
+    extract_chroma_borders_and_copy_to_cache(
+        uws,
+        cache_u,
+        cache_uv_stride,
+        extra_y_rows,
+        mbx,
+        top_border_u,
+        left_border_u,
+    );
+    extract_chroma_borders_and_copy_to_cache(
+        vws,
+        cache_v,
+        cache_uv_stride,
+        extra_y_rows,
+        mbx,
+        top_border_v,
+        left_border_v,
+    );
+}
+
 #[archmage::attune(wrap)]
 fn process_luma_mb_neon(
     _token: archmage::NeonToken,
@@ -553,6 +635,55 @@ fn process_chroma_predict_and_idct_neon(
 ) {
     chroma_predict(uws, vws, chroma_mode, mbx, mby);
     chroma_idct_neon(_token, uws, vws, coeff_blocks, nz_uv);
+}
+
+/// Transform a horizontally adjacent pair of 4×4 blocks on NEON, using 2-block
+/// parallel NEON IDCT when both are non-zero and at least one is full (`code == 3`).
+#[archmage::attune(neon, inline(hint))]
+fn idct_pair_neon(
+    token: archmage::NeonToken,
+    ws: &mut [u8],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    i0: usize,
+    pair_nz: u32,
+    y0: usize,
+    x0: usize,
+    stride: usize,
+) {
+    let c0 = pair_nz & 3;
+    let c1 = pair_nz >> 2;
+    if c0 != 0 && c1 != 0 && (c0 == 3 || c1 == 3) {
+        let two = &mut coeff_blocks[i0 * 16..(i0 + 2) * 16];
+        let (b0, b1) = two.split_at_mut(16);
+        crate::common::transform::idct_add_residue_i16_two_neon_inner(
+            token,
+            b0.try_into().unwrap(),
+            b1.try_into().unwrap(),
+            ws,
+            y0,
+            x0,
+            stride,
+        );
+    } else {
+        if c0 != 0 {
+            let rb0 = coeff_block_i16(coeff_blocks, i0);
+            crate::common::transform::idct_add_residue_i16_code_neon_inner(
+                token, rb0, ws, y0, x0, stride, c0,
+            );
+        }
+        if c1 != 0 {
+            let rb1 = coeff_block_i16(coeff_blocks, i0 + 1);
+            crate::common::transform::idct_add_residue_i16_code_neon_inner(
+                token,
+                rb1,
+                ws,
+                y0,
+                x0 + 4,
+                stride,
+                c1,
+            );
+        }
+    }
 }
 
 #[archmage::attune(neon, inline(hint))]
@@ -586,17 +717,18 @@ fn luma_idct_neon(
         }
     } else if nz_y != 0 {
         for y in 0usize..4 {
-            for x in 0usize..4 {
-                let i = x + y * 4;
-                let code = (nz_y >> (2 * i)) & 3;
-                if code != 0 {
-                    let y0 = 1 + y * 4;
-                    let x0 = 1 + x * 4;
-                    let rb = coeff_block_i16(coeff_blocks, i);
-                    crate::common::transform::idct_add_residue_i16_code_neon_inner(
-                        _token, rb, ws, y0, x0, stride, code,
-                    );
-                }
+            let row_nz = (nz_y >> (8 * y)) & 0xFF;
+            if row_nz == 0 {
+                continue;
+            }
+            let y0 = 1 + y * 4;
+            let p0 = row_nz & 0xF;
+            if p0 != 0 {
+                idct_pair_neon(_token, ws, coeff_blocks, y * 4, p0, y0, 1, stride);
+            }
+            let p1 = row_nz >> 4;
+            if p1 != 0 {
+                idct_pair_neon(_token, ws, coeff_blocks, y * 4 + 2, p1, y0, 9, stride);
             }
         }
     }
@@ -605,6 +737,203 @@ fn luma_idct_neon(
 #[archmage::attune(neon, inline(hint))]
 fn chroma_idct_neon(
     _token: archmage::NeonToken,
+    uws: &mut [u8; CHROMA_BLOCK_SIZE],
+    vws: &mut [u8; CHROMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    nz_uv: u16,
+) {
+    let stride = CHROMA_STRIDE;
+
+    if nz_uv != 0 {
+        let u0 = u32::from(nz_uv & 0xF);
+        if u0 != 0 {
+            idct_pair_neon(_token, uws, coeff_blocks, 16, u0, 1, 1, stride);
+        }
+        let u1 = u32::from((nz_uv >> 4) & 0xF);
+        if u1 != 0 {
+            idct_pair_neon(_token, uws, coeff_blocks, 18, u1, 5, 1, stride);
+        }
+        let v0 = u32::from((nz_uv >> 8) & 0xF);
+        if v0 != 0 {
+            idct_pair_neon(_token, vws, coeff_blocks, 20, v0, 1, 1, stride);
+        }
+        let v1 = u32::from((nz_uv >> 12) & 0xF);
+        if v1 != 0 {
+            idct_pair_neon(_token, vws, coeff_blocks, 22, v1, 5, 1, stride);
+        }
+    }
+}
+
+// =============================================================================
+// wasm32: WASM SIMD128 pipeline
+// =============================================================================
+
+/// Process one macroblock's luma border update + prediction + IDCT + cache copy
+/// directly inside an `#[attune(wrap)]` Wasm128Token row loop (zero per-MB dispatch).
+#[archmage::attune(wasm128, inline(hint))]
+pub(super) fn process_luma_mb_wasm128_inner(
+    token: archmage::Wasm128Token,
+    ws: &mut [u8; LUMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    mb_entry: &MbRowEntry,
+    cache_y: &mut [u8],
+    cache_y_stride: usize,
+    extra_y_rows: usize,
+    mbx: usize,
+    mby: usize,
+    mbwidth: usize,
+    top_border_y: &mut [u8],
+    left_border_y: &mut [u8; 17],
+) {
+    update_border_luma(ws, mbx, mby, mbwidth, top_border_y, left_border_y);
+    luma_predict(ws, mb_entry.luma_mode, &mb_entry.bpred, mbx, mby);
+    luma_idct_wasm128(
+        token,
+        ws,
+        coeff_blocks,
+        mb_entry.luma_mode,
+        &mb_entry.bpred,
+        mb_entry.nz_y,
+    );
+    extract_luma_borders_and_copy_to_cache(
+        ws,
+        cache_y,
+        cache_y_stride,
+        extra_y_rows,
+        mbx,
+        top_border_y,
+        left_border_y,
+    );
+}
+
+/// Process one macroblock's chroma border update + prediction + IDCT + cache copy
+/// directly inside an `#[attune(wrap)]` Wasm128Token row loop (zero per-MB dispatch).
+#[archmage::attune(wasm128, inline(hint))]
+pub(super) fn process_chroma_mb_wasm128_inner(
+    token: archmage::Wasm128Token,
+    uws: &mut [u8; CHROMA_BLOCK_SIZE],
+    vws: &mut [u8; CHROMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    mb_entry: &MbRowEntry,
+    cache_u: &mut [u8],
+    cache_v: &mut [u8],
+    cache_uv_stride: usize,
+    extra_y_rows: usize,
+    mbx: usize,
+    mby: usize,
+    top_border_u: &mut [u8],
+    left_border_u: &mut [u8; 9],
+    top_border_v: &mut [u8],
+    left_border_v: &mut [u8; 9],
+) {
+    update_border_chroma(uws, mbx, mby, top_border_u, left_border_u);
+    update_border_chroma(vws, mbx, mby, top_border_v, left_border_v);
+    chroma_predict(uws, vws, mb_entry.chroma_mode, mbx, mby);
+    chroma_idct_wasm128(token, uws, vws, coeff_blocks, mb_entry.nz_uv);
+    extract_chroma_borders_and_copy_to_cache(
+        uws,
+        cache_u,
+        cache_uv_stride,
+        extra_y_rows,
+        mbx,
+        top_border_u,
+        left_border_u,
+    );
+    extract_chroma_borders_and_copy_to_cache(
+        vws,
+        cache_v,
+        cache_uv_stride,
+        extra_y_rows,
+        mbx,
+        top_border_v,
+        left_border_v,
+    );
+}
+
+#[archmage::attune(wrap)]
+fn process_luma_mb_wasm128(
+    _token: archmage::Wasm128Token,
+    ws: &mut [u8; LUMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    luma_mode: LumaMode,
+    bpred: &[IntraMode; 16],
+    nz_y: u32,
+    mbx: usize,
+    mby: usize,
+) {
+    luma_predict(ws, luma_mode, bpred, mbx, mby);
+    luma_idct_wasm128(_token, ws, coeff_blocks, luma_mode, bpred, nz_y);
+}
+
+#[archmage::attune(wrap)]
+fn process_chroma_predict_and_idct_wasm128(
+    _token: archmage::Wasm128Token,
+    uws: &mut [u8; CHROMA_BLOCK_SIZE],
+    vws: &mut [u8; CHROMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    chroma_mode: ChromaMode,
+    nz_uv: u16,
+    mbx: usize,
+    mby: usize,
+) {
+    chroma_predict(uws, vws, chroma_mode, mbx, mby);
+    chroma_idct_wasm128(_token, uws, vws, coeff_blocks, nz_uv);
+}
+
+#[archmage::attune(wasm128, inline(hint))]
+fn luma_idct_wasm128(
+    _token: archmage::Wasm128Token,
+    ws: &mut [u8; LUMA_BLOCK_SIZE],
+    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
+    luma_mode: LumaMode,
+    bpred: &[IntraMode; 16],
+    nz_y: u32,
+) {
+    let stride = LUMA_STRIDE;
+
+    if luma_mode == LumaMode::B {
+        for sby in 0usize..4 {
+            for sbx in 0usize..4 {
+                let i = sbx + sby * 4;
+                let y0 = sby * 4 + 1;
+                let x0 = sbx * 4 + 1;
+
+                bpred_dispatch(ws, bpred[i], x0, y0, stride);
+
+                let code = (nz_y >> (2 * i)) & 3;
+                if code != 0 {
+                    let rb = coeff_block_i16(coeff_blocks, i);
+                    crate::common::transform::idct_add_residue_i16_code_wasm_inner(
+                        _token, rb, ws, y0, x0, stride, code,
+                    );
+                }
+            }
+        }
+    } else if nz_y != 0 {
+        for y in 0usize..4 {
+            let row_nz = (nz_y >> (8 * y)) & 0xFF;
+            if row_nz == 0 {
+                continue;
+            }
+            let y0 = 1 + y * 4;
+            for x in 0usize..4 {
+                let code = (row_nz >> (2 * x)) & 3;
+                if code != 0 {
+                    let i = x + y * 4;
+                    let x0 = 1 + x * 4;
+                    let rb = coeff_block_i16(coeff_blocks, i);
+                    crate::common::transform::idct_add_residue_i16_code_wasm_inner(
+                        _token, rb, ws, y0, x0, stride, code,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[archmage::attune(wasm128, inline(hint))]
+fn chroma_idct_wasm128(
+    _token: archmage::Wasm128Token,
     uws: &mut [u8; CHROMA_BLOCK_SIZE],
     vws: &mut [u8; CHROMA_BLOCK_SIZE],
     coeff_blocks: &mut [i16; MB_COEFF_SIZE],
@@ -624,7 +953,7 @@ fn chroma_idct_neon(
                 let u_code = u32::from((nz_uv >> (2 * i)) & 3);
                 if u_code != 0 {
                     let urb = coeff_block_i16(coeff_blocks, u_idx);
-                    crate::common::transform::idct_add_residue_i16_code_neon_inner(
+                    crate::common::transform::idct_add_residue_i16_code_wasm_inner(
                         _token, urb, uws, y0, x0, stride, u_code,
                     );
                 }
@@ -632,47 +961,13 @@ fn chroma_idct_neon(
                 let v_code = u32::from((nz_uv >> (2 * (4 + i))) & 3);
                 if v_code != 0 {
                     let vrb = coeff_block_i16(coeff_blocks, v_idx);
-                    crate::common::transform::idct_add_residue_i16_code_neon_inner(
+                    crate::common::transform::idct_add_residue_i16_code_wasm_inner(
                         _token, vrb, vws, y0, x0, stride, v_code,
                     );
                 }
             }
         }
     }
-}
-
-// =============================================================================
-// wasm32: WASM SIMD128 pipeline
-// =============================================================================
-
-#[archmage::attune(wrap)]
-fn process_luma_mb_wasm128(
-    _token: archmage::Wasm128Token,
-    ws: &mut [u8; LUMA_BLOCK_SIZE],
-    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
-    luma_mode: LumaMode,
-    bpred: &[IntraMode; 16],
-    nz_y: u32,
-    mbx: usize,
-    mby: usize,
-) {
-    luma_predict(ws, luma_mode, bpred, mbx, mby);
-    luma_idct_scalar(ws, coeff_blocks, luma_mode, bpred, nz_y);
-}
-
-#[archmage::attune(wrap)]
-fn process_chroma_predict_and_idct_wasm128(
-    _token: archmage::Wasm128Token,
-    uws: &mut [u8; CHROMA_BLOCK_SIZE],
-    vws: &mut [u8; CHROMA_BLOCK_SIZE],
-    coeff_blocks: &mut [i16; MB_COEFF_SIZE],
-    chroma_mode: ChromaMode,
-    nz_uv: u16,
-    mbx: usize,
-    mby: usize,
-) {
-    chroma_predict(uws, vws, chroma_mode, mbx, mby);
-    chroma_idct_scalar(uws, vws, coeff_blocks, nz_uv);
 }
 
 // =============================================================================

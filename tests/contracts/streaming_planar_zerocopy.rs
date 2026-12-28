@@ -3,7 +3,7 @@
 //! - #123: Direct-to-sink VP8 & VP8L `push_decoder` (zero staging buffer, arbitrary
 //!   stride + sentinel preservation, bounded `max_buffer_rows`, multi-band sinks,
 //!   native streaming unlocks)
-//! - 1b: Native `zenpixels 0.6` planar YUV420 (`YuvPlanes::as_planar_view` /
+//! - 1b: Native `zenpixels 0.6` planar YUV420 (`decoder::decode_yuv420` -> `PlanarBuf`)
 //!   `into_planar_buf`, `EncodeRequest::lossy_planar`, `RowEncoder::push_planar`
 //!   and `push_strip`)
 //! - Zero-copy & bandwise encode (`BGRA8`, `RGBX8`, `BGRX8`, arbitrary byte-stride
@@ -472,16 +472,15 @@ fn output_info_decode_streaming_push_agree_with_stripped_icc_and_bgra() {
 // ── 2. 1b Native zenpixels 0.6 planar YUV420 ─────────────────────────────────
 
 #[test]
-fn yuv_planes_as_planar_view_and_into_planar_buf_aligned_and_odd() {
+fn decode_yuv420_returns_tagged_planar_buf_aligned_and_odd() {
     for &(w, h) in &[(32u32, 32u32), (17, 19), (33, 17)] {
         let webp = encode_test_webp(w, h, false, false);
-        let yuv = zenwebp::oneshot::decode_yuv420(&webp).unwrap();
-        assert_eq!((yuv.y_width, yuv.y_height), (w, h));
-        let y_ptr = yuv.y.as_ptr();
-        let u_ptr = yuv.u.as_ptr();
-        let v_ptr = yuv.v.as_ptr();
+        let buf = zenwebp::decoder::decode_yuv420(&webp).unwrap();
+        assert_eq!((buf.width(), buf.height()), (w, h));
+        assert_eq!(buf.color(), Some(&zenpixels::ColorSpace::SRGB));
+        assert!(buf.origin().is_some());
 
-        let view = yuv.as_planar_view().unwrap();
+        let view = buf.as_view();
         assert_eq!((view.width(), view.height()), (w, h));
         assert_eq!(view.chroma_siting(), ChromaSiting::Center);
         assert_eq!(view.matrix_coefficients(), Some(MatrixCoefficients::BT601));
@@ -489,43 +488,12 @@ fn yuv_planes_as_planar_view_and_into_planar_buf_aligned_and_odd() {
 
         let (yv, cbv, crv, av) = view.ycbcra_planes().expect("3-plane YCbCr");
         assert!(av.is_none());
-        // Zero-copy borrow directly into YuvPlanes buffers!
-        assert_eq!(yv.as_strided().unwrap().0.as_ptr(), y_ptr);
-        assert_eq!(cbv.as_strided().unwrap().0.as_ptr(), u_ptr);
-        assert_eq!(crv.as_strided().unwrap().0.as_ptr(), v_ptr);
         assert_eq!(yv.size(), (w, h));
         assert_eq!(cbv.size(), (w.div_ceil(2), h.div_ceil(2)));
         assert_eq!(crv.size(), (w.div_ceil(2), h.div_ceil(2)));
-
-        let expected_y = yuv.y.clone();
-        let expected_u = yuv.u.clone();
-        let expected_v = yuv.v.clone();
-
-        let buf = yuv.into_planar_buf().unwrap();
-        assert_eq!((buf.width(), buf.height()), (w, h));
-        let bview = buf.as_view();
-        let (by, bu, bv, ba) = bview.ycbcra_planes().unwrap();
-        assert!(ba.is_none());
-        assert_eq!(by.as_strided().unwrap().0.as_ptr(), y_ptr);
-        assert_eq!(bu.as_strided().unwrap().0.as_ptr(), u_ptr);
-        assert_eq!(bv.as_strided().unwrap().0.as_ptr(), v_ptr);
-        for r in 0..h {
-            assert_eq!(
-                by.row(r),
-                &expected_y[r as usize * w as usize..(r as usize + 1) * w as usize]
-            );
-        }
-        let uv_w = w.div_ceil(2) as usize;
-        for r in 0..h.div_ceil(2) {
-            assert_eq!(
-                bu.row(r),
-                &expected_u[r as usize * uv_w..(r as usize + 1) * uv_w]
-            );
-            assert_eq!(
-                bv.row(r),
-                &expected_v[r as usize * uv_w..(r as usize + 1) * uv_w]
-            );
-        }
+        assert!(yv.as_strided().is_some());
+        assert!(cbv.as_strided().is_some());
+        assert!(crv.as_strided().is_some());
     }
 }
 
@@ -583,7 +551,9 @@ fn lossy_planar_and_push_planar_match_bit_for_bit_3plane_and_4plane() {
                 .unwrap();
 
             // Decode and verify dimensions & alpha presence.
-            let (rgba, dw, dh) = zenwebp::oneshot::decode_rgba(&oneshot).unwrap();
+            let __rgba_buf = zenwebp::decoder::decode_rgba(&oneshot).unwrap();
+            let (dw, dh) = (__rgba_buf.width(), __rgba_buf.height());
+            let rgba = __rgba_buf.into_vec::<u8>().unwrap();
             assert_eq!((dw, dh), (w, h));
             if with_alpha {
                 assert!(

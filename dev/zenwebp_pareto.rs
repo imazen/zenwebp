@@ -332,7 +332,9 @@ fn encode_decode_score(
     let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
     let bytes = webp.len();
 
-    let (rgb_dec, w2, h2) = zenwebp::oneshot::decode_rgb(&webp).ok()?;
+    let __rgb_dec_buf = zenwebp::decoder::decode_rgb(&webp).ok()?;
+    let (w2, h2) = (__rgb_dec_buf.width(), __rgb_dec_buf.height());
+    let rgb_dec = __rgb_dec_buf.into_vec::<u8>().unwrap();
     if w2 != w || h2 != h {
         return None;
     }

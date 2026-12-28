@@ -155,7 +155,9 @@ fn lossless_layouts_round_trip_exactly_after_fallback_removal() {
         let webp = EncodeRequest::new(&cfg, px, layout, w, h)
             .encode()
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let (decoded, dw, dh) = zenwebp::oneshot::decode_rgba(&webp).unwrap();
+        let __decoded_buf = zenwebp::decoder::decode_rgba(&webp).unwrap();
+        let (dw, dh) = (__decoded_buf.width(), __decoded_buf.height());
+        let decoded = __decoded_buf.into_vec::<u8>().unwrap();
         assert_eq!((dw, dh), (w, h), "{name}");
         // Compare in RGBA space; widen the source the same way the encoder does.
         let expected: Vec<u8> = match layout {
