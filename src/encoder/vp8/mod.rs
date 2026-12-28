@@ -617,6 +617,14 @@ struct Vp8Encoder<'a> {
     /// `partitions[0]`, and switched the remaining 75% of MBs to direct
     /// arithmetic coding without `TokenBuffer` overhead.
     direct_emit_active: bool,
+    /// Optional Y/U/V reconstruction capture planes populated during the last
+    /// pass when baseline BT.601 reconstruction is requested by patch RDO.
+    capture_recon: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    /// Optional per-MB `PatchSession` search options (only active when an
+    /// `MbPatchOracle` is attached).
+    patch_search: Option<super::patch_rdo::PatchSearchOptions>,
+    /// Allocation-fallibility policy forwarded from `EncoderParams`.
+    alloc_pref: crate::decoder::alloc_util::AllocPreference,
 }
 
 impl<'a> Vp8Encoder<'a> {
@@ -696,6 +704,9 @@ impl<'a> Vp8Encoder<'a> {
             stored_mb_coeffs: Vec::new(),
             max_edge_per_segment: [0; MAX_SEGMENTS],
             verified_trellis_reuse: false,
+            capture_recon: None,
+            patch_search: None,
+            alloc_pref: crate::decoder::alloc_util::AllocPreference::CodecDefault,
         }
     }
 
@@ -1652,6 +1663,7 @@ impl<'a> Vp8Encoder<'a> {
         self.num_segments = params.num_segments.clamp(1, 4);
         self.preset = params.preset;
         self.partition_limit = params.partition_limit.unwrap_or(0).min(100);
+        self.alloc_pref = params.alloc_pref;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1680,7 +1692,7 @@ impl<'a> Vp8Encoder<'a> {
             active_stop,
         )
         .at()?;
-        self.encode_loaded_frame(stop, progress)
+        self.encode_loaded_frame(None, stop, progress)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1693,6 +1705,25 @@ impl<'a> Vp8Encoder<'a> {
         height: u16,
         params: &super::api::EncoderParams,
         cached: Option<&CachedSegmentAnalysis>,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<super::api::EncodeStats> {
+        self.encode_prepared_yuv_with_oracle(
+            y_bytes, u_bytes, v_bytes, width, height, params, cached, None, stop, progress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_prepared_yuv_with_oracle<'o>(
+        &mut self,
+        y_bytes: Vec<u8>,
+        u_bytes: Vec<u8>,
+        v_bytes: Vec<u8>,
+        width: u16,
+        height: u16,
+        params: &super::api::EncoderParams,
+        cached: Option<&CachedSegmentAnalysis>,
+        oracle: Option<&mut (dyn super::patch_rdo::MbPatchOracle + 'o)>,
         stop: &dyn enough::Stop,
         progress: &dyn super::api::EncodeProgress,
     ) -> super::api::EncodeResult<super::api::EncodeStats> {
@@ -1709,17 +1740,18 @@ impl<'a> Vp8Encoder<'a> {
             active_stop,
         )
         .at()?;
-        self.encode_loaded_frame(stop, progress)
+        self.encode_loaded_frame(oracle, stop, progress)
     }
 
-    fn encode_loaded_frame(
+    fn encode_loaded_frame<'o>(
         &mut self,
+        mut oracle: Option<&mut (dyn super::patch_rdo::MbPatchOracle + 'o)>,
         stop: &dyn enough::Stop,
         progress: &dyn super::api::EncodeProgress,
     ) -> super::api::EncodeResult<super::api::EncodeStats> {
         // Calculate initial level costs only when RD mode selection or trellis
         // will consult them (RD_OPT_NONE m0-m2 without RD fallback never reads them).
-        let needs_level_costs = self.method >= 3 || self.partition_limit >= 100;
+        let needs_level_costs = self.method >= 3 || self.partition_limit >= 100 || oracle.is_some();
         if needs_level_costs && self.level_costs.is_dirty() {
             self.level_costs.calculate(&self.token_probs);
         }
@@ -1821,7 +1853,8 @@ impl<'a> Vp8Encoder<'a> {
             self.fast_probe_snapshot = None;
             self.fast_probe_skip_count = None;
             self.direct_emit_active = false;
-            self.fast_probe_stat_limit = if self.method == 0 && !self.do_search {
+            self.fast_probe_stat_limit = if self.method == 0 && !self.do_search && oracle.is_none()
+            {
                 Some(if num_mb > 200 { num_mb >> 2 } else { 50 })
             } else {
                 None
@@ -1889,6 +1922,23 @@ impl<'a> Vp8Encoder<'a> {
             let uv_stride = usize::from(self.macroblock_width) * 8;
             let mut last_progress_pct: u8 = 0;
 
+            // Pre-allocate `mb_lambda_scale` once before the final pass if patch
+            // RDO races per-MB lambda multipliers.
+            if is_last_pass
+                && oracle.is_some()
+                && self.patch_search.is_some_and(|p| p.race_lambda)
+                && self.mb_lambda_scale.is_empty()
+            {
+                let mut scales = crate::decoder::alloc_util::alloc_zeroed_typed::<u16>(
+                    self.alloc_pref,
+                    false,
+                    num_mb,
+                )
+                .map_err(super::api::alloc_failed_error)?;
+                scales.fill(super::spatial_rdo::LAMBDA_SCALE_ONE);
+                self.mb_lambda_scale = scales;
+            }
+
             // ===== ENCODING PASS =====
             // Each pass does full encoding: mode selection + transform + quantize + record
             let mut row_state = MbRowState {
@@ -1902,13 +1952,20 @@ impl<'a> Vp8Encoder<'a> {
                 refresh_countdown,
             };
             for mby in 0..self.macroblock_height {
+                let row_oracle = if is_last_pass {
+                    oracle.as_deref_mut()
+                } else {
+                    None
+                };
                 self.encode_mb_row(
                     mby,
                     y_stride,
                     uv_stride,
                     num_passes,
                     max_count,
+                    is_last_pass,
                     &mut row_state,
+                    row_oracle,
                     stop,
                 )?;
 
@@ -1999,6 +2056,9 @@ impl<'a> Vp8Encoder<'a> {
         self.adjust_filter_strength();
 
         // Write compressed frame header (includes probability updates)
+        if oracle.is_some() && self.patch_search.is_some_and(|p| p.race_segments) {
+            self.recompute_segment_tree_probs();
+        }
         self.encode_compressed_frame_header();
 
         // Write macroblock headers from stored info.
@@ -2125,17 +2185,20 @@ impl<'a> Vp8Encoder<'a> {
     ///
     /// Resets per-row left state, walks every `mbx` in the row, and forwards
     /// per-MB work into [`Self::encode_macroblock`]. Cancellation checks fire
-    /// every 16 MBs via `stop.check()` (driven from `row_state.total_mb`).
+    /// every 16 MBs on the stock path (and every MB when a `PatchSession`
+    /// oracle is attached) via `stop.check()`.
     /// Mutates `row_state` and all per-row encoder state in `self`.
     #[allow(clippy::too_many_arguments)]
-    fn encode_mb_row(
+    fn encode_mb_row<'o>(
         &mut self,
         mby: u16,
         y_stride: usize,
         uv_stride: usize,
         num_passes: usize,
         max_count: i32,
+        is_last_pass: bool,
         row_state: &mut MbRowState,
+        mut oracle: Option<&mut (dyn super::patch_rdo::MbPatchOracle + 'o)>,
         stop: &dyn enough::Stop,
     ) -> super::api::EncodeResult<()> {
         // Reset left state for start of row
@@ -2147,9 +2210,11 @@ impl<'a> Vp8Encoder<'a> {
         self.left_border_v = [129u8; 8 + 1];
 
         let needs_mid_row_refresh = self.method >= 3 || self.partition_limit >= 100;
+        let check_every_mb = oracle.is_some();
         for mbx in 0..self.macroblock_width {
-            // Check for cancellation every 16 macroblocks
-            if row_state.total_mb & 15 == 0 {
+            // Check for cancellation every MB under patch RDO (<= 20 ms latency),
+            // or every 16 MBs on the stock path.
+            if check_every_mb || row_state.total_mb & 15 == 0 {
                 stop.check().map_err(|e| at!(EncodeError::from(e)))?;
             }
 
@@ -2187,10 +2252,337 @@ impl<'a> Vp8Encoder<'a> {
                 }
             }
 
-            self.encode_macroblock(mbx, mby, y_stride, uv_stride, num_passes, row_state);
+            self.encode_macroblock(
+                mbx,
+                mby,
+                y_stride,
+                uv_stride,
+                num_passes,
+                is_last_pass,
+                row_state,
+                oracle.as_deref_mut(),
+            )?;
         }
 
         Ok(())
+    }
+
+    fn recompute_segment_tree_probs(&mut self) {
+        if !self.segments_enabled || self.segment_map.is_empty() {
+            return;
+        }
+        let mut seg_counts = [0u32; 4];
+        for &seg_id in &self.segment_map {
+            seg_counts[usize::from(seg_id).min(3)] += 1;
+        }
+        #[allow(clippy::manual_checked_ops)]
+        let get_proba = |a: u32, b: u32| -> u8 {
+            let total = a + b;
+            if total == 0 {
+                255
+            } else {
+                // Clamp to 1..=255: VP8 boolean arithmetic coding forbids prob == 0
+                // whenever `bit == false` can occur (e.g., a == 1, b >= 1000).
+                ((255 * a + total / 2) / total).clamp(1, 255) as u8
+            }
+        };
+        let any_nonzero = seg_counts[1] > 0 || seg_counts[2] > 0 || seg_counts[3] > 0;
+        if !any_nonzero {
+            self.segment_tree_probs = [255, 255, 255];
+            self.segments_update_map = false;
+            return;
+        }
+        self.segment_tree_probs[0] =
+            get_proba(seg_counts[0] + seg_counts[1], seg_counts[2] + seg_counts[3]);
+        self.segment_tree_probs[1] = get_proba(seg_counts[0], seg_counts[1]);
+        self.segment_tree_probs[2] = get_proba(seg_counts[2], seg_counts[3]);
+        // Keep the map active whenever any macroblock uses a non-zero segment,
+        // even if a rare segment rounds all three tree probabilities to 255.
+        self.segments_update_map = self.segments_enabled;
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn choose_macroblock_info_with_oracle<'o>(
+        &mut self,
+        mbx: usize,
+        mby: usize,
+        oracle: &mut (dyn super::patch_rdo::MbPatchOracle + 'o),
+    ) -> super::api::EncodeResult<(
+        MacroblockInfo,
+        Option<alloc::boxed::Box<mode_selection::I4WinnerCarry>>,
+        Option<alloc::boxed::Box<mode_selection::I16WinnerCarry>>,
+        Option<alloc::boxed::Box<mode_selection::UvWinnerCarry>>,
+    )> {
+        use super::patch_rdo::{
+            DEFAULT_LAMBDA_SCALES, MbPatchCandidate, PatchRdoStrategy, segment_id_bit_cost_q8,
+        };
+        use crate::decoder::yuv::{yuv_to_b, yuv_to_g, yuv_to_r};
+
+        let search = self
+            .patch_search
+            .unwrap_or(super::patch_rdo::PatchSearchOptions {
+                strategy: PatchRdoStrategy::CoordinateDescent,
+                race_segments: true,
+                race_lambda: true,
+                race_intra_modes: false,
+                include_segment_cost: true,
+            });
+
+        let mb_w = usize::from(self.macroblock_width);
+        let mb_idx = mby * mb_w + mbx;
+        let orig_seg = if self.segments_enabled && !self.segment_map.is_empty() {
+            self.segment_map[mb_idx]
+        } else {
+            0
+        };
+
+        let mut seg_list = [0u8; 4];
+        let mut seg_len = 0usize;
+        if search.race_segments && self.segments_enabled && !self.segment_map.is_empty() {
+            for s in 0..usize::from(self.num_segments.clamp(1, 4)) {
+                let dup = seg_list[..seg_len].iter().any(|&prev| {
+                    let a = &self.segments[usize::from(prev)];
+                    let b = &self.segments[s];
+                    a.quant_index == b.quant_index && a.loopfilter_level == b.loopfilter_level
+                });
+                if !dup {
+                    seg_list[seg_len] = s as u8;
+                    seg_len += 1;
+                }
+            }
+        } else {
+            seg_list[0] = orig_seg;
+            seg_len = 1;
+        }
+        let segs = &seg_list[..seg_len];
+
+        let orig_aq_trellis_only = self.aq_trellis_only;
+        let orig_lambda_empty = self.mb_lambda_scale.is_empty();
+        let orig_lambda_val = if !orig_lambda_empty {
+            self.mb_lambda_scale[mb_idx]
+        } else {
+            super::spatial_rdo::LAMBDA_SCALE_ONE
+        };
+
+        let lam_storage: [u16; 3];
+        let lams: &[u16] = if search.race_lambda {
+            &DEFAULT_LAMBDA_SCALES
+        } else {
+            lam_storage = [orig_lambda_val, 0, 0];
+            &lam_storage[..1]
+        };
+
+        let valid_w = usize::from(self.frame.width)
+            .saturating_sub(mbx * 16)
+            .clamp(1, 16) as u8;
+        let valid_h = usize::from(self.frame.height)
+            .saturating_sub(mby * 16)
+            .clamp(1, 16) as u8;
+
+        let build_rgb16 = |y_ws: &[u8; LUMA_BLOCK_SIZE],
+                           u_ws: &[u8; CHROMA_BLOCK_SIZE],
+                           v_ws: &[u8; CHROMA_BLOCK_SIZE]|
+         -> [u8; 16 * 16 * 3] {
+            let mut rgb = [0u8; 16 * 16 * 3];
+            for py in 0..16 {
+                let yr = (py + 1) * LUMA_STRIDE + 1;
+                let uvr = (py / 2 + 1) * CHROMA_STRIDE + 1;
+                for px in 0..16 {
+                    let yv = y_ws[yr + px];
+                    let uv = u_ws[uvr + px / 2];
+                    let vv = v_ws[uvr + px / 2];
+                    let o = (py * 16 + px) * 3;
+                    rgb[o] = yuv_to_r(yv, vv);
+                    rgb[o + 1] = yuv_to_g(yv, uv, vv);
+                    rgb[o + 2] = yuv_to_b(yv, uv);
+                }
+            }
+            rgb
+        };
+
+        type MbMeta = (
+            MacroblockInfo,
+            Option<alloc::boxed::Box<mode_selection::I4WinnerCarry>>,
+            Option<alloc::boxed::Box<mode_selection::I16WinnerCarry>>,
+            Option<alloc::boxed::Box<mode_selection::UvWinnerCarry>>,
+            u8,
+            u16,
+        );
+
+        let mut i16_recon_buf = [0u8; LUMA_BLOCK_SIZE];
+        let mut i4_recon_buf = [0u8; LUMA_BLOCK_SIZE];
+        let mut uv_recon_buf = ([0u8; CHROMA_BLOCK_SIZE], [0u8; CHROMA_BLOCK_SIZE]);
+
+        let mut eval_pair = |this: &mut Self,
+                             seg_id: u8,
+                             lam_scale: u16,
+                             cands: &mut Vec<MbPatchCandidate>,
+                             metas: &mut Vec<MbMeta>| {
+            if !this.segment_map.is_empty() {
+                this.segment_map[mb_idx] = seg_id;
+            }
+            let seg_bits_q8 = if search.include_segment_cost && this.segments_update_map {
+                segment_id_bit_cost_q8(seg_id, &this.segment_tree_probs)
+            } else {
+                0
+            };
+            if search.race_lambda {
+                this.mb_lambda_scale[mb_idx] = lam_scale;
+                this.aq_trellis_only = false;
+            }
+            let (i16_mode, i16_score, i16_d, i16_y2_zz, i16_blocky, i16_carry, i16_bits_q8) =
+                this.pick_best_intra16_inner::<true>(mbx, mby, Some(&mut i16_recon_buf));
+            let (chroma_mode, uv_carry, uv_bits_q8) =
+                this.pick_best_uv_inner::<true>(mbx, mby, Some(&mut uv_recon_buf));
+
+            let i4_res = if this.method >= 2 && this.partition_limit < 100 {
+                this.pick_best_intra4_inner::<true>(
+                    mbx,
+                    mby,
+                    i16_score,
+                    search.race_intra_modes,
+                    Some(&mut i4_recon_buf),
+                )
+            } else {
+                None
+            };
+
+            let seg_id_opt = this.get_segment_id_for_mb(mbx, mby);
+            let push_i16 = search.race_intra_modes || i4_res.is_none();
+            if push_i16 {
+                cands.push(MbPatchCandidate {
+                    seg_id,
+                    rate_q8: seg_bits_q8 + i16_bits_q8 + uv_bits_q8,
+                    rgb16x16: build_rgb16(&i16_recon_buf, &uv_recon_buf.0, &uv_recon_buf.1),
+                    valid_w,
+                    valid_h,
+                });
+                metas.push((
+                    MacroblockInfo {
+                        luma_mode: i16_mode,
+                        luma_bpred: None,
+                        chroma_mode,
+                        segment_id: seg_id_opt,
+                        coeffs_skipped: false,
+                        intra16_d: Some(i16_d),
+                        intra16_cand_d: i16_d,
+                        intra16_y2_zz: i16_y2_zz,
+                        intra16_blocky: i16_blocky,
+                    },
+                    None,
+                    i16_carry,
+                    uv_carry.clone(),
+                    seg_id,
+                    lam_scale,
+                ));
+            }
+            if let Some((i4_modes, _i4_score, i4_carry, i4_bits_q8)) = i4_res {
+                cands.push(MbPatchCandidate {
+                    seg_id,
+                    rate_q8: seg_bits_q8 + i4_bits_q8 + uv_bits_q8,
+                    rgb16x16: build_rgb16(&i4_recon_buf, &uv_recon_buf.0, &uv_recon_buf.1),
+                    valid_w,
+                    valid_h,
+                });
+                metas.push((
+                    MacroblockInfo {
+                        luma_mode: LumaMode::B,
+                        luma_bpred: Some(i4_modes),
+                        chroma_mode,
+                        segment_id: seg_id_opt,
+                        coeffs_skipped: false,
+                        intra16_d: None,
+                        intra16_cand_d: i16_d,
+                        intra16_y2_zz: i16_y2_zz,
+                        intra16_blocky: i16_blocky,
+                    },
+                    i4_carry,
+                    None,
+                    uv_carry,
+                    seg_id,
+                    lam_scale,
+                ));
+            }
+        };
+
+        let (info, i4_c, i16_c, uv_c, win_seg, win_lam) = if search.strategy
+            == PatchRdoStrategy::CoordinateDescent
+            && segs.len() > 1
+            && lams.len() > 1
+        {
+            let lam0 = if lams.contains(&super::spatial_rdo::LAMBDA_SCALE_ONE) {
+                super::spatial_rdo::LAMBDA_SCALE_ONE
+            } else {
+                lams[lams.len() / 2]
+            };
+            let cap_p1 = segs.len() * if search.race_intra_modes { 2 } else { 1 };
+            let mut seg_cands = Vec::with_capacity(cap_p1);
+            let mut seg_metas = Vec::with_capacity(cap_p1);
+            for &seg_id in segs {
+                eval_pair(self, seg_id, lam0, &mut seg_cands, &mut seg_metas);
+            }
+            let (win_s, best_cost) = oracle.probe_candidates(mbx, mby, &seg_cands)?;
+            let win_s = win_s.min(seg_metas.len() - 1);
+            let mut win_cand = seg_cands.swap_remove(win_s);
+            let mut win_meta = seg_metas.swap_remove(win_s);
+            let win_seg_p1 = win_meta.4;
+
+            let cap_p2 = (lams.len() - 1) * if search.race_intra_modes { 2 } else { 1 };
+            let mut lam_cands = Vec::with_capacity(cap_p2);
+            let mut lam_metas = Vec::with_capacity(cap_p2);
+            for &lam_scale in lams {
+                if lam_scale != lam0 {
+                    eval_pair(self, win_seg_p1, lam_scale, &mut lam_cands, &mut lam_metas);
+                }
+            }
+            if !lam_cands.is_empty() {
+                let (win_l, lam_cost) = oracle.probe_candidates(mbx, mby, &lam_cands)?;
+                if lam_cost < best_cost {
+                    let win_l = win_l.min(lam_metas.len() - 1);
+                    win_cand = lam_cands.swap_remove(win_l);
+                    win_meta = lam_metas.swap_remove(win_l);
+                }
+            }
+            oracle.commit_candidate(mbx, mby, &win_cand)?;
+            win_meta
+        } else {
+            let cap = segs.len() * lams.len() * if search.race_intra_modes { 2 } else { 1 };
+            let mut cands = Vec::with_capacity(cap);
+            let mut metas = Vec::with_capacity(cap);
+            for &seg_id in segs {
+                for &lam_scale in lams {
+                    eval_pair(self, seg_id, lam_scale, &mut cands, &mut metas);
+                }
+            }
+            let win = if cands.len() <= 1 {
+                0
+            } else {
+                oracle
+                    .probe_candidates(mbx, mby, &cands)?
+                    .0
+                    .min(metas.len() - 1)
+            };
+            let win_cand = cands.swap_remove(win);
+            let win_meta = metas.swap_remove(win);
+            oracle.commit_candidate(mbx, mby, &win_cand)?;
+            win_meta
+        };
+
+        if !self.segment_map.is_empty() {
+            self.segment_map[mb_idx] = win_seg;
+        }
+        if search.race_lambda {
+            self.mb_lambda_scale[mb_idx] = win_lam;
+            self.aq_trellis_only = false;
+        } else {
+            self.aq_trellis_only = orig_aq_trellis_only;
+            if orig_lambda_empty {
+                self.mb_lambda_scale.clear();
+            } else {
+                self.mb_lambda_scale[mb_idx] = orig_lambda_val;
+            }
+        }
+        Ok((info, i4_c, i16_c, uv_c))
     }
 
     /// Encode a single macroblock: mode select, transform, quantize, record tokens.
@@ -2204,17 +2596,23 @@ impl<'a> Vp8Encoder<'a> {
     /// totals. Side effects on `self`: token buffer, complexity context, segment
     /// edge tracking (`max_edge_per_segment`), and `stored_mb_info` /
     /// `stored_mb_coeffs` vectors.
-    fn encode_macroblock(
+    #[allow(clippy::too_many_arguments)]
+    fn encode_macroblock<'o>(
         &mut self,
         mbx: u16,
         mby: u16,
         y_stride: usize,
         uv_stride: usize,
         num_passes: usize,
+        is_last_pass: bool,
         row_state: &mut MbRowState,
-    ) {
-        let (macroblock_info, i4_carry, i16_carry, uv_carry) =
-            self.choose_macroblock_info(mbx.into(), mby.into());
+        oracle: Option<&mut (dyn super::patch_rdo::MbPatchOracle + 'o)>,
+    ) -> super::api::EncodeResult<()> {
+        let (macroblock_info, i4_carry, i16_carry, uv_carry) = if let Some(or) = oracle {
+            self.choose_macroblock_info_with_oracle(mbx.into(), mby.into(), or)?
+        } else {
+            self.choose_macroblock_info(mbx.into(), mby.into())
+        };
 
         // Update b_pred context for next macroblock's mode selection
         // This must happen during encoding pass, not just header writing
@@ -2258,6 +2656,22 @@ impl<'a> Vp8Encoder<'a> {
             macroblock_info.chroma_mode,
             uv_carry,
         );
+
+        if is_last_pass && let Some((ref mut ry, ref mut ru, ref mut rv)) = self.capture_recon {
+            let mx = usize::from(mbx);
+            let my = usize::from(mby);
+            for py in 0..16 {
+                let dst = (my * 16 + py) * y_stride + mx * 16;
+                let src = (py + 1) * LUMA_STRIDE + 1;
+                ry[dst..dst + 16].copy_from_slice(&y_block_data.pred_block[src..src + 16]);
+            }
+            for py in 0..8 {
+                let dst = (my * 8 + py) * uv_stride + mx * 8;
+                let src = (py + 1) * CHROMA_STRIDE + 1;
+                ru[dst..dst + 8].copy_from_slice(&u_block_data.pred_block[src..src + 8]);
+                rv[dst..dst + 8].copy_from_slice(&v_block_data.pred_block[src..src + 8]);
+            }
+        }
 
         // Accumulate SSE for PSNR computation only when the caller needs
         // EncodeStats PSNR or target_psnr search (matches libwebp's
@@ -2582,6 +2996,7 @@ impl<'a> Vp8Encoder<'a> {
                 self.direct_emit_active = true;
             }
         }
+        Ok(())
     }
 
     /// Merge segments with identical quantizer and filter settings.
@@ -3328,6 +3743,13 @@ impl<'a> Vp8Encoder<'a> {
 /// segment analysis across multiple quality search trials (`target_size`,
 /// `target_psnr`, and `zenpsy-api` `PsyTarget`).
 ///
+/// Output of [`PreparedLossyFrame::encode_trial_with_recon`].
+pub(crate) struct ReconTrialOutput {
+    pub(crate) vp8_frame: Vec<u8>,
+    pub(crate) recon_packed: Vec<u8>,
+    pub(crate) segment_map: Vec<u8>,
+}
+
 /// RGB→YUV (including SharpYUV), transparent-area cleanup, and DCT susceptibility +
 /// k-means segmentation run ONCE; every subsequent trial moves the YUV planes into
 /// `Vp8Encoder` with zero clones and reconfigures only the 4-segment quantizers.
@@ -3543,6 +3965,209 @@ impl PreparedLossyFrame {
         progress: &dyn super::api::EncodeProgress,
     ) -> super::api::EncodeResult<(Vec<u8>, super::api::EncodeStats)> {
         self.encode_trial_inner(quality, None, Some(plan), stop, progress)
+    }
+
+    /// Encode one trial at `quality`, also returning its un-deblocked BT.601
+    /// RGB8 (or RGBA8 when `alpha_plane` is `Some`) reconstruction and baseline
+    /// per-MB segment map.
+    pub(crate) fn encode_trial_with_recon(
+        &mut self,
+        quality: u8,
+        alpha_plane: Option<&[u8]>,
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<ReconTrialOutput> {
+        let mut trial_params = self.params.clone();
+        trial_params.lossy_quality = quality.min(100);
+        let use_cache = trial_params.method >= 2;
+
+        let custom_limit;
+        let retry_limits: &[u8] = if let Some(limit) = trial_params.partition_limit {
+            custom_limit = [limit];
+            &custom_limit
+        } else {
+            &[0, 40, 70, 100]
+        };
+
+        let mb_w = usize::from(self.width.div_ceil(16));
+        let mb_h = usize::from(self.height.div_ceil(16));
+        let y_len = mb_w
+            .checked_mul(16)
+            .and_then(|s| s.checked_mul(mb_h * 16))
+            .ok_or_else(|| at!(EncodeError::InvalidDimensions))?;
+        let uv_len = mb_w
+            .checked_mul(8)
+            .and_then(|s| s.checked_mul(mb_h * 8))
+            .ok_or_else(|| at!(EncodeError::InvalidDimensions))?;
+        let alloc_pref = trial_params.alloc_pref;
+
+        let mut last_overflow = None;
+        for &limit in retry_limits {
+            stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+            let mut trial_buf = Vec::new();
+            let mut p = trial_params.clone();
+            p.partition_limit = Some(limit);
+
+            let ry = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, y_len)
+                .map_err(super::api::alloc_failed_error)?;
+            let ru = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, uv_len)
+                .map_err(super::api::alloc_failed_error)?;
+            let rv = crate::decoder::alloc_util::alloc_zeroed(alloc_pref, false, uv_len)
+                .map_err(super::api::alloc_failed_error)?;
+
+            let y = mem::take(&mut self.y_bytes);
+            let u = mem::take(&mut self.u_bytes);
+            let v = mem::take(&mut self.v_bytes);
+            let cached_ref = if use_cache {
+                self.cached_segments.as_ref()
+            } else {
+                None
+            };
+
+            let mut enc = Vp8Encoder::new(&mut trial_buf);
+            enc.capture_recon = Some((ry, ru, rv));
+            let res = enc.encode_prepared_yuv(
+                y,
+                u,
+                v,
+                self.width,
+                self.height,
+                &p,
+                cached_ref,
+                stop,
+                progress,
+            );
+            // Always recover YUV planes (zero clones on both Ok and Err).
+            self.y_bytes = mem::take(&mut enc.frame.ybuf);
+            self.u_bytes = mem::take(&mut enc.frame.ubuf);
+            self.v_bytes = mem::take(&mut enc.frame.vbuf);
+
+            match res {
+                Ok(_stats) => {
+                    let (ry, ru, rv) = enc
+                        .capture_recon
+                        .take()
+                        .expect("capture_recon was set before encode");
+                    let recon_packed = super::patch_rdo::yuv_frame_to_packed_fallible(
+                        &ry,
+                        &ru,
+                        &rv,
+                        alpha_plane,
+                        usize::from(self.width),
+                        usize::from(self.height),
+                        mb_w * 16,
+                        mb_w * 8,
+                        alloc_pref,
+                    )?;
+                    let seg_map = mem::take(&mut enc.segment_map);
+                    return Ok(ReconTrialOutput {
+                        vp8_frame: trial_buf,
+                        recon_packed,
+                        segment_map: seg_map,
+                    });
+                }
+                Err(e)
+                    if matches!(e.error(), EncodeError::Partition0Overflow { .. })
+                        && trial_params.partition_limit.is_none()
+                        && limit < 100 =>
+                {
+                    last_overflow = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_overflow.unwrap_or_else(|| {
+            at!(EncodeError::Partition0Overflow {
+                size: 0,
+                max: (1 << 19) - 1,
+            })
+        }))
+    }
+
+    /// Encode one trial at `quality` with per-macroblock `PatchSession` RDO.
+    ///
+    /// Automatically resets the patch session back to the pass-1 baseline if
+    /// partition 0 overflows and retries at a higher `partition_limit`.
+    pub(crate) fn encode_trial_with_patch_rdo<'o>(
+        &mut self,
+        quality: u8,
+        search: super::patch_rdo::PatchSearchOptions,
+        oracle: &mut (dyn super::patch_rdo::MbPatchOracle + 'o),
+        stop: &dyn enough::Stop,
+        progress: &dyn super::api::EncodeProgress,
+    ) -> super::api::EncodeResult<(Vec<u8>, super::api::EncodeStats)> {
+        let mut trial_params = self.params.clone();
+        trial_params.lossy_quality = quality.min(100);
+        let use_cache = trial_params.method >= 2;
+
+        let custom_limit;
+        let retry_limits: &[u8] = if let Some(limit) = trial_params.partition_limit {
+            custom_limit = [limit];
+            &custom_limit
+        } else {
+            &[0, 40, 70, 100]
+        };
+
+        let mut last_overflow = None;
+        for (attempt, &limit) in retry_limits.iter().enumerate() {
+            stop.check().map_err(|e| at!(EncodeError::from(e)))?;
+            if attempt > 0 {
+                oracle.reset_for_retry()?;
+            }
+            let mut trial_buf = Vec::new();
+            let mut p = trial_params.clone();
+            p.partition_limit = Some(limit);
+
+            let y = mem::take(&mut self.y_bytes);
+            let u = mem::take(&mut self.u_bytes);
+            let v = mem::take(&mut self.v_bytes);
+            let cached_ref = if use_cache {
+                self.cached_segments.as_ref()
+            } else {
+                None
+            };
+
+            let mut enc = Vp8Encoder::new(&mut trial_buf);
+            enc.patch_search = Some(search);
+            let res = enc.encode_prepared_yuv_with_oracle(
+                y,
+                u,
+                v,
+                self.width,
+                self.height,
+                &p,
+                cached_ref,
+                Some(oracle),
+                stop,
+                progress,
+            );
+            // Always recover YUV planes (zero clones on both Ok and Err).
+            self.y_bytes = mem::take(&mut enc.frame.ybuf);
+            self.u_bytes = mem::take(&mut enc.frame.ubuf);
+            self.v_bytes = mem::take(&mut enc.frame.vbuf);
+
+            match res {
+                Ok(stats) => return Ok((trial_buf, stats)),
+                Err(e)
+                    if matches!(e.error(), EncodeError::Partition0Overflow { .. })
+                        && trial_params.partition_limit.is_none()
+                        && limit < 100 =>
+                {
+                    last_overflow = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(last_overflow.unwrap_or_else(|| {
+            at!(EncodeError::Partition0Overflow {
+                size: 0,
+                max: (1 << 19) - 1,
+            })
+        }))
     }
 
     fn encode_trial_inner(

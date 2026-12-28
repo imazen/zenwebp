@@ -39,6 +39,8 @@ mod config_expert_tests;
 #[doc(hidden)]
 pub mod cost;
 pub(crate) mod fast_math;
+/// Per-macroblock (`16×16`) closed-loop perceptual RDO via `zenpsy-api::PatchSession`.
+pub(crate) mod patch_rdo;
 /// Perceptual distortion model (CSF tables, psy-rd, psy-trellis)
 pub(crate) mod psy;
 /// Pluggable perceptual quality targeting via `zenpsy-api`.
@@ -84,6 +86,7 @@ pub(crate) use api::{alloc_failed_error, alpha_is_opaque, validate_frame_dimensi
 pub use config::{EncoderConfig, LosslessConfig, LossyConfig, SharpYuvConfig};
 #[cfg(feature = "__expert")]
 pub use config::{InternalParams, SharpYuvSetting};
+pub use patch_rdo::{PatchRdoConfig, PatchRdoResult, PatchRdoStrategy};
 pub use psy_target::{PsyEncodeResult, PsyTarget, PsyVeto};
 pub use validation::ValidationError;
 #[doc(hidden)]

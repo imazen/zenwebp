@@ -499,7 +499,7 @@ struct TrialCandidate {
 /// Map a `zenpsy-api` error into `At<EncodeError>`, preserving cancellation
 /// (`ErrorKind::Stopped` → `EncodeError::Cancelled`) and location traces.
 #[track_caller]
-fn map_metric_error(err: At<MetricError>) -> At<EncodeError> {
+pub(super) fn map_metric_error(err: At<MetricError>) -> At<EncodeError> {
     err.map_error(|e| match e.kind() {
         ErrorKind::Stopped(reason) => EncodeError::Cancelled(reason),
         _ => EncodeError::Metric(format!("{e}")),
@@ -519,7 +519,7 @@ fn map_decode_error(err: At<DecodeError>) -> At<EncodeError> {
 
 /// Reference pixels backing a [`FrameView`] for scoring: zero-copy when the
 /// input is already `Rgb8` or non-opaque `Rgba8`, converted once otherwise.
-enum ReferencePixels<'a> {
+pub(super) enum ReferencePixels<'a> {
     Borrowed {
         data: &'a [u8],
         stride_bytes: usize,
@@ -533,7 +533,7 @@ enum ReferencePixels<'a> {
 }
 
 impl<'a> ReferencePixels<'a> {
-    fn prepare(input: &PsyEncodeInput<'a>) -> EncodeResult<Self> {
+    pub(super) fn prepare(input: &PsyEncodeInput<'a>) -> EncodeResult<Self> {
         let w = input.width as usize;
         let h = input.height as usize;
         let has_alpha = input.color.has_alpha() && !input.force_opaque;
@@ -640,7 +640,7 @@ impl<'a> ReferencePixels<'a> {
         }
     }
 
-    fn frame_view(&self, width: u32, height: u32) -> EncodeResult<FrameView<'_>> {
+    pub(super) fn frame_view(&self, width: u32, height: u32) -> EncodeResult<FrameView<'_>> {
         let (data, stride, has_alpha) = match self {
             Self::Borrowed {
                 data,

@@ -6,34 +6,34 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenwebp.txt 1131 lines (supported surface) | zenwebp.features.txt 44 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,pixel-types,std) | zenwebp.internal.txt 956 lines (1192 hidden + 310 excluded-feature)
+# files: zenwebp.txt 1197 lines (supported surface) | zenwebp.features.txt 44 added (features: analyzer,avx512,cms,fast-yuv,imgref,inventory,pixel-types,std) | zenwebp.internal.txt 972 lines (1197 hidden + 310 excluded-feature)
 
 ## summary
 #
 #   pub modules                                16
-#   pub types (struct/enum/trait/alias)        92
-#   pub consts/statics                         83
+#   pub types (struct/enum/trait/alias)        98
+#   pub consts/statics                        117
 #   free functions                             52
-#   inherent methods                          379
+#   inherent methods                          395
 #   struct fields                             268
-#   enum variants                             195
+#   enum variants                             199
 #   re-exports                                 20
-#   trait roster entries (type × trait)       317
-#   auto-trait-complete types                  46
-#   auto-trait exceptions                      15
+#   trait roster entries (type × trait)       334
+#   auto-trait-complete types                  26
+#   auto-trait exceptions                      38
 #
 # per-module pub lines:
-#   (root)                          472
+#   (root)                          527
 #   decoder                          81
 #   detect                           25
-#   encoder                         291
+#   encoder                         296
 #   heuristics                       14
 #   metadata                         10
 #   mux                             151
 #   pixel                             4
 #   zencodec                         57
 
-## items (1043 lines)
+## items (1083 lines)
 
 pub mod zenwebp
 pub use EncoderConfig
@@ -403,6 +403,8 @@ pub encoder::ImageContentType::Drawing
 pub encoder::ImageContentType::Icon
 pub encoder::ImageContentType::Photo
 pub encoder::ImageContentType::Text
+pub encoder::PatchRdoStrategy::CoordinateDescent
+pub encoder::PatchRdoStrategy::Exhaustive
 pub encoder::PixelLayout::Argb8
 pub encoder::PixelLayout::Bgr8
 pub encoder::PixelLayout::Bgra8
@@ -473,6 +475,8 @@ pub fn EncodeRequest<'a>::encode_to_preparable_metric_with_veto<M: zenpsy_api::m
 pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_prepared_metric_with_veto<P: zenpsy_api::metric::WarmReference, V: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget, &mut zenpsy_api::metric::PreparedReference<V>, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
+pub fn EncodeRequest<'a>::encode_with_patch_rdo<M>(self, &M, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized, <M as zenpsy_api::metric::PrepareReference>::Prepared: zenpsy_api::patch::PreparePatchSession
+pub fn EncodeRequest<'a>::encode_with_prepared_patch_rdo<P>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where P: zenpsy_api::patch::PreparePatchSession
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossless_view(&'a config::LosslessConfig, zenpixels::pixel::view::PixelView<'a>) -> Self
@@ -520,6 +524,29 @@ pub fn ImageMetadata<'a>::with_exif(self, &'a [u8]) -> Self
 pub fn ImageMetadata<'a>::with_icc_profile(self, &'a [u8]) -> Self
 pub fn ImageMetadata<'a>::with_xmp(self, &'a [u8]) -> Self
 pub struct encoder::NoProgress
+pub const fn PatchRdoConfig::include_segment_cost(&self) -> bool [also: (root)]
+pub const fn PatchRdoConfig::new() -> Self [also: (root)]
+pub const fn PatchRdoConfig::race_intra_modes(&self) -> bool [also: (root)]
+pub const fn PatchRdoConfig::race_lambda(&self) -> bool [also: (root)]
+pub const fn PatchRdoConfig::race_segments(&self) -> bool [also: (root)]
+pub const fn PatchRdoConfig::rate_lambda(&self) -> core::option::Option<f64> [also: (root)]
+pub const fn PatchRdoConfig::rate_lambda_scale(&self) -> f64 [also: (root)]
+pub fn PatchRdoConfig::score_key(&self) -> core::option::Option<&str>
+pub const fn PatchRdoConfig::strategy(&self) -> PatchRdoStrategy [also: (root)]
+pub const fn PatchRdoConfig::with_include_segment_cost(self, bool) -> Self [also: (root)]
+pub const fn PatchRdoConfig::with_race_intra_modes(self, bool) -> Self [also: (root)]
+pub const fn PatchRdoConfig::with_race_lambda(self, bool) -> Self [also: (root)]
+pub const fn PatchRdoConfig::with_race_segments(self, bool) -> Self [also: (root)]
+pub fn PatchRdoConfig::with_rate_lambda(self, f64) -> Self
+pub fn PatchRdoConfig::with_rate_lambda_scale(self, f64) -> Self
+pub fn PatchRdoConfig::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
+pub const fn PatchRdoConfig::with_strategy(self, PatchRdoStrategy) -> Self [also: (root)]
+pub fn PatchRdoResult::bytes(&self) -> &[u8]
+pub fn PatchRdoResult::into_bytes(self) -> alloc::vec::Vec<u8>
+pub const fn PatchRdoResult::patch_probes(&self) -> u64 [also: (root)]
+pub const fn PatchRdoResult::rate_lambda(&self) -> f64 [also: (root)]
+pub const fn PatchRdoResult::segment_changes(&self) -> u32 [also: (root)]
+pub const fn PatchRdoResult::stats(&self) -> &encoder::EncodeStats [also: (root)]
 pub fn PsyEncodeResult::bytes(&self) -> &[u8]
 pub const fn PsyEncodeResult::direction(&self) -> zenpsy_api::eval::Direction [also: (root)]
 pub fn PsyEncodeResult::into_bytes(self) -> alloc::vec::Vec<u8>
@@ -864,6 +891,9 @@ pub EncodeError::Partition0Overflow::max: u32
 pub EncodeError::Partition0Overflow::size: u32
 pub EncodeError::TargetZensimUnsupportedLayout(PixelLayout)
 pub EncodeError::UnsupportedOperation(zencodec::capabilities::UnsupportedOperation)
+#[non_exhaustive] pub enum PatchRdoStrategy [also: encoder]
+pub PatchRdoStrategy::CoordinateDescent
+pub PatchRdoStrategy::Exhaustive
 pub enum PixelLayout [also: encoder]
 pub PixelLayout::Argb8
 pub PixelLayout::Bgr8
@@ -959,6 +989,8 @@ pub fn EncodeRequest<'a>::encode_to_preparable_metric_with_veto<M: zenpsy_api::m
 pub fn EncodeRequest<'a>::encode_to_prepared_metric<P: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_to_prepared_metric_with_veto<P: zenpsy_api::metric::WarmReference, V: zenpsy_api::metric::WarmReference>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PsyTarget, &mut zenpsy_api::metric::PreparedReference<V>, &PsyVeto) -> EncodeResult<PsyEncodeResult>
 pub fn EncodeRequest<'a>::encode_with_metrics(self) -> EncodeResult<(alloc::vec::Vec<u8>, super::zensim_target::ZensimEncodeMetrics)>
+pub fn EncodeRequest<'a>::encode_with_patch_rdo<M>(self, &M, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where M: zenpsy_api::metric::PrepareReference + ?core::marker::Sized, <M as zenpsy_api::metric::PrepareReference>::Prepared: zenpsy_api::patch::PreparePatchSession
+pub fn EncodeRequest<'a>::encode_with_prepared_patch_rdo<P>(self, &mut zenpsy_api::metric::PreparedReference<P>, &PatchRdoConfig) -> EncodeResult<PatchRdoResult> where P: zenpsy_api::patch::PreparePatchSession
 pub fn EncodeRequest<'a>::encode_with_stats(self) -> EncodeResult<(alloc::vec::Vec<u8>, encoder::EncodeStats)>
 pub fn EncodeRequest<'a>::lossless(&'a config::LosslessConfig, &'a [u8], PixelLayout, u32, u32) -> Self
 pub fn EncodeRequest<'a>::lossless_view(&'a config::LosslessConfig, zenpixels::pixel::view::PixelView<'a>) -> Self
@@ -1019,6 +1051,14 @@ pub fn Limits::max_frame_count(self, u64) -> Self
 pub fn Limits::max_memory(self, u64) -> Self
 pub fn Limits::max_total_pixels(self, u64) -> Self
 pub fn Limits::none() -> Self
+#[non_exhaustive] pub struct PatchRdoConfig [also: encoder]
+pub fn PatchRdoConfig::score_key(&self) -> core::option::Option<&str>
+pub fn PatchRdoConfig::with_rate_lambda(self, f64) -> Self
+pub fn PatchRdoConfig::with_rate_lambda_scale(self, f64) -> Self
+pub fn PatchRdoConfig::with_score_key(self, impl core::convert::Into<alloc::borrow::Cow<'static, str>>) -> Self
+#[non_exhaustive] pub struct PatchRdoResult [also: encoder]
+pub fn PatchRdoResult::bytes(&self) -> &[u8]
+pub fn PatchRdoResult::into_bytes(self) -> alloc::vec::Vec<u8>
 #[non_exhaustive] pub struct PsyEncodeResult [also: encoder]
 pub fn PsyEncodeResult::bytes(&self) -> &[u8]
 pub fn PsyEncodeResult::into_bytes(self) -> alloc::vec::Vec<u8>
@@ -1079,7 +1119,7 @@ pub fn WebPDecoder<'a>::xmp_metadata(&mut self) -> DecodeResult<core::option::Op
 pub type DecodeResult<T> = core::result::Result<T, whereat::at::At<DecodeError>> [also: decoder]
 pub type EncodeResult<T> = core::result::Result<T, whereat::at::At<EncodeError>> [also: encoder]
 
-## trait impls (72 types)
+## trait impls (75 types)
 
 CostModel: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 DecodeConfig: Clone, Debug, Default, Forget, Move, PartialEq
@@ -1091,6 +1131,9 @@ EncodeRequest<'a>: Forget, Move
 ImageInfo: Clone, Debug, Forget, Move
 ImageMetadata<'a>: Clone, Copy, Debug, Default, Forget, Move
 Limits: Clone, Debug, Default, Forget, Move, PartialEq
+PatchRdoConfig: Clone, Debug, Default, Forget, Move
+PatchRdoResult: Clone, Debug, Forget, Move
+PatchRdoStrategy: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
 PixelLayout: Clone, Copy, Debug, Display, Eq, Forget, Move, PartialEq
 Preset: Clone, Copy, Debug, Default, Display, Eq, Forget, Move, PartialEq
 PsyEncodeResult: Clone, Debug, Forget, Move
@@ -1156,19 +1199,42 @@ zencodec::WebpStreamingDecoder: Forget, Move, zencodec::traits::decoder::Streami
 
 ## auto traits
 
-46 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-DecodeError: !RefUnwindSafe !UnwindSafe
-DecodeRequest<'a>: !RefUnwindSafe !UnwindSafe
-EncodeError: !RefUnwindSafe !UnwindSafe
-EncodeRequest<'a>: !RefUnwindSafe !UnwindSafe
-WebPDecoder<'a>: !RefUnwindSafe !UnwindSafe
-mux::AnimationDecoder<'a>: !RefUnwindSafe !UnwindSafe
-mux::MuxError: !RefUnwindSafe !UnwindSafe
-zencodec::WebpAnimationFrameDecoder: !RefUnwindSafe !UnwindSafe
-zencodec::WebpAnimationFrameEncoder: !RefUnwindSafe !UnwindSafe
-zencodec::WebpDecodeJob: !RefUnwindSafe !UnwindSafe
-zencodec::WebpDecoder<'a>: !RefUnwindSafe !UnwindSafe
-zencodec::WebpEncodeJob: !RefUnwindSafe !UnwindSafe
-zencodec::WebpEncoder: !RefUnwindSafe !UnwindSafe
-zencodec::WebpRowEncoder: !RefUnwindSafe !UnwindSafe
-zencodec::WebpStreamingDecoder: !RefUnwindSafe !UnwindSafe
+26 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+DecodeError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+DecodeRequest<'a>: !Freeze !RefUnwindSafe !Send !Unpin !UnwindSafe
+DecodedInfo: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+EncodeError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+EncodeRequest<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+ImageInfo: !Freeze !Send !Sync !Unpin !UnwindSafe
+ImageMetadata<'a>: !Freeze !Send !Unpin !UnwindSafe
+PatchRdoConfig: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+PatchRdoResult: !Freeze !Send !Sync !Unpin !UnwindSafe
+PsyEncodeResult: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+PsyTarget: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+PsyVeto: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+StreamingDecoder: !Freeze !Send !Sync !Unpin !UnwindSafe
+WebPDecoder<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+decoder::LoopCount: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+detect::WebPProbe: !Freeze !Send !Sync !Unpin !UnwindSafe
+encoder::analysis::AnalysisResult: !Freeze !Send !Sync !Unpin !UnwindSafe
+encoder::analysis::iterator::AnalysisIterator: !Freeze !Send !Sync !Unpin !UnwindSafe
+encoder::validation::ValidationError: !Freeze !Send !Unpin !UnwindSafe
+mux::AnimFrame: !Freeze !Send !Sync !Unpin !UnwindSafe
+mux::AnimationConfig: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+mux::AnimationDecoder<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+mux::AnimationEncoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+mux::AnimationInfo: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+mux::DemuxFrame<'a>: !Freeze !Send !Unpin !UnwindSafe
+mux::DemuxFrameIter<'a, 'b>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+mux::MuxError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+mux::MuxFrame: !Freeze !Send !Sync !Unpin !UnwindSafe
+mux::WebPDemuxer<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+mux::WebPMux: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpAnimationFrameDecoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpAnimationFrameEncoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpDecodeJob: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpDecoder<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpEncodeJob: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpEncoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpRowEncoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+zencodec::WebpStreamingDecoder: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe

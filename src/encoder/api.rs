@@ -2029,6 +2029,61 @@ impl<'a> EncodeRequest<'a> {
         })
     }
 
+    /// Encode a lossy VP8 WebP image using per-macroblock (`16×16`) closed-loop
+    /// rate-distortion optimization driven by any [`zenpsy_api::PreparePatchSession`]
+    /// metric.
+    ///
+    /// Prepares `metric`'s reference once, calibrates the metric's marginal
+    /// rate-distortion slope (unless
+    /// [`PatchRdoConfig::with_rate_lambda`](super::patch_rdo::PatchRdoConfig::with_rate_lambda)
+    /// is set), opens a checked incremental [`zenpsy_api::PreparedPatchSession`],
+    /// and optimizes each `16×16` macroblock's VP8 segment and lambda choices
+    /// directly against the session.
+    ///
+    /// Returns [`EncodeError::UnsupportedOperation`] for lossless configs,
+    /// planar YUV inputs, or ICC-tagged / non-identity-oriented views.
+    #[track_caller]
+    pub fn encode_with_patch_rdo<M>(
+        self,
+        metric: &M,
+        config: &super::patch_rdo::PatchRdoConfig,
+    ) -> EncodeResult<super::patch_rdo::PatchRdoResult>
+    where
+        M: zenpsy_api::PrepareReference + ?Sized,
+        M::Prepared: zenpsy_api::PreparePatchSession,
+    {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::patch_rdo::encode_with_patch_rdo(input, metric, config, stop, progress)
+        })
+    }
+
+    /// Encode a lossy VP8 WebP image with per-macroblock (`16×16`) patch-session
+    /// RDO against a caller-owned [`zenpsy_api::PreparedReference`], reusing
+    /// precomputed reference state across multiple qualities or encodes.
+    #[track_caller]
+    pub fn encode_with_prepared_patch_rdo<P>(
+        self,
+        prepared: &mut zenpsy_api::PreparedReference<P>,
+        config: &super::patch_rdo::PatchRdoConfig,
+    ) -> EncodeResult<super::patch_rdo::PatchRdoResult>
+    where
+        P: zenpsy_api::PreparePatchSession,
+    {
+        let pulse = self.pulse;
+        let stop = self.stop;
+        let progress = self.progress;
+        let input = self.into_psy_input()?;
+        crate::pulse::encode_with_pulse(pulse, stop, progress, |stop, progress| {
+            super::patch_rdo::encode_with_prepared_patch_rdo(
+                input, prepared, config, stop, progress,
+            )
+        })
+    }
+
     /// Validate and unpack this request into [`super::psy_target::PsyEncodeInput`].
     fn into_psy_input(self) -> EncodeResult<super::psy_target::PsyEncodeInput<'a>> {
         let params = self.config.to_params();
