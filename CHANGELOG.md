@@ -7,6 +7,19 @@ live in [CHANGES.md](CHANGES.md). Versions follow Cargo SemVer.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Live-signal `zenanalyze` content classifier (`--features analyzer`):**
+  Replaced the inert rules in `decide_bucket_from_diag` and
+  `decide_bucket_stable` that read culled `0.0` likelihood fields
+  (`screen_content`, `text_likelihood`, `natural_likelihood`,
+  `line_art_score`) with rules over the live `CLASSIFIER_FEATURES`
+  (`edge_slope_stdev`, `flat_color_block_ratio`, `distinct_color_bins`,
+  `uniformity`, `skin_tone_fraction`, `palette_fits_in_256`), non-finite
+  signal fallback, and a `distinct_color_bins > 32` grayscale guard. Also
+  updated the dormant `target-zensim` starting-quality path to reuse
+  `detect_bucket`'s live classification when that feature returns.
+
 ### QUEUED BREAKING CHANGES
 
 <!-- Not yet landed. Batch into a future 0.x minor once approved. -->

@@ -97,6 +97,7 @@ jobs:
       - name: Test (--features analyzer) — zenanalyze-api contract path + dev tools
         run: |
           cargo test --features analyzer --lib
+          cargo test --features analyzer --test contracts
           cargo build --features analyzer --example zenanalyze_classify_diff
 
   test-x86-features:
