@@ -4,9 +4,10 @@
 //! Compares three classifiers on each image:
 //!  - **old**: alpha-histogram + Y-plane uniformity (original
 //!    `classify_image_type`)
-//!  - **stable**: zenanalyze stable signals only (no experimental)
-//!  - **experimental**: stable + `PaletteFitsIn256` / `LineArtScore`
-//!    (current `classify_image_type_rgb8`)
+//!  - **without-palette**: `decide_bucket_stable` (live `zenanalyze`
+//!    flat-block + edge-slope rules without `palette_fits_in_256`)
+//!  - **shipped**: `classify_image_type_rgb8` / `decide_bucket_from_diag`
+//!    (adds the `palette_fits_in_256` indexed-graphics rule)
 //!
 //! GPT 8-way categories collapse to zenwebp's 3-way bucket:
 //!  - `photo_*`            -> Photo
@@ -36,66 +37,6 @@ use zenwebp::encoder::analysis::{
     ImageContentType, ZenanalyzeDiag, classify_image_type, classify_image_type_rgb8_diag,
     decide_bucket_stable,
 };
-
-/// Tuned experimental threshold rule (matches `decide_bucket_from_diag`
-/// after the SkinToneFraction + EdgeSlopeStdev wire-up). Kept in the
-/// harness so we can iterate on it without rebuilding the lib.
-///
-/// Rule order:
-///   0. Icon size carve-out
-///   0.5 Photo rescue: `skin_tone >= 0.15 AND edge_slope_stdev < 35`
-///       (photographic edge cluster + visible skin = portrait).
-///   1. line_art > 0.5 → Drawing
-///   2. screen_content >= 0.6 OR text_likelihood >= 0.55 → Drawing
-///   3. Anti-aliased UI: screen >= 0.4 AND flat >= 0.4 AND
-///      uniformity >= 0.85 AND distinct < 4096 → Drawing
-///   4. Flat-block fallback: flat >= 0.5 AND distinct < 4096
-///   5. Palette-fits-256 with very low natural_likelihood and
-///      meaningful screen score
-fn decide_tuned(diag: &ZenanalyzeDiag, w: u32, h: u32) -> ImageContentType {
-    if w <= 128 && h <= 128 {
-        return ImageContentType::Icon;
-    }
-    // Photo rescue: skin-tone fraction + photographic edge stddev →
-    // pull out of any subsequent Drawing rule. Threshold pair
-    // (skin>=0.15, slpSD<35) rescues kadid10k/I29.png portrait
-    // without breaking any drawings in the validation corpus.
-    if diag.skin_tone_fraction >= 0.15 && diag.edge_slope_stdev < 35.0 {
-        return ImageContentType::Photo;
-    }
-    // Strong drawing signals first.
-    if diag.line_art_score > 0.5 {
-        return ImageContentType::Drawing;
-    }
-    // Soft screen-content / text — use >= so the corpus's 0.6000
-    // qoi-benchmark websites count.
-    if diag.screen_content >= 0.60 || diag.text_likelihood >= 0.55 {
-        return ImageContentType::Drawing;
-    }
-    // Combined screen-content + flat/uniform: catches anti-aliased
-    // mid-gradient screen content where screen sits at 0.4-0.6 and
-    // the page is dominated by flat blocks.
-    if diag.screen_content >= 0.40
-        && diag.flat_color_block_ratio >= 0.40
-        && diag.uniformity >= 0.85
-        && diag.distinct_color_bins < 4096
-    {
-        return ImageContentType::Drawing;
-    }
-    // Palette-friendly fallback: tightened `flat` threshold so smooth
-    // portraits and uniform photos no longer trip it. Real UI / chart
-    // content sits at flat>=0.50; photos cap at ~0.45.
-    if diag.flat_color_block_ratio >= 0.50 && diag.distinct_color_bins < 4096 {
-        return ImageContentType::Drawing;
-    }
-    // Fits-in-256-colours is a strong indicator only when paired with
-    // low natural likelihood (rules out flat photos / night scenes
-    // with tiny palettes that GPT still labels "photo").
-    if diag.palette_fits_in_256 && diag.natural_likelihood < 0.10 && diag.screen_content >= 0.50 {
-        return ImageContentType::Drawing;
-    }
-    ImageContentType::Photo
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Truth {
@@ -376,9 +317,7 @@ fn main() {
     let mut conf_old = Confusion::default();
     let mut conf_stable = Confusion::default();
     let mut conf_exp = Confusion::default();
-    let mut conf_tuned = Confusion::default();
     let mut per_corpus_exp = PerCorpus::default();
-    let mut per_corpus_tuned = PerCorpus::default();
 
     let mut skipped_missing = 0u32;
     let mut skipped_decode = 0u32;
@@ -419,7 +358,7 @@ fn main() {
             &y, w as usize, h as usize, w as usize, &yh,
         ));
 
-        // New (with experimental + stable diag)
+        // Shipped (`decide_bucket_from_diag`) vs without-palette (`decide_bucket_stable`).
         let (exp_bucket, diag) = classify_image_type_rgb8_diag(&rgb, w, h);
         let exp = bucket_to_truth(exp_bucket);
         let stable = bucket_to_truth(if w <= 128 && h <= 128 {
@@ -428,18 +367,14 @@ fn main() {
             decide_bucket_stable(&diag)
         });
 
-        let tuned = bucket_to_truth(decide_tuned(&diag, w, h));
-
         conf_old.record(old, truth);
         conf_stable.record(stable, truth);
         conf_exp.record(exp, truth);
-        conf_tuned.record(tuned, truth);
         per_corpus_exp.record(&row.corpus, exp, truth);
-        per_corpus_tuned.record(&row.corpus, tuned, truth);
         total += 1;
 
-        if tuned != truth {
-            misclass.push((row.clone(), tuned, truth, diag));
+        if exp != truth {
+            misclass.push((row.clone(), exp, truth, diag));
         }
 
         writeln!(
@@ -455,7 +390,7 @@ fn main() {
             truth_to_str(old),
             truth_to_str(stable),
             truth_to_str(exp),
-            truth_to_str(tuned),
+            truth_to_str(exp),
             diag.screen_content,
             diag.text_likelihood,
             diag.natural_likelihood,
@@ -487,11 +422,9 @@ fn main() {
     );
 
     conf_old.print("OLD (alpha-hist + Y-plane)");
-    conf_stable.print("STABLE (zenanalyze, no experimental)");
-    conf_exp.print("EXPERIMENTAL (zenanalyze + palette_fits / line_art)");
-    conf_tuned.print("TUNED (experimental + harness-tuned thresholds)");
-    per_corpus_exp.print("EXPERIMENTAL");
-    per_corpus_tuned.print("TUNED");
+    conf_stable.print("WITHOUT PALETTE RULE (decide_bucket_stable)");
+    conf_exp.print("SHIPPED (decide_bucket_from_diag)");
+    per_corpus_exp.print("SHIPPED");
 
     // Misclassification breakdown — focus on photo->drawing (which
     // is the cost-regression direction for users).
@@ -504,33 +437,30 @@ fn main() {
         .filter(|(_, p, t, _)| *t == Truth::Drawing && *p == Truth::Photo)
         .collect();
     p_to_d.sort_by(|a, b| {
-        b.3.line_art_score
-            .partial_cmp(&a.3.line_art_score)
+        b.3.flat_color_block_ratio
+            .partial_cmp(&a.3.flat_color_block_ratio)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     d_to_p.sort_by_key(|b| std::cmp::Reverse(b.3.distinct_color_bins));
 
     println!(
-        "\n--- TUNED: photo->drawing misclassifications ({}) ---",
+        "\n--- SHIPPED: photo->drawing misclassifications ({}) ---",
         p_to_d.len()
     );
-    println!("       (sorted by line_art_score desc; truth=Photo, predicted Drawing)");
+    println!("       (sorted by flat_color_block_ratio desc; truth=Photo, predicted Drawing)");
     println!(
-        "{:<14} {:<40} {:<18} screen text natural flat dist line_art skin slopeSD pal256",
+        "{:<14} {:<40} {:<18} flat  dist unif  skin slopeSD pal256",
         "corpus", "image", "category"
     );
     for (r, _p, _t, d) in p_to_d.iter().take(40) {
         println!(
-            "{:<14} {:<40} {:<18} {:.2} {:.2} {:.2}    {:.2} {:>5} {:.2}     {:.3} {:>6.2}  {}",
+            "{:<14} {:<40} {:<18} {:.2} {:>5} {:.2} {:.3} {:>6.2}  {}",
             r.corpus,
             r.image,
             r.primary_category,
-            d.screen_content,
-            d.text_likelihood,
-            d.natural_likelihood,
             d.flat_color_block_ratio,
             d.distinct_color_bins,
-            d.line_art_score,
+            d.uniformity,
             d.skin_tone_fraction,
             d.edge_slope_stdev,
             d.palette_fits_in_256 as u8,
@@ -538,26 +468,23 @@ fn main() {
     }
 
     println!(
-        "\n--- TUNED: drawing->photo misclassifications ({}) ---",
+        "\n--- SHIPPED: drawing->photo misclassifications ({}) ---",
         d_to_p.len()
     );
     println!("       (sorted by distinct_color_bins desc; truth=Drawing, predicted Photo)");
     println!(
-        "{:<14} {:<40} {:<18} screen text natural flat dist line_art skin slopeSD pal256",
+        "{:<14} {:<40} {:<18} flat  dist unif  skin slopeSD pal256",
         "corpus", "image", "category"
     );
     for (r, _p, _t, d) in d_to_p.iter().take(40) {
         println!(
-            "{:<14} {:<40} {:<18} {:.2} {:.2} {:.2}    {:.2} {:>5} {:.2}     {:.3} {:>6.2}  {}",
+            "{:<14} {:<40} {:<18} {:.2} {:>5} {:.2} {:.3} {:>6.2}  {}",
             r.corpus,
             r.image,
             r.primary_category,
-            d.screen_content,
-            d.text_likelihood,
-            d.natural_likelihood,
             d.flat_color_block_ratio,
             d.distinct_color_bins,
-            d.line_art_score,
+            d.uniformity,
             d.skin_tone_fraction,
             d.edge_slope_stdev,
             d.palette_fits_in_256 as u8,

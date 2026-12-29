@@ -519,15 +519,11 @@ pub fn diag_from_owned_offer(offer: &zenanalyze_api::OwnedOffer) -> ZenanalyzeDi
 
 /// Classify content type from a shared [`Offer`](zenanalyze_api::Offer).
 ///
-/// Thresholds are unchanged from the pre-contract classifier; only the source of
-/// the values moved. `width`/`height` ≤ 128 still routes to `Icon` (preserving the
-/// small-image carve-out) without consulting the offer.
-///
-/// Threshold rationale (ScreenContent ≥ 0.6, Text ≥ 0.5, FlatColorBlockRatio ≥
-/// 0.20): starting points distilled from zenanalyze's documented behaviour (photos
-/// cluster `ScreenContentLikelihood` below 0.05, screen content above 0.7; ROC-AUC
-/// 0.978 at the default budget). Tune against the `auto_detection_tuning` corpus;
-/// do not relax thresholds without confirming the test floors still hold.
+/// `width`/`height` ≤ 128 routes to `Icon` (preserving the small-image
+/// carve-out) without consulting the offer. Larger images are routed by
+/// [`decide_bucket_from_diag`] over the live `zenanalyze` signals in
+/// [`CLASSIFIER_FEATURES`]. Callers should request all [`CLASSIFIER_FEATURES`];
+/// a partial offer that omits `skin_tone_fraction` skips the photo rescue.
 #[cfg(feature = "analyzer")]
 #[must_use]
 pub fn classify_image_type_from_offer(
@@ -605,117 +601,127 @@ pub fn classify_image_type_rgb8_diag(
     (decide_bucket_from_diag(&diag), diag)
 }
 
-/// Threshold-only decision over the zenanalyze signals using only
-/// the *stable* (non-experimental) features. Used as the "default
-/// signals" tier in the validation harness so we can isolate the
-/// improvement from `palette_fits_in_256` / `line_art_score`.
+#[cfg(feature = "analyzer")]
+#[inline]
+fn has_non_finite_signals(diag: &ZenanalyzeDiag) -> bool {
+    !diag.flat_color_block_ratio.is_finite()
+        || !diag.edge_slope_stdev.is_finite()
+        || !diag.uniformity.is_finite()
+        || !diag.skin_tone_fraction.is_finite()
+}
+
+#[cfg(feature = "analyzer")]
+#[inline]
+fn photo_rescue(diag: &ZenanalyzeDiag) -> bool {
+    diag.skin_tone_fraction >= 0.15 && diag.edge_slope_stdev < 35.0
+}
+
+/// Threshold-only decision over the live `zenanalyze` signals without
+/// `palette_fits_in_256`. Used by the validation harness to isolate the
+/// contribution of the palette-width rule from the core flat-block and
+/// edge-slope rules.
 #[cfg(feature = "analyzer")]
 pub fn decide_bucket_stable(diag: &ZenanalyzeDiag) -> ImageContentType {
-    if diag.screen_content > 0.6 || diag.text_likelihood > 0.5 {
+    if has_non_finite_signals(diag) || photo_rescue(diag) {
+        return ImageContentType::Photo;
+    }
+    if diag.edge_slope_stdev >= 38.0
+        && diag.flat_color_block_ratio >= 0.35
+        && (diag.distinct_color_bins > 32 || diag.flat_color_block_ratio >= 0.70)
+    {
         return ImageContentType::Drawing;
     }
-    if diag.flat_color_block_ratio > 0.20 && diag.distinct_color_bins < 4096 {
+    if diag.flat_color_block_ratio >= 0.50
+        && diag.distinct_color_bins < 4096
+        && diag.distinct_color_bins > 32
+        && (diag.flat_color_block_ratio >= 0.70
+            || (diag.uniformity >= 0.80 && diag.edge_slope_stdev >= 15.0))
+    {
         return ImageContentType::Drawing;
     }
     ImageContentType::Photo
 }
 
-/// Threshold-only decision over the zenanalyze signals. Pulled out
-/// so the validation harness in `dev/zenanalyze_validate_vs_gpt.rs`
-/// can replay the decision against pre-recorded signals when tuning.
+/// Threshold-only decision over the live `zenanalyze` signals in
+/// [`CLASSIFIER_FEATURES`]. Pulled out so the validation harness in
+/// `dev/zenanalyze_validate_vs_gpt.rs` can replay the decision against
+/// pre-recorded signals when calibrating.
 ///
-/// Tuned against 219 GPT-5.4-mini-labelled images from the
-/// classifier-eval corpus (cid22-train/val, clic2025-1024, gb82,
-/// gb82-sc, kadid10k, qoi-benchmark). With `SkinToneFraction` /
-/// `EdgeSlopeStdev` (zenanalyze 0.1.0) wired in as a portrait-
-/// rescue rule: **93.4%** overall, photo recall **96.9%**, drawing
-/// recall **78.4%** (n=198, 21 rows skipped — JPGs and missing
-/// files). Up from 92.9% / 96.3% / 78.4% pre-rescue.
+/// The four legacy soft-likelihood fields on [`ZenanalyzeDiag`]
+/// (`screen_content`, `text_likelihood`, `natural_likelihood`,
+/// `line_art_score`) were culled from `zenanalyze` and are always `0.0`;
+/// this function relies exclusively on the live physical signals populated
+/// by [`diag_from_offer`]. Non-finite signal values fall back safely to
+/// [`ImageContentType::Photo`].
 ///
 /// Order of tests matters:
 ///
-/// 0. **Photo rescue (new):** `skin_tone_fraction >= 0.15` AND
-///    `edge_slope_stdev < 35.0` → Photo. Catches portraits whose
-///    smooth backgrounds confused `screen_content_likelihood` /
-///    `flat_color_block_ratio`. Photographic edge stddev (lens-MTF
-///    cluster ~15–32) plus visible skin is a strong "natural
-///    photo" pair. Rescues `kadid10k/I29.png` (photo_portrait at
-///    `skin=0.239, slpSD=16.97, screen=0.61`); does not rescue any
-///    actual drawings in the corpus.
-/// 1. `line_art_score > 0.5` → Drawing (engineering / line art)
-/// 2. `screen_content >= 0.60` or `text_likelihood >= 0.55` →
-///    Drawing (qoi-benchmark websites clamp at exactly 0.6000)
-/// 3. `screen >= 0.40` AND `flat >= 0.40` AND `uniformity >= 0.85`
-///    AND `distinct < 4096` → Drawing (anti-aliased UI fallback)
-/// 4. `flat >= 0.50` AND `distinct < 4096` → Drawing (charts / UI
-///    overflow)
-/// 5. `palette_fits_in_256` AND `natural < 0.10` AND
-///    `screen >= 0.50` → Drawing (tiny-palette photo edge case)
-///
-/// **Why the new features alone don't rescue more drawing FNs:**
-/// the 8 remaining drawing→photo errors are paintings and
-/// illustrations whose `skin_tone_fraction` and `edge_slope_stdev`
-/// fall inside the photographic ranges (skin ≤ 0.42, slpSD 4–28).
-/// With only these two physics-based signals, the corpus-wide
-/// AUC for "artwork vs natural" stays around 0.80; the noise-
-/// spectrum / JPEG-roundtrip signals proposed in zenjpeg#123 are
-/// the next discriminator and aren't in 0.1.0.
+/// 0. **Photo rescue:** `skin_tone_fraction >= 0.15` AND
+///    `edge_slope_stdev < 35.0` → `Photo`. Keeps portraits with smooth
+///    studio backgrounds out of `Drawing`.
+/// 1. **Sharp synthetic edges + flat regions:** `edge_slope_stdev >= 38.0`
+///    AND `flat_color_block_ratio >= 0.35` (with a `<= 32`-bin B&W film
+///    guard unless `flat_color_block_ratio >= 0.70`) → `Drawing`. Catches
+///    UI screenshots, documents, charts, and hybrid web pages.
+/// 2. **Flat low-palette graphics:** `flat_color_block_ratio >= 0.50` AND
+///    `32 < distinct_color_bins < 4096` AND (`flat_color_block_ratio >= 0.70`
+///    OR (`uniformity >= 0.80` AND `edge_slope_stdev >= 15.0`)) → `Drawing`.
+///    Excludes smooth blurred photographic textures (`edge_slope_stdev < 15`)
+///    and grayscale photographs (`<= 32` bins) while preserving partial-offer
+///    compatibility when `flat_color_block_ratio >= 0.70`.
+/// 3. **Indexed non-grayscale graphics:** `palette_fits_in_256` AND
+///    `distinct_color_bins > 32` AND (`edge_slope_stdev >= 35.0` OR
+///    `flat_color_block_ratio >= 0.35`) → `Drawing`. Catches indexed UI and
+///    graphics while excluding all exact-grayscale photographs (which populate
+///    at most 32 5-bit RGB bins along `R == G == B`, even when lifted or
+///    low-contrast), partial offers missing `distinct_color_bins` (`0`), and
+///    dark low-palette night photos. Photographs already reduced to 256
+///    colours, or toned, can also match this rule.
 #[cfg(feature = "analyzer")]
 pub fn decide_bucket_from_diag(diag: &ZenanalyzeDiag) -> ImageContentType {
-    // Photo rescue: meaningful skin-tone fraction and a
-    // photographic edge-stddev cluster. Runs before any drawing
-    // rule so portraits with smooth studio backgrounds aren't
-    // dragged into Drawing by `screen_content` / `flat`.
-    if diag.skin_tone_fraction >= 0.15 && diag.edge_slope_stdev < 35.0 {
+    // 0. Non-finite fallback + photo rescue: meaningful skin-tone fraction and
+    //    a photographic edge-stddev cluster keep smooth-background portraits
+    //    on Photo even when they have a small palette or flat backdrop.
+    if has_non_finite_signals(diag) || photo_rescue(diag) {
         return ImageContentType::Photo;
     }
-    // Strong drawing signal: line-art / engineering-drawing score.
-    if diag.line_art_score > 0.5 {
+    // 1–2. Core flat-block + edge-slope rules (shared with `decide_bucket_stable`).
+    if decide_bucket_stable(diag) == ImageContentType::Drawing {
         return ImageContentType::Drawing;
     }
-    // Screen-content / text — `>=` so qoi-benchmark websites at
-    // exactly 0.6000 are caught.
-    if diag.screen_content >= 0.60 || diag.text_likelihood >= 0.55 {
-        return ImageContentType::Drawing;
+    // 3. Indexed non-grayscale graphics: any exact-grayscale photo populates at
+    //    most 32 bins along R == G == B (fewer when blacks/whites are lifted),
+    //    so requiring > 32 excludes all grayscale photos as well as partial
+    //    offers missing `distinct_color_bins` (0).
+    let indexed_graphics = diag.palette_fits_in_256
+        && diag.distinct_color_bins > 32
+        && (diag.edge_slope_stdev >= 35.0 || diag.flat_color_block_ratio >= 0.35);
+    if indexed_graphics {
+        ImageContentType::Drawing
+    } else {
+        ImageContentType::Photo
     }
-    // Combined screen+flat+uniform signal: catches anti-aliased UI
-    // pages where the screen-content score sits at 0.4-0.6 but the
-    // page is dominated by uniform flat blocks.
-    if diag.screen_content >= 0.40
-        && diag.flat_color_block_ratio >= 0.40
-        && diag.uniformity >= 0.85
-        && diag.distinct_color_bins < 4096
-    {
-        return ImageContentType::Drawing;
-    }
-    // Flat-block fallback (tightened from the original 0.20 bound):
-    // real UI / chart content sits at flat >= 0.50; smooth photos
-    // cap below that.
-    if diag.flat_color_block_ratio >= 0.50 && diag.distinct_color_bins < 4096 {
-        return ImageContentType::Drawing;
-    }
-    // Fits-in-256-colours is a strong indicator only when paired
-    // with low natural likelihood AND a meaningful screen score
-    // (rules out flat photos / night scenes with tiny palettes that
-    // GPT still labels as "photo").
-    if diag.palette_fits_in_256 && diag.natural_likelihood < 0.10 && diag.screen_content >= 0.50 {
-        return ImageContentType::Drawing;
-    }
-    ImageContentType::Photo
 }
 
 /// Streaming-analyzer signals for diagnostic and calibration use.
 ///
-/// All fields are zenanalyze stable (non-experimental) features so the
-/// numeric scale is governed by the crate's threshold contract.
+/// Live fields are populated from [`CLASSIFIER_FEATURES`] by
+/// [`diag_from_offer`] and [`diag_from_owned_offer`]. The four legacy
+/// soft-likelihood fields (`screen_content`, `text_likelihood`,
+/// `natural_likelihood`, `line_art_score`) were culled from `zenanalyze`
+/// and remain on this struct at `0.0` for compatibility only;
+/// [`decide_bucket_from_diag`] ignores them.
 #[cfg(feature = "analyzer")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ZenanalyzeDiag {
-    /// `[0, 1]` soft score: UI / chart / synthetic content.
+    /// Legacy field kept for struct compatibility (culled from `zenanalyze`;
+    /// always populated as `0.0` and ignored by [`decide_bucket_from_diag`]).
     pub screen_content: f32,
-    /// `[0, 1]` soft score: rendered text / document content.
+    /// Legacy field kept for struct compatibility (culled from `zenanalyze`;
+    /// always populated as `0.0` and ignored by [`decide_bucket_from_diag`]).
     pub text_likelihood: f32,
-    /// `[0, 1]` soft score: natural photographic content.
+    /// Legacy field kept for struct compatibility (culled from `zenanalyze`;
+    /// always populated as `0.0` and ignored by [`decide_bucket_from_diag`]).
     pub natural_likelihood: f32,
     /// Fraction of 8×8 blocks with R/G/B ranges all ≤ 4.
     pub flat_color_block_ratio: f32,
@@ -730,14 +736,14 @@ pub struct ZenanalyzeDiag {
     /// `Σ AC[k≥16] / Σ AC[k∈1..16]` over sampled luma blocks.
     pub high_freq_energy_ratio: f32,
     /// `true` iff the source RGB fits in a 256-colour palette (no
-    /// quantization required). Experimental signal — strong "graphics
-    /// with limited palette" indicator.
+    /// quantization required).
     pub palette_fits_in_256: bool,
-    /// Indexed palette width estimate. `0` if more than 256 colours.
-    /// Experimental.
+    /// Populated from `zenanalyze`'s `palette_log2_size` (codomain `{1..15, 24}`;
+    /// `0` only if absent from the offer). Keeps the legacy field name for
+    /// struct compatibility.
     pub indexed_palette_width: u32,
-    /// `[0, 1]` line-art / engineering-drawing score from Otsu
-    /// bimodality + low-entropy gate. Experimental.
+    /// Legacy field kept for struct compatibility (culled from `zenanalyze`;
+    /// always populated as `0.0` and ignored by [`decide_bucket_from_diag`]).
     pub line_art_score: f32,
     /// Fraction of pixels whose RGB falls inside a canonical LAB
     /// skin-tone region (Chai & Ngan / Vezhnevets). Tier 1 streaming.
@@ -854,8 +860,9 @@ mod contract_tests {
         assert_eq!(diag.skin_tone_fraction, 0.66);
         assert_eq!(diag.edge_slope_stdev, 77.0);
 
-        // The four likelihoods were culled upstream; they must read as 0.0, not
-        // as garbage, because `decide_bucket_from_diag` still tests them.
+        // The four likelihoods were culled upstream and stay 0.0 for struct
+        // compatibility; `decide_bucket_from_diag` ignores them and uses the
+        // live signals above.
         assert_eq!(diag.screen_content, 0.0);
         assert_eq!(diag.text_likelihood, 0.0);
         assert_eq!(diag.natural_likelihood, 0.0);
@@ -910,5 +917,499 @@ mod contract_tests {
             classify_image_type_from_offer(&offer, 512, 512).0,
             ImageContentType::Drawing
         );
+    }
+
+    /// Regression test: live `zenanalyze` signals (with culled likelihoods at
+    /// `0.0`) must still classify hybrid web pages, indexed retro UI, grayscale
+    /// film photos, and smooth-background portraits accurately.
+    #[test]
+    fn live_signals_separate_ui_hybrids_and_indexed_graphics_from_photos() {
+        // Hybrid web page (high edge slope + moderate flat blocks, many colors)
+        // — previously misclassified as Photo because culled screen_content was 0.0.
+        let web_hybrid = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.42,
+            distinct_color_bins: 6500,
+            uniformity: 0.72,
+            edge_slope_stdev: 44.0,
+            skin_tone_fraction: 0.02,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&web_hybrid),
+            ImageContentType::Drawing
+        );
+        assert_eq!(decide_bucket_stable(&web_hybrid), ImageContentType::Drawing);
+
+        // Indexed non-grayscale UI graphic (fits in 256 colors, >32 bins)
+        let retro_ui = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.36,
+            distinct_color_bins: 48,
+            uniformity: 0.65,
+            edge_slope_stdev: 36.0,
+            palette_fits_in_256: true,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&retro_ui),
+            ImageContentType::Drawing
+        );
+
+        // High-contrast full-range B&W film photo (32 bins along R==G==B, fits in 256)
+        // — must stay Photo.
+        let bw_photo = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.57,
+            distinct_color_bins: 32,
+            uniformity: 0.65,
+            edge_slope_stdev: 52.0,
+            palette_fits_in_256: true,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(decide_bucket_from_diag(&bw_photo), ImageContentType::Photo);
+
+        // Lifted/faded grayscale photo (e.g. 8..247 range -> 30 bins < 32, sharp
+        // grain/detail slope 43.2, palette fits in 256) — must stay Photo.
+        let faded_bw_photo = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.099,
+            distinct_color_bins: 30,
+            uniformity: 0.25,
+            edge_slope_stdev: 43.2,
+            palette_fits_in_256: true,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&faded_bw_photo),
+            ImageContentType::Photo
+        );
+
+        // Smooth blurry bokeh texture photo (high flat ratio, low edge slope)
+        // — must stay Photo.
+        let blurry_photo = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.56,
+            distinct_color_bins: 2481,
+            uniformity: 0.92,
+            edge_slope_stdev: 6.9,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&blurry_photo),
+            ImageContentType::Photo
+        );
+
+        // Dark low-palette night photo (palette_fits_in_256, low slope, low flat)
+        // — must stay Photo.
+        let night_photo = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.21,
+            distinct_color_bins: 121,
+            uniformity: 0.41,
+            edge_slope_stdev: 20.9,
+            palette_fits_in_256: true,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&night_photo),
+            ImageContentType::Photo
+        );
+
+        // Portrait with smooth studio background — skin rescue keeps Photo.
+        let portrait = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.60,
+            distinct_color_bins: 1800,
+            uniformity: 0.88,
+            edge_slope_stdev: 19.0,
+            skin_tone_fraction: 0.24,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(decide_bucket_from_diag(&portrait), ImageContentType::Photo);
+
+        // Culled likelihood fields alone (if manually populated on a Photo-like diag)
+        // must NOT resurrect dead culled-field behavior.
+        let dead_fields_only = ZenanalyzeDiag {
+            screen_content: 0.99,
+            text_likelihood: 0.99,
+            line_art_score: 0.99,
+            flat_color_block_ratio: 0.05,
+            distinct_color_bins: 12000,
+            uniformity: 0.20,
+            edge_slope_stdev: 22.0,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&dead_fields_only),
+            ImageContentType::Photo
+        );
+    }
+
+    /// Boundary tests pinning every threshold, inequality direction, and guard
+    /// in `decide_bucket_stable` and `decide_bucket_from_diag`.
+    #[test]
+    fn decision_thresholds_and_guards_at_exact_boundaries() {
+        // --- Rule 0: photo_rescue (skin >= 0.15 && slp < 35.0) ---
+        // Even with flat=0.90 + pal256=true, photo rescue wins over all rules.
+        let rescue_at_edge = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.90,
+            distinct_color_bins: 64,
+            uniformity: 0.95,
+            edge_slope_stdev: 34.99,
+            skin_tone_fraction: 0.15,
+            palette_fits_in_256: true,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&rescue_at_edge),
+            ImageContentType::Photo
+        );
+        assert_eq!(
+            decide_bucket_stable(&rescue_at_edge),
+            ImageContentType::Photo
+        );
+        // Just below skin threshold (0.149) -> rescue inactive -> Drawing.
+        let below_skin = ZenanalyzeDiag {
+            skin_tone_fraction: 0.149,
+            ..rescue_at_edge
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&below_skin),
+            ImageContentType::Drawing
+        );
+        assert_eq!(decide_bucket_stable(&below_skin), ImageContentType::Drawing);
+        // At slope == 35.0 (strict `<` fails) -> rescue inactive -> Drawing.
+        let at_slope_35 = ZenanalyzeDiag {
+            edge_slope_stdev: 35.0,
+            ..rescue_at_edge
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&at_slope_35),
+            ImageContentType::Drawing
+        );
+        assert_eq!(
+            decide_bucket_stable(&at_slope_35),
+            ImageContentType::Drawing
+        );
+
+        // --- Rule 1: sharp_synthetic (slp >= 38 && flat >= 0.35 && (bins > 32 || flat >= 0.70)) ---
+        let r1_exact = ZenanalyzeDiag {
+            edge_slope_stdev: 38.0,
+            flat_color_block_ratio: 0.35,
+            distinct_color_bins: 33,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(decide_bucket_stable(&r1_exact), ImageContentType::Drawing);
+        assert_eq!(
+            decide_bucket_from_diag(&r1_exact),
+            ImageContentType::Drawing
+        );
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                edge_slope_stdev: 37.99,
+                ..r1_exact
+            }),
+            ImageContentType::Photo
+        );
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                flat_color_block_ratio: 0.349,
+                ..r1_exact
+            }),
+            ImageContentType::Photo
+        );
+        // Exact 32-bin B&W guard: blocked at flat=0.699, allowed at flat=0.70.
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                distinct_color_bins: 32,
+                flat_color_block_ratio: 0.699,
+                ..r1_exact
+            }),
+            ImageContentType::Photo
+        );
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                distinct_color_bins: 32,
+                flat_color_block_ratio: 0.70,
+                ..r1_exact
+            }),
+            ImageContentType::Drawing
+        );
+
+        // --- Rule 2: flat_limited_palette ---
+        // flat >= 0.50 && 32 < bins < 4096 && (flat >= 0.70 || (unif >= 0.80 && slp >= 15.0))
+        let r2_unif = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.50,
+            distinct_color_bins: 4095,
+            uniformity: 0.80,
+            edge_slope_stdev: 15.0,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(decide_bucket_stable(&r2_unif), ImageContentType::Drawing);
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                flat_color_block_ratio: 0.499,
+                ..r2_unif
+            }),
+            ImageContentType::Photo
+        );
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                distinct_color_bins: 4096,
+                ..r2_unif
+            }),
+            ImageContentType::Photo
+        );
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                distinct_color_bins: 32,
+                ..r2_unif
+            }),
+            ImageContentType::Photo
+        );
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                uniformity: 0.799,
+                ..r2_unif
+            }),
+            ImageContentType::Photo
+        );
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                edge_slope_stdev: 14.99,
+                ..r2_unif
+            }),
+            ImageContentType::Photo
+        );
+        // Partial-offer compatibility: flat >= 0.70 triggers even if unif/slp are 0.
+        let r2_partial = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.70,
+            distinct_color_bins: 33,
+            uniformity: 0.0,
+            edge_slope_stdev: 0.0,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(decide_bucket_stable(&r2_partial), ImageContentType::Drawing);
+        assert_eq!(
+            decide_bucket_stable(&ZenanalyzeDiag {
+                flat_color_block_ratio: 0.699,
+                ..r2_partial
+            }),
+            ImageContentType::Photo
+        );
+
+        // --- Rule 3: indexed_graphics (only in decide_bucket_from_diag, NOT stable) ---
+        // pal256 && bins > 32 && (slp >= 35.0 || flat >= 0.35)
+        let r3_via_slope = ZenanalyzeDiag {
+            palette_fits_in_256: true,
+            distinct_color_bins: 33,
+            edge_slope_stdev: 35.0,
+            flat_color_block_ratio: 0.0,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&r3_via_slope),
+            ImageContentType::Drawing
+        );
+        assert_eq!(
+            decide_bucket_stable(&r3_via_slope),
+            ImageContentType::Photo,
+            "decide_bucket_stable must exclude palette_fits_in_256"
+        );
+        let r3_via_flat = ZenanalyzeDiag {
+            edge_slope_stdev: 0.0,
+            flat_color_block_ratio: 0.35,
+            ..r3_via_slope
+        };
+        assert_eq!(
+            decide_bucket_from_diag(&r3_via_flat),
+            ImageContentType::Drawing
+        );
+        assert_eq!(
+            decide_bucket_from_diag(&ZenanalyzeDiag {
+                edge_slope_stdev: 34.99,
+                flat_color_block_ratio: 0.349,
+                ..r3_via_slope
+            }),
+            ImageContentType::Photo
+        );
+        // Any bin count <= 32 (missing 0, lifted/faded gray 30, full-range gray 32)
+        // must be excluded by Rule 3.
+        for low_bins in [0u32, 30, 32] {
+            assert_eq!(
+                decide_bucket_from_diag(&ZenanalyzeDiag {
+                    distinct_color_bins: low_bins,
+                    ..r3_via_slope
+                }),
+                ImageContentType::Photo,
+                "Rule 3 must reject bins={low_bins} <= 32"
+            );
+        }
+        assert_eq!(
+            decide_bucket_from_diag(&ZenanalyzeDiag {
+                palette_fits_in_256: false,
+                ..r3_via_slope
+            }),
+            ImageContentType::Photo
+        );
+    }
+
+    /// Non-finite signal values (`NaN`, `+/-inf`) must fall back safely to
+    /// `Photo` rather than bypassing photo rescue or misrouting to `Drawing`.
+    #[test]
+    fn non_finite_signals_fall_back_to_photo() {
+        let drawing = ZenanalyzeDiag {
+            flat_color_block_ratio: 0.85,
+            distinct_color_bins: 120,
+            uniformity: 0.90,
+            edge_slope_stdev: 55.0,
+            skin_tone_fraction: 0.0,
+            palette_fits_in_256: true,
+            ..ZenanalyzeDiag::default()
+        };
+        assert_eq!(decide_bucket_from_diag(&drawing), ImageContentType::Drawing);
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for mutated in [
+                ZenanalyzeDiag {
+                    flat_color_block_ratio: bad,
+                    ..drawing
+                },
+                ZenanalyzeDiag {
+                    edge_slope_stdev: bad,
+                    ..drawing
+                },
+                ZenanalyzeDiag {
+                    uniformity: bad,
+                    ..drawing
+                },
+                ZenanalyzeDiag {
+                    skin_tone_fraction: bad,
+                    ..drawing
+                },
+            ] {
+                assert_eq!(decide_bucket_from_diag(&mutated), ImageContentType::Photo);
+                assert_eq!(decide_bucket_stable(&mutated), ImageContentType::Photo);
+            }
+        }
+    }
+
+    /// End-to-end check through the real `zenanalyze` extraction path
+    /// (`classify_image_type_rgb8_diag`): a crisp multi-color UI card classifies
+    /// as `Drawing` and a textured multi-color photo-like frame classifies as
+    /// `Photo`.
+    #[test]
+    fn live_zenanalyze_rgb8_end_to_end_separates_ui_from_textured_photo() {
+        let (w, h) = (256u32, 256u32);
+
+        // Synthetic crisp UI screenshot: flat light canvas, colored header bar,
+        // sidebar, cards, and crisp dark 1px text-like bars (>32 color bins via
+        // accent panels so it's clearly non-grayscale UI).
+        let mut ui = vec![245u8; (w * h * 3) as usize];
+        let set_px = |buf: &mut [u8], x: u32, y: u32, rgb: [u8; 3]| {
+            let idx = ((y * w + x) * 3) as usize;
+            buf[idx..idx + 3].copy_from_slice(&rgb);
+        };
+        for y in 0..h {
+            for x in 0..w {
+                if y < 32 {
+                    // Header bar with slight color steps across accent badges
+                    let badge = ((x / 16) as u8) * 12;
+                    set_px(&mut ui, x, y, [24, 90u8.saturating_add(badge), 210]);
+                } else if x < 56 {
+                    // Sidebar
+                    set_px(&mut ui, x, y, [232, 236, 242]);
+                } else if (y % 16 == 6 || y % 16 == 8) && (72..236).contains(&x) && (x % 6 < 4) {
+                    // Crisp dark text strokes on flat white
+                    set_px(&mut ui, x, y, [20, 24, 30]);
+                } else if (x == 70 || x == 238) && (48..224).contains(&y) {
+                    set_px(&mut ui, x, y, [180, 186, 196]);
+                } else if (180..212).contains(&y) && (80..220).contains(&x) {
+                    // Colored button strip with distinct flat swatches
+                    let idx = ((x - 80) / 4) as u8;
+                    set_px(
+                        &mut ui,
+                        x,
+                        y,
+                        [
+                            40u8.saturating_add(idx.wrapping_mul(5)),
+                            150u8.saturating_sub(idx.wrapping_mul(3)),
+                            90u8.saturating_add(idx.wrapping_mul(4)),
+                        ],
+                    );
+                }
+            }
+        }
+        let (ui_bucket, ui_diag) = classify_image_type_rgb8_diag(&ui, w, h);
+        assert_eq!(
+            ui_bucket,
+            ImageContentType::Drawing,
+            "synthetic UI should classify as Drawing; diag={ui_diag:?}"
+        );
+        assert!(ui_diag.flat_color_block_ratio >= 0.35);
+
+        // Synthetic natural-like textured photo: smooth multi-frequency color
+        // gradients + pseudo-random sensor grain so almost no 8x8 blocks are flat
+        // and thousands of 5-bit RGB bins are populated.
+        let mut photo = vec![0u8; (w * h * 3) as usize];
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        for y in 0..h {
+            for x in 0..w {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let n0 = ((rng >> 32) & 0x1f) as i32 - 16;
+                let n1 = ((rng >> 40) & 0x1f) as i32 - 16;
+                let n2 = ((rng >> 48) & 0x1f) as i32 - 16;
+                let r = ((x as i32 * 200 / w as i32 + 28 + n0).clamp(0, 255)) as u8;
+                let g = ((y as i32 * 190 / h as i32 + 32 + n1).clamp(0, 255)) as u8;
+                let b = ((((x + y) as i32) * 180 / (w + h) as i32 + 36 + n2).clamp(0, 255)) as u8;
+                set_px(&mut photo, x, y, [r, g, b]);
+            }
+        }
+        let (photo_bucket, photo_diag) = classify_image_type_rgb8_diag(&photo, w, h);
+        assert_eq!(
+            photo_bucket,
+            ImageContentType::Photo,
+            "synthetic textured photo should classify as Photo; diag={photo_diag:?}"
+        );
+
+        // End-to-end `Preset::Auto` encode + independent C libwebp decode
+        // (`webpx`) verifying that Auto routes UI to Drawing/Default tuning and
+        // textured photo to Photo tuning with valid bitstreams.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::{EncodeRequest, EncoderConfig, LossyConfig, PixelLayout, Preset};
+
+            let auto_cfg = EncoderConfig::Lossy(LossyConfig::with_preset(Preset::Auto, 75.0));
+            let default_cfg = EncoderConfig::Lossy(LossyConfig::with_preset(Preset::Default, 75.0));
+            let photo_cfg = EncoderConfig::Lossy(LossyConfig::with_preset(Preset::Photo, 75.0));
+
+            let ui_auto = EncodeRequest::new(&auto_cfg, &ui, PixelLayout::Rgb8, w, h)
+                .encode()
+                .expect("Preset::Auto UI encode");
+            let ui_default = EncodeRequest::new(&default_cfg, &ui, PixelLayout::Rgb8, w, h)
+                .encode()
+                .expect("Preset::Default UI encode");
+            assert_eq!(
+                ui_auto, ui_default,
+                "Preset::Auto on UI should match Drawing/Default tuning"
+            );
+            let (dec_ui, dw, dh) = webpx::decode_rgb(&ui_auto).expect("libwebp decode UI");
+            assert_eq!((dw, dh), (w, h));
+            assert_eq!(dec_ui.len(), ui.len());
+            let zen_ui = crate::decoder::decode_rgb(&ui_auto).expect("zenwebp decode UI");
+            assert_eq!(zen_ui.as_contiguous_bytes(), Some(dec_ui.as_slice()));
+
+            let ph_auto = EncodeRequest::new(&auto_cfg, &photo, PixelLayout::Rgb8, w, h)
+                .encode()
+                .expect("Preset::Auto photo encode");
+            let ph_photo = EncodeRequest::new(&photo_cfg, &photo, PixelLayout::Rgb8, w, h)
+                .encode()
+                .expect("Preset::Photo photo encode");
+            assert_eq!(
+                ph_auto, ph_photo,
+                "Preset::Auto on textured photo should match Photo tuning"
+            );
+            let (dec_ph, pw, ph) = webpx::decode_rgb(&ph_auto).expect("libwebp decode photo");
+            assert_eq!((pw, ph), (w, h));
+            assert_eq!(dec_ph.len(), photo.len());
+            let zen_ph = crate::decoder::decode_rgb(&ph_auto).expect("zenwebp decode photo");
+            assert_eq!(zen_ph.as_contiguous_bytes(), Some(dec_ph.as_slice()));
+        }
     }
 }
