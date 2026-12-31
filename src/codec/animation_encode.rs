@@ -178,12 +178,12 @@ impl WebpAnimationFrameEncoder {
                 )
             )));
         }
+        let order = desc.layout().order();
+        let is_padded_4bpp = matches!(order, ChannelOrder::Rgbx | ChannelOrder::Bgrx);
         if desc.layout().sample() != SampleType::U8
             || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
-            || matches!(
-                desc.color().alpha(),
-                AlphaMode::Premultiplied | AlphaMode::Undefined
-            )
+            || matches!(desc.color().alpha(), AlphaMode::Premultiplied)
+            || (!is_padded_4bpp && desc.color().alpha() == AlphaMode::Undefined)
         {
             return Err(Self::reject(UnsupportedOperation::PixelFormat));
         }
@@ -197,8 +197,15 @@ impl WebpAnimationFrameEncoder {
                 )
             )));
         }
-        let layout = match desc.layout().order() {
-            ChannelOrder::Rgb => PixelLayout::Rgb8,
+        let strip_4_to_3_bgra = match (order, desc.color().alpha()) {
+            (ChannelOrder::Rgbx, _) | (ChannelOrder::Rgba, AlphaMode::Opaque) => Some(false),
+            (ChannelOrder::Bgrx, _) | (ChannelOrder::Bgra, AlphaMode::Opaque) => Some(true),
+            _ => None,
+        };
+        let layout = match order {
+            ChannelOrder::Rgb | ChannelOrder::Rgbx | ChannelOrder::Bgrx => PixelLayout::Rgb8,
+            ChannelOrder::Rgba if strip_4_to_3_bgra.is_some() => PixelLayout::Rgb8,
+            ChannelOrder::Bgra if strip_4_to_3_bgra.is_some() => PixelLayout::Rgb8,
             ChannelOrder::Rgba => PixelLayout::Rgba8,
             ChannelOrder::Bgra => PixelLayout::Bgra8,
             ChannelOrder::Gray => PixelLayout::L8,
@@ -233,13 +240,18 @@ impl WebpAnimationFrameEncoder {
             )))
         })?;
         // AnimationEncoder::add_frame assumes tightly-packed rows
-        // (stride == width). Pack into reusable `self.pack_scratch` only when
-        // the caller's PixelView has padded rows or multiple bands.
+        // (stride == width). Pack into reusable `self.pack_scratch` when
+        // stripping 4bpp padding/opaque alpha to 3bpp RGB or when rows are
+        // strided / multi-band.
         let bpp = layout.bytes_per_pixel();
         let dst_stride_bytes = w as usize * bpp;
-        let tight_bytes = pixels
-            .as_strided()
-            .and_then(|(bytes, stride)| (stride == dst_stride_bytes).then_some(bytes));
+        let tight_bytes = if strip_4_to_3_bgra.is_some() {
+            None
+        } else {
+            pixels
+                .as_strided()
+                .and_then(|(bytes, stride)| (stride == dst_stride_bytes).then_some(bytes))
+        };
         if tight_bytes.is_none() {
             let needed = dst_stride_bytes * h as usize;
             self.pack_scratch.clear();
@@ -252,10 +264,32 @@ impl WebpAnimationFrameEncoder {
                         )))
                     })?;
             }
-            for row in 0..h {
-                enough::Stop::check(&stops)
-                    .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
-                self.pack_scratch.extend_from_slice(pixels.row(row));
+            if let Some(is_bgra) = strip_4_to_3_bgra {
+                self.pack_scratch.resize(needed, 0);
+                let src_row_bytes = w as usize * 4;
+                for row in 0..h {
+                    enough::Stop::check(&stops)
+                        .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+                    let src_row = &pixels.row(row)[..src_row_bytes];
+                    let dst_off = row as usize * dst_stride_bytes;
+                    let dst_row = &mut self.pack_scratch[dst_off..dst_off + dst_stride_bytes];
+                    let conv = if is_bgra {
+                        garb::bytes::bgra_to_rgb(src_row, dst_row)
+                    } else {
+                        garb::bytes::rgba_to_rgb(src_row, dst_row)
+                    };
+                    conv.map_err(|_| {
+                        zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(
+                            "animation RGBX/BGRX row strip failed".into()
+                        )))
+                    })?;
+                }
+            } else {
+                for row in 0..h {
+                    enough::Stop::check(&stops)
+                        .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+                    self.pack_scratch.extend_from_slice(pixels.row(row));
+                }
             }
         }
         self.ensure_encoder(w, h, layout, &pixels)
@@ -342,18 +376,20 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
                 )))
             })?;
         }
+        let order = descriptor.layout().order();
+        let is_padded_4bpp = matches!(order, ChannelOrder::Rgbx | ChannelOrder::Bgrx);
         if descriptor.layout().sample() != SampleType::U8
             || descriptor.range().unwrap_or(zenpixels::SignalRange::Full)
                 != zenpixels::SignalRange::Full
-            || matches!(
-                descriptor.color().alpha(),
-                AlphaMode::Premultiplied | AlphaMode::Undefined
-            )
+            || matches!(descriptor.color().alpha(), AlphaMode::Premultiplied)
+            || (!is_padded_4bpp && descriptor.color().alpha() == AlphaMode::Undefined)
             || !matches!(
-                descriptor.layout().order(),
+                order,
                 ChannelOrder::Rgb
                     | ChannelOrder::Rgba
                     | ChannelOrder::Bgra
+                    | ChannelOrder::Rgbx
+                    | ChannelOrder::Bgrx
                     | ChannelOrder::Gray
                     | ChannelOrder::GrayAlpha
             )
@@ -440,5 +476,62 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
                 )))
             })?;
         Ok(EncodeOutput::new(data, ImageFormat::WebP))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zencodec::animation::FrameDuration;
+    use zencodec::encode::{AnimationFrameEncoder as _, EncodeJob as _, EncoderConfig as _};
+    use zenpixels::{PixelFormat, PixelView};
+
+    #[test]
+    fn animation_encoder_accepts_rgbx8_and_bgrx8_ignoring_padding_byte() {
+        let (w, h) = (16u32, 12u32);
+        let stride = (w as usize + 3) * 4;
+        let mut rgbx = alloc::vec![0xAAu8; stride * h as usize];
+        let mut bgrx = alloc::vec![0xBBu8; stride * h as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let r = ((x * 15) & 0xFF) as u8;
+                let g = ((y * 19) & 0xFF) as u8;
+                let b = (((x + y) * 9) & 0xFF) as u8;
+                let off = y * stride + x * 4;
+                // Padding byte 3 intentionally 0x00 to prove it is stripped as opaque.
+                rgbx[off..off + 4].copy_from_slice(&[r, g, b, 0x00]);
+                bgrx[off..off + 4].copy_from_slice(&[b, g, r, 0x00]);
+            }
+        }
+
+        let encode_one = |buf: &[u8], fmt: PixelFormat| -> alloc::vec::Vec<u8> {
+            let mut enc = crate::zencodec::WebpEncoderConfig::lossless()
+                .job()
+                .animation_frame_encoder()
+                .unwrap();
+            enc.begin(w, h, fmt.clone(), Some(1)).unwrap();
+            let view = PixelView::new(buf, w, h, stride, fmt).unwrap();
+            enc.push_frame(view, FrameDuration::from_millis(50), None)
+                .unwrap();
+            enc.finish(None).unwrap().into_vec()
+        };
+
+        let out_rgbx = encode_one(&rgbx, PixelFormat::RGBX8_SRGB);
+        let out_bgrx = encode_one(&bgrx, PixelFormat::BGRX8_SRGB);
+        assert_eq!(
+            out_rgbx, out_bgrx,
+            "RGBX8 and BGRX8 lossless animation frames must match"
+        );
+
+        let dec = crate::decoder::decode_rgba(&out_bgrx).unwrap();
+        assert_eq!((dec.width(), dec.height()), (w, h));
+        let dec_rgba = dec.into_vec::<u8>().unwrap();
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let expected = &rgbx[y * stride + x * 4..y * stride + x * 4 + 3];
+                let got = &dec_rgba[(y * w as usize + x) * 4..(y * w as usize + x) * 4 + 4];
+                assert_eq!(&got[..3], expected, "RGB mismatch at ({x}, {y})");
+                assert_eq!(got[3], 255, "BGRX8 output must decode opaque at ({x}, {y})");
+            }
+        }
     }
 }
