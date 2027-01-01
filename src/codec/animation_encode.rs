@@ -51,6 +51,58 @@ pub struct WebpAnimationFrameEncoder {
     pub(super) pack_scratch: Vec<u8>,
 }
 
+/// Channel-stripping conversion applied while packing animation frames.
+#[derive(Clone, Copy)]
+enum StripMode {
+    /// 4bpp RGBA/RGBX -> 3bpp RGB (drop byte 3).
+    RgbaToRgb,
+    /// 4bpp BGRA/BGRX -> 3bpp RGB (swap B↔R and drop byte 3).
+    BgraToRgb,
+    /// 2bpp GrayAlpha with `AlphaMode::Opaque` -> 1bpp Gray (drop byte 1).
+    GrayAlphaToGray,
+}
+
+impl StripMode {
+    const fn src_bpp(self) -> usize {
+        match self {
+            Self::RgbaToRgb | Self::BgraToRgb => 4,
+            Self::GrayAlphaToGray => 2,
+        }
+    }
+}
+
+/// Validate an animation frame's pixel format and resolve its target WebP
+/// [`PixelLayout`] plus any required alpha/padding strip conversion.
+fn resolve_animation_pixel_format(
+    desc: &zenpixels::PixelFormat,
+) -> Option<(PixelLayout, Option<StripMode>)> {
+    let order = desc.layout().order();
+    let is_padded_4bpp = matches!(order, ChannelOrder::Rgbx | ChannelOrder::Bgrx);
+    if desc.layout().sample() != SampleType::U8
+        || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
+        || matches!(desc.color().alpha(), AlphaMode::Premultiplied)
+        || (!is_padded_4bpp && desc.color().alpha() == AlphaMode::Undefined)
+    {
+        return None;
+    }
+    let opaque = desc.color().alpha() == AlphaMode::Opaque;
+    match order {
+        ChannelOrder::Rgb => Some((PixelLayout::Rgb8, None)),
+        ChannelOrder::Rgbx => Some((PixelLayout::Rgb8, Some(StripMode::RgbaToRgb))),
+        ChannelOrder::Bgrx => Some((PixelLayout::Rgb8, Some(StripMode::BgraToRgb))),
+        ChannelOrder::Rgba if opaque => Some((PixelLayout::Rgb8, Some(StripMode::RgbaToRgb))),
+        ChannelOrder::Rgba => Some((PixelLayout::Rgba8, None)),
+        ChannelOrder::Bgra if opaque => Some((PixelLayout::Rgb8, Some(StripMode::BgraToRgb))),
+        ChannelOrder::Bgra => Some((PixelLayout::Bgra8, None)),
+        ChannelOrder::Gray => Some((PixelLayout::L8, None)),
+        ChannelOrder::GrayAlpha if opaque => {
+            Some((PixelLayout::L8, Some(StripMode::GrayAlphaToGray)))
+        }
+        ChannelOrder::GrayAlpha => Some((PixelLayout::La8, None)),
+        _ => None,
+    }
+}
+
 /// Convert a [`MuxError`] to an [`EncodeError`].
 fn mux_to_encode_err(e: MuxError) -> EncodeError {
     use alloc::string::ToString;
@@ -178,15 +230,8 @@ impl WebpAnimationFrameEncoder {
                 )
             )));
         }
-        let order = desc.layout().order();
-        let is_padded_4bpp = matches!(order, ChannelOrder::Rgbx | ChannelOrder::Bgrx);
-        if desc.layout().sample() != SampleType::U8
-            || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
-            || matches!(desc.color().alpha(), AlphaMode::Premultiplied)
-            || (!is_padded_4bpp && desc.color().alpha() == AlphaMode::Undefined)
-        {
-            return Err(Self::reject(UnsupportedOperation::PixelFormat));
-        }
+        let (layout, strip_mode) = resolve_animation_pixel_format(desc)
+            .ok_or_else(|| Self::reject(UnsupportedOperation::PixelFormat))?;
         if self.frame_color.as_ref().is_some_and(|previous| {
             previous.clone().with_alpha(AlphaMode::None)
                 != desc.color().clone().with_alpha(AlphaMode::None)
@@ -197,21 +242,6 @@ impl WebpAnimationFrameEncoder {
                 )
             )));
         }
-        let strip_4_to_3_bgra = match (order, desc.color().alpha()) {
-            (ChannelOrder::Rgbx, _) | (ChannelOrder::Rgba, AlphaMode::Opaque) => Some(false),
-            (ChannelOrder::Bgrx, _) | (ChannelOrder::Bgra, AlphaMode::Opaque) => Some(true),
-            _ => None,
-        };
-        let layout = match order {
-            ChannelOrder::Rgb | ChannelOrder::Rgbx | ChannelOrder::Bgrx => PixelLayout::Rgb8,
-            ChannelOrder::Rgba if strip_4_to_3_bgra.is_some() => PixelLayout::Rgb8,
-            ChannelOrder::Bgra if strip_4_to_3_bgra.is_some() => PixelLayout::Rgb8,
-            ChannelOrder::Rgba => PixelLayout::Rgba8,
-            ChannelOrder::Bgra => PixelLayout::Bgra8,
-            ChannelOrder::Gray => PixelLayout::L8,
-            ChannelOrder::GrayAlpha => PixelLayout::La8,
-            _ => return Err(Self::reject(UnsupportedOperation::PixelFormat)),
-        };
         let (w, h) = (pixels.width(), pixels.height());
 
         let retained = self
@@ -241,11 +271,14 @@ impl WebpAnimationFrameEncoder {
         })?;
         // AnimationEncoder::add_frame assumes tightly-packed rows
         // (stride == width). Pack into reusable `self.pack_scratch` when
-        // stripping 4bpp padding/opaque alpha to 3bpp RGB or when rows are
-        // strided / multi-band.
+        // stripping padded/opaque channels or when rows are strided / multi-band.
         let bpp = layout.bytes_per_pixel();
-        let dst_stride_bytes = w as usize * bpp;
-        let tight_bytes = if strip_4_to_3_bgra.is_some() {
+        let w_usize = w as usize;
+        let h_usize = h as usize;
+        let dst_stride_bytes = w_usize
+            .checked_mul(bpp)
+            .ok_or_else(|| zencodec::CodecError::of(at!(EncodeError::InvalidDimensions)))?;
+        let tight_bytes = if strip_mode.is_some() {
             None
         } else {
             pixels
@@ -253,42 +286,94 @@ impl WebpAnimationFrameEncoder {
                 .and_then(|(bytes, stride)| (stride == dst_stride_bytes).then_some(bytes))
         };
         if tight_bytes.is_none() {
-            let needed = dst_stride_bytes * h as usize;
+            let needed = dst_stride_bytes
+                .checked_mul(h_usize)
+                .ok_or_else(|| zencodec::CodecError::of(at!(EncodeError::InvalidDimensions)))?;
             self.pack_scratch.clear();
             if self.pack_scratch.capacity() < needed {
-                self.pack_scratch
-                    .try_reserve_exact(needed - self.pack_scratch.capacity())
-                    .map_err(|_| {
-                        zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(
-                            "animation allocation failed".into()
-                        )))
-                    })?;
+                self.pack_scratch.try_reserve_exact(needed).map_err(|_| {
+                    zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(
+                        "animation allocation failed".into()
+                    )))
+                })?;
             }
-            if let Some(is_bgra) = strip_4_to_3_bgra {
+            if let Some(mode) = strip_mode {
                 self.pack_scratch.resize(needed, 0);
-                let src_row_bytes = w as usize * 4;
-                for row in 0..h {
-                    enough::Stop::check(&stops)
-                        .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
-                    let src_row = &pixels.row(row)[..src_row_bytes];
-                    let dst_off = row as usize * dst_stride_bytes;
-                    let dst_row = &mut self.pack_scratch[dst_off..dst_off + dst_stride_bytes];
-                    let conv = if is_bgra {
-                        garb::bytes::bgra_to_rgb(src_row, dst_row)
-                    } else {
-                        garb::bytes::rgba_to_rgb(src_row, dst_row)
-                    };
-                    conv.map_err(|_| {
+                if w_usize > 0 && h_usize > 0 {
+                    let map_err = |_| {
                         zencodec::CodecError::of(at!(EncodeError::InvalidBufferSize(
-                            "animation RGBX/BGRX row strip failed".into()
+                            "animation padded/opaque row strip failed".into()
                         )))
-                    })?;
+                    };
+                    if let Some((src, src_stride)) = pixels.as_strided() {
+                        // Process in 64-row strips so garb uses single-dispatch strided
+                        // SIMD while cooperative cancellation stays responsive.
+                        const STRIP_ROWS: usize = 64;
+                        let mut y0 = 0usize;
+                        while y0 < h_usize {
+                            enough::Stop::check(&stops)
+                                .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+                            let rows = (h_usize - y0).min(STRIP_ROWS);
+                            let src_slice = &src[y0 * src_stride..];
+                            let dst_slice = &mut self.pack_scratch
+                                [y0 * dst_stride_bytes..(y0 + rows) * dst_stride_bytes];
+                            match mode {
+                                StripMode::RgbaToRgb => garb::bytes::rgba_to_rgb_strided(
+                                    src_slice,
+                                    dst_slice,
+                                    w_usize,
+                                    rows,
+                                    src_stride,
+                                    dst_stride_bytes,
+                                ),
+                                StripMode::BgraToRgb => garb::bytes::bgra_to_rgb_strided(
+                                    src_slice,
+                                    dst_slice,
+                                    w_usize,
+                                    rows,
+                                    src_stride,
+                                    dst_stride_bytes,
+                                ),
+                                StripMode::GrayAlphaToGray => {
+                                    garb::bytes::gray_alpha_to_gray_strided(
+                                        src_slice,
+                                        dst_slice,
+                                        w_usize,
+                                        rows,
+                                        src_stride,
+                                        dst_stride_bytes,
+                                    )
+                                }
+                            }
+                            .map_err(map_err)?;
+                            y0 += rows;
+                        }
+                    } else {
+                        let src_row_bytes = w_usize * mode.src_bpp();
+                        for row in 0..h {
+                            enough::Stop::check(&stops)
+                                .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
+                            let src_row = &pixels.row(row)[..src_row_bytes];
+                            let dst_off = row as usize * dst_stride_bytes;
+                            let dst_row =
+                                &mut self.pack_scratch[dst_off..dst_off + dst_stride_bytes];
+                            match mode {
+                                StripMode::RgbaToRgb => garb::bytes::rgba_to_rgb(src_row, dst_row),
+                                StripMode::BgraToRgb => garb::bytes::bgra_to_rgb(src_row, dst_row),
+                                StripMode::GrayAlphaToGray => {
+                                    garb::bytes::gray_alpha_to_gray(src_row, dst_row)
+                                }
+                            }
+                            .map_err(map_err)?;
+                        }
+                    }
                 }
             } else {
                 for row in 0..h {
                     enough::Stop::check(&stops)
                         .map_err(|e| zencodec::CodecError::of(at!(EncodeError::from(e))))?;
-                    self.pack_scratch.extend_from_slice(pixels.row(row));
+                    self.pack_scratch
+                        .extend_from_slice(&pixels.row(row)[..dst_stride_bytes]);
                 }
             }
         }
@@ -376,24 +461,7 @@ impl zencodec::encode::AnimationFrameEncoder for WebpAnimationFrameEncoder {
                 )))
             })?;
         }
-        let order = descriptor.layout().order();
-        let is_padded_4bpp = matches!(order, ChannelOrder::Rgbx | ChannelOrder::Bgrx);
-        if descriptor.layout().sample() != SampleType::U8
-            || descriptor.range().unwrap_or(zenpixels::SignalRange::Full)
-                != zenpixels::SignalRange::Full
-            || matches!(descriptor.color().alpha(), AlphaMode::Premultiplied)
-            || (!is_padded_4bpp && descriptor.color().alpha() == AlphaMode::Undefined)
-            || !matches!(
-                order,
-                ChannelOrder::Rgb
-                    | ChannelOrder::Rgba
-                    | ChannelOrder::Bgra
-                    | ChannelOrder::Rgbx
-                    | ChannelOrder::Bgrx
-                    | ChannelOrder::Gray
-                    | ChannelOrder::GrayAlpha
-            )
-        {
+        if resolve_animation_pixel_format(&descriptor).is_none() {
             return Err(Self::reject(UnsupportedOperation::PixelFormat));
         }
         self.begun = true;
@@ -532,6 +600,107 @@ mod tests {
                 assert_eq!(&got[..3], expected, "RGB mismatch at ({x}, {y})");
                 assert_eq!(got[3], 255, "BGRX8 output must decode opaque at ({x}, {y})");
             }
+        }
+    }
+
+    #[test]
+    fn animation_encoder_strided_dirty_padding_odd_widths_and_opaque_modes() {
+        use zenpixels::{AlphaMode, PixelFormat};
+
+        // Include 1x1, odd widths, and height > 64 to exercise multi-strip strided garb.
+        for &(w, h) in &[(1u32, 1u32), (3, 5), (17, 7), (33, 70)] {
+            let wu = w as usize;
+            let hu = h as usize;
+            let stride1 = wu + 5;
+            let stride2 = wu * 2 + 5;
+            let stride3 = wu * 3 + 7;
+            let stride4 = (wu + 3) * 4 + 3;
+
+            let mut rgb = alloc::vec![0xA1u8; stride3 * hu];
+            let mut rgba = alloc::vec![0xB2u8; stride4 * hu];
+            let mut rgbx = alloc::vec![0xC3u8; stride4 * hu];
+            let mut bgra = alloc::vec![0xD4u8; stride4 * hu];
+            let mut bgrx = alloc::vec![0xE5u8; stride4 * hu];
+            let mut gray = alloc::vec![0x77u8; stride1 * hu];
+            let mut graya = alloc::vec![0x88u8; stride2 * hu];
+
+            for y in 0..hu {
+                for x in 0..wu {
+                    let r = ((x * 19 + y * 11 + 5) & 0xFF) as u8;
+                    let g = ((x * 7 + y * 23 + 13) & 0xFF) as u8;
+                    let b = ((x * 31 + y * 17 + 3) & 0xFF) as u8;
+                    let a = (((x * 13 + y * 29 + 7) & 0xFE) | 1) as u8;
+                    let dirty_x = ((x ^ y).wrapping_mul(41) & 0xFE) as u8;
+
+                    let o3 = y * stride3 + x * 3;
+                    rgb[o3..o3 + 3].copy_from_slice(&[r, g, b]);
+
+                    let o4 = y * stride4 + x * 4;
+                    rgba[o4..o4 + 4].copy_from_slice(&[r, g, b, a]);
+                    rgbx[o4..o4 + 4].copy_from_slice(&[r, g, b, dirty_x]);
+                    bgra[o4..o4 + 4].copy_from_slice(&[b, g, r, a]);
+                    bgrx[o4..o4 + 4].copy_from_slice(&[b, g, r, dirty_x ^ 0x5A]);
+
+                    gray[y * stride1 + x] = r;
+                    let o2 = y * stride2 + x * 2;
+                    graya[o2..o2 + 2].copy_from_slice(&[r, dirty_x]);
+                }
+            }
+
+            let encode_two_frames =
+                |buf: &[u8], stride: usize, fmt: PixelFormat| -> alloc::vec::Vec<u8> {
+                    let mut enc = crate::zencodec::WebpEncoderConfig::lossless()
+                        .job()
+                        .animation_frame_encoder()
+                        .unwrap();
+                    enc.begin(w, h, fmt.clone(), Some(2)).unwrap();
+                    let view = PixelView::new(buf, w, h, stride, fmt).unwrap();
+                    enc.push_frame(view.reborrow(), FrameDuration::from_millis(40), None)
+                        .unwrap();
+                    enc.push_frame(view, FrameDuration::from_millis(60), None)
+                        .unwrap();
+                    enc.finish(None).unwrap().into_vec()
+                };
+
+            let out_rgb = encode_two_frames(&rgb, stride3, PixelFormat::RGB8_SRGB);
+            let out_rgbx = encode_two_frames(&rgbx, stride4, PixelFormat::RGBX8_SRGB);
+            let out_bgrx = encode_two_frames(&bgrx, stride4, PixelFormat::BGRX8_SRGB);
+            assert_eq!(out_rgbx, out_rgb, "RGBX8 != RGB8 for {w}x{h}");
+            assert_eq!(out_bgrx, out_rgb, "BGRX8 != RGB8 for {w}x{h}");
+
+            // Opaque-marked RGBA8 and BGRA8 must also strip byte 3 and match RGB8.
+            let rgba_opaque_fmt = PixelFormat::RGBA8_SRGB
+                .with_alpha(AlphaMode::Opaque)
+                .unwrap();
+            let bgra_opaque_fmt = PixelFormat::BGRA8_SRGB
+                .with_alpha(AlphaMode::Opaque)
+                .unwrap();
+            assert_eq!(
+                encode_two_frames(&rgbx, stride4, rgba_opaque_fmt),
+                out_rgb,
+                "RGBA8(Opaque) != RGB8 for {w}x{h}"
+            );
+            assert_eq!(
+                encode_two_frames(&bgrx, stride4, bgra_opaque_fmt),
+                out_rgb,
+                "BGRA8(Opaque) != RGB8 for {w}x{h}"
+            );
+
+            // Straight-alpha BGRA8 must match RGBA8 byte-for-byte.
+            let out_rgba = encode_two_frames(&rgba, stride4, PixelFormat::RGBA8_SRGB);
+            let out_bgra = encode_two_frames(&bgra, stride4, PixelFormat::BGRA8_SRGB);
+            assert_eq!(out_bgra, out_rgba, "BGRA8 != RGBA8 for {w}x{h}");
+
+            // Gray8 and GrayAlpha8(Opaque) with dirty alpha byte must match byte-for-byte.
+            let out_gray = encode_two_frames(&gray, stride1, PixelFormat::GRAY8_SRGB);
+            let graya_opaque_fmt = PixelFormat::GRAYA8_SRGB
+                .with_alpha(AlphaMode::Opaque)
+                .unwrap();
+            let out_graya_opaque = encode_two_frames(&graya, stride2, graya_opaque_fmt);
+            assert_eq!(
+                out_graya_opaque, out_gray,
+                "GRAYA8(Opaque) != GRAY8 for {w}x{h}"
+            );
         }
     }
 }
