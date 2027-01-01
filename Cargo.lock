@@ -125,7 +125,7 @@ dependencies = [
  "num-traits",
  "pastey 0.1.1",
  "rayon",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "v_frame",
  "y4m",
 ]
@@ -203,11 +203,13 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "butteraugli"
-version = "0.9.3"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "914c4086ea33acfef5c3ea38393c6f5c0ec99d32155377818f1723ec1bd565e3"
+checksum = "e1377f818e9e579bc9238186a9ce316ce93ade4fa1211b1e066ed6ce446174d9"
 dependencies = [
  "archmage",
+ "enough",
+ "how-far",
  "imgref",
  "magetypes",
  "rayon",
@@ -511,18 +513,19 @@ dependencies = [
 
 [[package]]
 name = "fast-ssim2"
-version = "0.9.1"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1f3216821c49c3988daa5f35451152559093e7b55c065ec3240ec60a11cc61b"
+checksum = "090c38365be811acedd0504eb64dc2d101cdd238b2dd354e910c7c5a0a3737e0"
 dependencies = [
  "archmage",
  "bytemuck",
  "enough",
+ "how-far",
  "linear-srgb 0.6.15",
  "magetypes",
  "num-traits",
- "thiserror 2.0.21",
- "zenpixels 0.2.16",
+ "thiserror 2.0.27",
+ "zenpixels",
 ]
 
 [[package]]
@@ -1368,7 +1371,7 @@ dependencies = [
  "rand 0.9.5",
  "rand_chacha",
  "simd_helpers",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "v_frame",
  "wasm-bindgen",
 ]
@@ -1424,7 +1427,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1632,11 +1635,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -1652,13 +1655,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -1794,16 +1798,16 @@ dependencies = [
 
 [[package]]
 name = "webpx"
-version = "0.4.1"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86d3649fadcba9449d3d46c698eda9dff6371931b15f9a5fcb6e6891c2470add"
+checksum = "5f92a4c6b4a1cdd9f46959f6f84e49278f8ff6fa45daf88a2e711e58a457a769"
 dependencies = [
  "enough",
  "imgref",
  "libwebp-sys 0.14.5",
  "rgb",
  "whereat",
- "zenpixels 0.2.16",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2166,9 +2170,9 @@ checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 
 [[package]]
 name = "yuv"
-version = "0.8.21"
+version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2145858fb536669bf8eef4ddfdd3dee3504239af508c4468705c4dc4d518112"
+checksum = "617aa725cf8a3c24f6d1664de9f8f778335e82c07f3e6ecf5630cb7bf2df8810"
 dependencies = [
  "num-traits",
 ]
@@ -2184,7 +2188,7 @@ dependencies = [
  "linear-srgb 0.7.1",
  "magetypes",
  "zenanalyze-api",
- "zenpixels 0.6.0",
+ "zenpixels",
  "zenpixels-convert",
 ]
 
@@ -2239,7 +2243,7 @@ dependencies = [
  "how-far",
  "spin",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2251,7 +2255,7 @@ dependencies = [
  "enough",
  "how-far",
  "zencodec",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2267,7 +2271,7 @@ dependencies = [
  "zencodec",
  "zencodec-io",
  "zenmeta",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2287,17 +2291,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f48f9eb3cc5b843c3fdb6186e3fb06b4f08f602c94a7d6d5d1fff0c971afe0f7"
 dependencies = [
  "zencodec",
- "zenpixels 0.6.0",
-]
-
-[[package]]
-name = "zenpixels"
-version = "0.2.16"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5851fd39b312749a3c367a0cd3522bd95d43276cfa613e9c18df748447cef3a8"
-dependencies = [
- "bytemuck",
- "whereat",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2314,9 +2308,9 @@ dependencies = [
 
 [[package]]
 name = "zenpixels-convert"
-version = "0.6.1"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba6cb037b9ac2b1813d3e389d001555d8b76255957ebfb83c87479e319e1ef69"
+checksum = "9826ecf998abea685c9a6a7d75eb25d23704bbc54ea6ca7745c7239569ece06f"
 dependencies = [
  "archmage",
  "bytemuck",
@@ -2330,7 +2324,7 @@ dependencies = [
  "magetypes",
  "once_cell",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2342,7 +2336,7 @@ dependencies = [
  "enough",
  "how-far",
  "whereat",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2360,7 +2354,7 @@ dependencies = [
  "safe_unaligned_simd",
  "whereat",
  "zenblend",
- "zenpixels 0.6.0",
+ "zenpixels",
 ]
 
 [[package]]
@@ -2376,20 +2370,20 @@ dependencies = [
  "magetypes",
  "rayon",
  "rgb",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
 name = "zensim-regress"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81760b7396cfc229282b77dc5ea504b1dfa2e3c1c54b18d01bd8fb8c8ed00832"
+checksum = "aefdd5716596e27d5f6ed804555fdf8c1b82ce0df760747008acccb74736a5ee"
 dependencies = [
  "base64",
  "fs2",
  "image",
  "seahash",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "zensim",
 ]
 
@@ -2425,7 +2419,7 @@ dependencies = [
  "self_cell",
  "serde_json",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.27",
  "webp",
  "webpx",
  "whereat",
@@ -2437,7 +2431,7 @@ dependencies = [
  "zencodec-io",
  "zencodec-testkit",
  "zenmeta",
- "zenpixels 0.6.0",
+ "zenpixels",
  "zenpixels-convert",
  "zenpsy-api",
  "zenresize",
