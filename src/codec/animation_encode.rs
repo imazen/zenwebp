@@ -79,6 +79,7 @@ fn resolve_animation_pixel_format(
     let order = desc.layout().order();
     let is_padded_4bpp = matches!(order, ChannelOrder::Rgbx | ChannelOrder::Bgrx);
     if desc.layout().sample() != SampleType::U8
+        || !desc.layout().packing().is_full()
         || desc.range().unwrap_or(zenpixels::SignalRange::Full) != zenpixels::SignalRange::Full
         || matches!(desc.color().alpha(), AlphaMode::Premultiplied)
         || (!is_padded_4bpp && desc.color().alpha() == AlphaMode::Undefined)
@@ -701,6 +702,51 @@ mod tests {
                 out_graya_opaque, out_gray,
                 "GRAYA8(Opaque) != GRAY8 for {w}x{h}"
             );
+        }
+    }
+
+    #[test]
+    fn animation_encoder_rejects_reduced_bit_packing() {
+        use zenpixels::{BitPacking, SampleLayout};
+
+        let cases = [
+            (SampleLayout::RGBX8, PixelFormat::RGBX8_SRGB, 4usize),
+            (SampleLayout::BGRX8, PixelFormat::BGRX8_SRGB, 4),
+            (SampleLayout::RGBA8, PixelFormat::RGBA8_SRGB, 4),
+            (SampleLayout::BGRA8, PixelFormat::BGRA8_SRGB, 4),
+            (SampleLayout::GRAYA8, PixelFormat::GRAYA8_SRGB, 2),
+        ];
+        let packings = [BitPacking::lsb(4).unwrap(), BitPacking::msb(4).unwrap()];
+
+        for (base_layout, base_fmt, bpp) in cases {
+            for packing in packings {
+                let reduced_layout = base_layout.try_with_packing(packing).unwrap();
+                let reduced_fmt =
+                    PixelFormat::new(reduced_layout, base_fmt.color().clone()).unwrap();
+                let buf = alloc::vec![0x0Fu8; 8 * 8 * bpp];
+
+                // Explicit begin() must reject reduced-bit packing.
+                let mut enc = crate::zencodec::WebpEncoderConfig::lossless()
+                    .job()
+                    .animation_frame_encoder()
+                    .unwrap();
+                assert!(
+                    enc.begin(8, 8, reduced_fmt.clone(), Some(1)).is_err(),
+                    "begin() must reject reduced packing {packing:?} for {base_layout:?}"
+                );
+
+                // Implicit first push_frame() without begin() must also reject it.
+                let mut enc = crate::zencodec::WebpEncoderConfig::lossless()
+                    .job()
+                    .animation_frame_encoder()
+                    .unwrap();
+                let view = PixelView::new(&buf, 8, 8, 8 * bpp, reduced_fmt).unwrap();
+                assert!(
+                    enc.push_frame(view, FrameDuration::from_millis(50), None)
+                        .is_err(),
+                    "push_frame() must reject reduced packing {packing:?} for {base_layout:?}"
+                );
+            }
         }
     }
 }
