@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use whereat::at;
 use zenpixels::PixelRect;
 use zenpsy_api::cues::{CueEvaluation, CueView, PrecomputedCues, RegionKind};
-use zenpsy_api::{ErrorKind, MapNormalization, MapView};
+use zenpsy_api::{ErrorKind, MapNormalization, MapView, ScoreScale};
 
 use super::api::{EncodeError, EncodeResult};
 
@@ -268,9 +268,12 @@ fn rms_rect_density(map: &MapView<'_>, rect: PixelRect) -> zenpsy_api::MetricRes
 /// Uses contract-driven spatial pooling (`p = 1` area mean for
 /// [`MapNormalization::AdditiveShare`] Euler shares such as SSIMULACRA2; `p = 2`
 /// area-weighted RMS for intensive distortion [`MapNormalization::Density`]
-/// fields such as Butteraugli, CVVDP, and Zensim) and marginal distortion-per-bit
-/// normalization (`log(d_i) - β · log(activity_i)`), preserving VP8's native
-/// SNS segmentation instead of replacing it.
+/// fields such as Butteraugli, CVVDP, and Zensim), normalizes
+/// [`ScoreScale::LinearEnergy`] (`d ∝ amp²`) onto the same degree-1 amplitude
+/// scale as [`ScoreScale::PerceptualDistance`] (`d ∝ amp`) via `sqrt`, rejects
+/// [`ScoreScale::Psychophysical`] fail-closed, and applies marginal
+/// distortion-per-bit normalization (`log(d_i) - β · log(activity_i)`),
+/// preserving VP8's native SNS segmentation instead of replacing it.
 pub(crate) fn refine_spatial_plan_from_map(
     map: &MapView<'_>,
     cues: Option<&PrecomputedCues>,
@@ -285,6 +288,22 @@ pub(crate) fn refine_spatial_plan_from_map(
     if s <= 0.0 {
         return Ok(SpatialMbPlan::default());
     }
+
+    let is_linear_energy = match map.spec.scale() {
+        ScoreScale::PerceptualDistance | ScoreScale::Unspecified => false,
+        ScoreScale::LinearEnergy => true,
+        ScoreScale::Psychophysical => {
+            return Err(at!(EncodeError::Metric(
+                "spatial RDO requires a PerceptualDistance or LinearEnergy map, not Psychophysical"
+                    .into()
+            )));
+        }
+        _ => {
+            return Err(at!(EncodeError::Metric(
+                "spatial RDO encountered unsupported map ScoreScale".into()
+            )));
+        }
+    };
 
     let mb_w = (width as usize).div_ceil(16);
     let mb_h = (height as usize).div_ceil(16);
@@ -319,6 +338,12 @@ pub(crate) fn refine_spatial_plan_from_map(
             let rect = mb_rect(mbx, mby, width, height);
             let res = if let Some(ref cue) = dense_cue {
                 map.cue_weighted_mean_rect_density(cue, rect, cs)
+            } else if is_linear_energy {
+                // For quadratic energy maps (`d ∝ amp²`), `sqrt(mean(d))` equals
+                // `rms(amp)` identically for `Density` maps and preserves Euler
+                // energy conservation for `AdditiveShare` maps before mapping to
+                // degree-1 amplitude.
+                map.mean_rect_density(rect)
             } else if use_rms {
                 rms_rect_density(map, rect)
             } else {
@@ -328,6 +353,8 @@ pub(crate) fn refine_spatial_plan_from_map(
                 Ok(mut d) => {
                     if !d.is_finite() || d < 0.0 {
                         d = 0.0;
+                    } else if is_linear_energy {
+                        d = libm::sqrt(d);
                     }
                     if let Some(ref rb) = region_boost {
                         let c = rb[mby * mb_w + mbx];
@@ -591,5 +618,43 @@ mod tests {
         assert!(plan.mb_lambda_scale[5] < plan.mb_lambda_scale[10]);
         assert!(plan.mb_lambda_scale[5] < plan.mb_lambda_scale[0]);
         assert!(plan.mb_lambda_scale[0] < plan.mb_lambda_scale[10]);
+    }
+
+    #[test]
+    fn score_scale_linear_energy_matches_perceptual_distance_and_rejects_psychophysical() {
+        static PD_SPEC: ScoreSpec = ScoreSpec::new("pd.map", Direction::Lower)
+            .with_perfect(0.0)
+            .with_scale(ScoreScale::PerceptualDistance)
+            .with_map_normalization(MapNormalization::Density);
+        static EN_SPEC: ScoreSpec = ScoreSpec::new("en.map", Direction::Lower)
+            .with_perfect(0.0)
+            .with_scale(ScoreScale::LinearEnergy)
+            .with_map_normalization(MapNormalization::Density);
+        static PSY_SPEC: ScoreSpec = ScoreSpec::new("psy.map", Direction::Higher)
+            .with_perfect(100.0)
+            .with_scale(ScoreScale::Psychophysical)
+            .with_map_normalization(MapNormalization::Density);
+
+        let (w, h) = (32u32, 32u32);
+        let mut amp_vals = vec![0.0f32; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                amp_vals[y * (w as usize) + x] = 0.5 + ((x * 5 + y * 3) % 19) as f32 * 0.2;
+            }
+        }
+        let energy_vals: Vec<f32> = amp_vals.iter().map(|&a| a * a).collect();
+
+        let pd_map = MapView::from_f32(&PD_SPEC, &amp_vals, w, h).unwrap();
+        let en_map = MapView::from_f32(&EN_SPEC, &energy_vals, w, h).unwrap();
+        let psy_map = MapView::from_f32(&PSY_SPEC, &amp_vals, w, h).unwrap();
+
+        let plan_pd = refine_spatial_plan_from_map(&pd_map, None, 0.0, w, h, 4, 0.8, None).unwrap();
+        let plan_en = refine_spatial_plan_from_map(&en_map, None, 0.0, w, h, 4, 0.8, None).unwrap();
+        assert_eq!(plan_pd.mb_lambda_scale, plan_en.mb_lambda_scale);
+        assert_eq!(plan_pd.mb_alpha_bias, plan_en.mb_alpha_bias);
+
+        let err = refine_spatial_plan_from_map(&psy_map, None, 0.0, w, h, 4, 0.8, None)
+            .expect_err("Psychophysical map must fail closed");
+        assert!(matches!(err.error(), EncodeError::Metric(_)));
     }
 }
